@@ -103,6 +103,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -396,11 +397,13 @@ private fun MainScreenContent(viewModel: MainViewModel, state: UiState) {
     val composerBackdrop = rememberLiquidBackdrop()
     val contextMenu = remember { ContextMenuState() }
     val flight = remember { MessageFlight() }
+    val composerFocus = remember { FocusRequester() }
     // Every glass surface on this screen refracts the same transcript backdrop.
     CompositionLocalProvider(
         LocalLiquidBackdrop provides composerBackdrop,
         LocalContextMenu provides contextMenu,
         LocalMessageFlight provides flight,
+        LocalComposerFocus provides composerFocus,
     ) {
         MainScreenBody(viewModel, state, composerBackdrop)
     }
@@ -688,13 +691,19 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
     // ---- Fullscreen overlays -------------------------------------------
 
     if (state.editorExpanded && current != null) {
+        val composerFocus = LocalComposerFocus.current
         EditorOverlay(
             draft = current.draft,
             onDraftChange = viewModel::onComposerTextChange,
             selection = state.composerSelection,
             onSelectionChange = viewModel::setComposerSelection,
             onSend = viewModel::sendFromExpandedEditor,
-            onClose = { viewModel.setEditorExpanded(false) },
+            onClose = {
+                // Writing goes on in the composer: it takes the focus before the editor goes, so the
+                // keyboard stays up instead of dropping and coming back.
+                runCatching { composerFocus?.requestFocus() }
+                viewModel.setEditorExpanded(false)
+            },
         )
     }
 

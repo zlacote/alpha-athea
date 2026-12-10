@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.animation.animateContentSize
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.AnnotatedString
@@ -275,7 +276,8 @@ private fun DraftPanel(
                                 top = if (compact) 4.dp else Ui.composerFieldTopGrown,
                                 bottom = if (compact) 0.dp else Ui.composerButtonRowHeight,
                             )
-                            .onSizeChanged { fieldWidthPx = it.width },
+                            .onSizeChanged { fieldWidthPx = it.width }
+                            .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
                         textStyle = fieldStyle,
                         cursorBrush = SolidColor(if (caretHidden) Color.Transparent else MaterialTheme.colorScheme.primary),
                         maxLines = 6,

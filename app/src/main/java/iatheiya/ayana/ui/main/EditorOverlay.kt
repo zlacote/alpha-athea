@@ -4,7 +4,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -55,11 +59,12 @@ fun EditorOverlay(
         // The text runs the whole height and reaches the left edge. On the right a lane is kept
         // free, the whole height too: the collapse control at its top, the send button (the
         // composer's own, at its size) at its bottom.
-        Box(
+        BoxWithConstraints(
             Modifier
                 .fillMaxSize()
                 .safeDrawingPadding(),
         ) {
+            val viewport = maxHeight
             val focus = remember { FocusRequester() }
             // Focused at once, so the keyboard is up and the cursor shows where it was.
             LaunchedEffect(Unit) { focus.requestFocus() }
@@ -98,9 +103,16 @@ fun EditorOverlay(
                     }
                     onSelectionChange(next.selection)
                 },
+                // The field is as tall as its text (at least the screen) and the page scrolls it,
+                // not the field itself. Scrolling inside the field while a selection was dragged
+                // moved the text under the finger: the selection ran the wrong way, jumped by whole
+                // paragraphs and swallowed everything to the end. The composer, a few lines tall,
+                // never scrolled far enough to show it.
                 modifier = Modifier
-                    .fillMaxSize()
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(start = Ui.spaceL, end = EDITOR_LANE, top = Ui.spaceS, bottom = Ui.spaceS)
+                    .heightIn(min = viewport - Ui.spaceS * 2)
                     .focusRequester(focus),
                 textStyle = MessageStyle.copy(color = MaterialTheme.colorScheme.onBackground),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),

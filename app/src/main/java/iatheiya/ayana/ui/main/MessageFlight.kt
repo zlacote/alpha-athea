@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.ui.focus.FocusRequester
 import android.os.SystemClock
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VisibilityThreshold
@@ -127,6 +128,9 @@ internal class MessageFlight {
 
 /** The flight the screen's composer and chat share; null where nothing flies. */
 internal val LocalMessageFlight = staticCompositionLocalOf<MessageFlight?> { null }
+
+/** The composer's field, so whatever closes over it (the full-screen editor) can hand the focus back. */
+internal val LocalComposerFocus = staticCompositionLocalOf<FocusRequester?> { null }
 
 /**
  * For the list item [key]: while it flies, it is recorded for [MessageFlightLayer] instead of being
