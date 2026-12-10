@@ -108,7 +108,8 @@ PY
   fi
 }
 
-tap_element 'class="android.widget.EditText"' "$((W / 2))" "$((H - 220))"
+# The composer's field sits in a scrolling box, which is how the screen tree shows it.
+tap_element 'class="android.widget.ScrollView"' "$((W / 2))" "$((H - 220))"
 sleep 1
 timeout 5 adb shell input text "echo%sayana-smoke" || true
 sleep 1
