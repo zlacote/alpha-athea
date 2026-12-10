@@ -285,6 +285,9 @@ fun TranscriptView(
             val memory = LocalTranscriptMemory.current ?: remember { TranscriptMemory() }
             val listState = rememberLazyListState()
             val matchTicket = remember { MatchTicket() }
+            // Where the search's matches are in each block, found once per search for the whole
+            // block: a block shown in pieces marks a match that runs over the cut between two.
+            val matchRanges = remember(search?.query) { MatchRanges(search?.query) }
             val views = session.blocks
             // Viewport-adaptive chunk size: one screen of text, so each chunk fits viewport and scrollToItem(last) is truly very end.
             val viewportChunkSize = remember(constraints.maxHeight, constraints.maxWidth, cellStyle) {
@@ -566,7 +569,9 @@ fun TranscriptView(
                                         val reveal = rememberMatchReveal(chunkAt, matchTicket)
                                         ClearableSelection {
                                             Text(
-                                                text = remember(item.chunk, search?.query, chunkAt) { item.chunk.withSearchHighlights(search?.query, chunkAt) },
+                                                text = remember(item.chunk, search?.query, blockAt) {
+                                                    item.chunk.withMatchRanges(matchRanges.of(item.blockId, item.text), item.start, blockAt)
+                                                },
                                                 style = codeStyle(),
                                                 color = MaterialTheme.colorScheme.onBackground,
                                                 onTextLayout = reveal::laidOut,
@@ -927,7 +932,13 @@ private fun OutputPanel(
             )
         } else if (virtualizeEnabled && lineCount > Ui.hugeLinesThreshold) {
             // Large output: internal scroll only when toggle on.
-            VirtualizedOutput(annotated = displayAnnotated, query = query, jumpToBottom = jumpToBottom)
+            VirtualizedOutput(
+                annotated = displayAnnotated,
+                ranges = matchRanges.of(block.id, block.text),
+                currentAt = currentAt,
+                matchTicket = matchTicket,
+                jumpToBottom = jumpToBottom,
+            )
             if (block.running) {
                 BlinkingCursor()
             }
@@ -938,7 +949,7 @@ private fun OutputPanel(
             // Huge text is split into chunks, one Text each.
             val isHuge = lineCount > Ui.hugeLinesThreshold || plainText.length > Ui.hugeCharsThreshold
             if (isHuge) {
-                ChunkedExpanded(annotated = displayAnnotated, query = query)
+                ChunkedExpanded(annotated = displayAnnotated, ranges = matchRanges.of(block.id, block.text), currentAt = currentAt)
             } else {
                 val reveal = rememberMatchReveal(currentAt, matchTicket)
                 ClearableSelection {
@@ -1089,10 +1100,28 @@ private suspend fun LazyListState.scrollRemainingToEnd() {
 }
 
 @Composable
-private fun VirtualizedOutput(annotated: AnnotatedString, query: String?, jumpToBottom: Flow<Unit>? = null) {
+private fun VirtualizedOutput(
+    annotated: AnnotatedString,
+    ranges: IntArray,
+    currentAt: Int,
+    matchTicket: MatchTicket,
+    jumpToBottom: Flow<Unit>? = null,
+) {
     // Inner viewport is 50% screen, so chunk is half of outer viewport-adaptive size
-    val chunks = remember(annotated) { chunkAnnotated(annotated, Ui.chunkSize / 2) }
+    val starts = remember(annotated) { ArrayList<Int>() }
+    val chunks = remember(annotated) { starts.clear(); chunkAnnotated(annotated, Ui.chunkSize / 2, starts) }
     val innerState = rememberLazyListState()
+    // A search step to a match in here: the box scrolls to the piece that holds it, and that piece
+    // brings the match's line into view (in the box, and the box in the chat).
+    val pendingReveal = matchTicket.pending
+    if (currentAt >= 0 && pendingReveal != 0L) {
+        LaunchedEffect(currentAt, pendingReveal) {
+            val piece = starts.indexOfLast { it <= currentAt }
+            if (piece >= 0 && innerState.layoutInfo.visibleItemsInfo.none { it.index == piece }) {
+                try { innerState.scrollToItem(piece) } catch (_: Exception) {}
+            }
+        }
+    }
     // Do not pull a reader back to the end after they scroll inside a large
     // output block; follow only while they were at its actual bottom — 600ms idle required
     var stickToBottom by remember { mutableStateOf(true) }
@@ -1133,12 +1162,18 @@ private fun VirtualizedOutput(annotated: AnnotatedString, query: String?, jumpTo
             ) {
                 items(chunks.size) { idx ->
                     val chunk = chunks[idx]
+                    val start = starts.getOrElse(idx) { 0 }
+                    val at = (currentAt - start).takeIf { currentAt >= 0 && it in 0 until chunk.length } ?: -1
+                    val reveal = rememberMatchReveal(at, matchTicket)
                     ClearableSelection {
                         Text(
-                            text = remember(chunk, query) { chunk.withSearchHighlights(query) },
+                            text = remember(chunk, ranges, currentAt) { chunk.withMatchRanges(ranges, start, currentAt) },
                             style = codeStyle(),
                             color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.fillMaxWidth(),
+                            onTextLayout = reveal::laidOut,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .bringIntoViewRequester(reveal.requester),
                         )
                     }
                 }
@@ -1148,15 +1183,17 @@ private fun VirtualizedOutput(annotated: AnnotatedString, query: String?, jumpTo
 }
 
 @Composable
-private fun ChunkedExpanded(annotated: AnnotatedString, query: String?) {
+private fun ChunkedExpanded(annotated: AnnotatedString, ranges: IntArray, currentAt: Int) {
     // Same chunking but fully expanded (no inner scroll, no label)
     // Prevents single huge Text OOM while keeping default fully visible.
-    val chunks = remember(annotated) { chunkAnnotated(annotated) }
+    val starts = remember(annotated) { ArrayList<Int>() }
+    val chunks = remember(annotated) { starts.clear(); chunkAnnotated(annotated, starts = starts) }
     ClearableSelection {
         Column(Modifier.fillMaxWidth()) {
-            chunks.forEach { chunk ->
+            chunks.forEachIndexed { idx, chunk ->
+                val start = starts.getOrElse(idx) { 0 }
                 Text(
-                    text = remember(chunk, query) { chunk.withSearchHighlights(query) },
+                    text = remember(chunk, ranges, currentAt) { chunk.withMatchRanges(ranges, start, currentAt) },
                     style = codeStyle(),
                     color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.fillMaxWidth(),
@@ -1183,6 +1220,63 @@ private fun AnnotatedString.withSearchHighlights(query: String?, current: Int = 
         if (idx < 0) break
         builder.addStyle(if (idx == current) shown else others, idx, idx + needle.length)
         from = idx + needle.length
+    }
+    return builder.toAnnotatedString()
+}
+
+/** Every match of [query] in [text], as start and end pairs in order, never overlapping. */
+private fun matchRangesIn(text: String, query: String?): IntArray {
+    if (query.isNullOrBlank()) return IntArray(0)
+    val needle = query.lowercase()
+    val haystack = text.lowercase()
+    val out = ArrayList<Int>()
+    var from = 0
+    while (true) {
+        val at = haystack.indexOf(needle, from)
+        if (at < 0) break
+        out.add(at)
+        out.add(at + needle.length)
+        from = at + needle.length
+    }
+    return out.toIntArray()
+}
+
+/** The matches of one search, per block, found when first asked for. */
+private class MatchRanges(private val query: String?) {
+    private val byBlock = HashMap<String, Pair<String, IntArray>>()
+
+    fun of(blockId: String, text: String): IntArray {
+        val known = byBlock[blockId]
+        if (known != null && known.first === text) return known.second
+        return matchRangesIn(text, query).also { byBlock[blockId] = text to it }
+    }
+}
+
+/**
+ * Marks the matches ([ranges], in the whole block's text) that fall in this piece of it, which
+ * begins at [base] in the block; a match cut by the piece's edge is marked as far as it reaches.
+ * The one starting at [current] (in the block) is the one being shown.
+ */
+private fun AnnotatedString.withMatchRanges(ranges: IntArray, base: Int, current: Int): AnnotatedString {
+    if (ranges.isEmpty()) return this
+    val end = base + length
+    // The first match that ends past this piece's start.
+    var lo = 0
+    var hi = ranges.size / 2
+    while (lo < hi) {
+        val mid = (lo + hi) / 2
+        if (ranges[mid * 2 + 1] <= base) lo = mid + 1 else hi = mid
+    }
+    val others = SpanStyle(background = HighlightColor.copy(alpha = OTHER_MATCH_ALPHA))
+    val shown = SpanStyle(background = HighlightColor, color = OnHighlightColor)
+    val builder = AnnotatedString.Builder(this)
+    var k = lo
+    while (k < ranges.size / 2) {
+        val s0 = ranges[k * 2]
+        val e0 = ranges[k * 2 + 1]
+        if (s0 >= end) break
+        builder.addStyle(if (s0 == current) shown else others, (s0 - base).coerceAtLeast(0), (e0 - base).coerceAtMost(length))
+        k++
     }
     return builder.toAnnotatedString()
 }
