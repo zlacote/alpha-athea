@@ -713,6 +713,35 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
 
     // ---- Dialogs ---------------------------------------------------------
 
+    // A command was refused on the shared storage: Ayana offers to ask for it right then, once a
+    // run. Android 11 and later grant it on their own settings page; Android 10 in a dialog.
+    val askStorage = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    if (state.askStorage) {
+        val context = LocalContext.current
+        iatheiya.ayana.ui.common.AyanaConfirmDialog(
+            title = stringResource(R.string.storage_ask_title),
+            text = stringResource(R.string.storage_ask_text),
+            onConfirm = {
+                viewModel.dismissStorageAsk()
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    val own = android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        android.net.Uri.fromParts("package", context.packageName, null),
+                    )
+                    runCatching { context.startActivity(own) }.onFailure {
+                        runCatching {
+                            context.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }
+                    }
+                } else {
+                    askStorage.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            },
+            onDismiss = viewModel::dismissStorageAsk,
+            confirmLabel = stringResource(R.string.storage_ask_confirm),
+        )
+    }
+
     state.renameTargetId?.let { id ->
         val target = state.workspace.sessions.firstOrNull { it.id == id }
         if (target != null) {

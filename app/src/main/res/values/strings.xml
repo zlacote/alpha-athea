@@ -126,6 +126,9 @@
     <string name="settings_keys_esc_hint">Special keys are typed as escapes. For example, Home is \\e[H.</string>
     <string name="keys_reference">Key codes reference</string>
     <string name="settings_diag">Diagnostics</string>
+    <string name="storage_ask_title">Access to your files</string>
+    <string name="storage_ask_text">The last command was refused on the shared storage (/sdcard). Allow Ayana to reach all files, then run the command again.</string>
+    <string name="storage_ask_confirm">Allow</string>
     <string name="settings_diag_copy">Copy diagnostics</string>
     <string name="settings_diag_clear">Clear diagnostics</string>
     <string name="settings_diag_cleared">Diagnostics cleared</string>

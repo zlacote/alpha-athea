@@ -67,6 +67,8 @@ data class UiState(
     val renameTargetId: Long? = null,
     val deleteTargetId: Long? = null,
     val selectTextPayload: String? = null,
+    /** A command was refused on the shared storage, and Ayana may ask for access to it. */
+    val askStorage: Boolean = false,
 )
 
 /**
@@ -93,6 +95,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val signal = LongCommandSignal(application)
 
     /** When each running session's command started, on the monotonic clock. */
+    /** Storage access was offered in this run already: refused once, it is not asked again. */
+    private var storageOffered = false
     private val runStarted = HashMap<Long, Long>()
 
     /** Ayana is on screen; a long command's end then only vibrates, without a notification. */
@@ -147,6 +151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runStarted[session.id] = now
             } else if (!session.running && started != null) {
                 runStarted.remove(session.id)
+                if (refusedOnStorage(session)) offerStorageAccess()
                 val seconds = (now - started) / 1000
                 val long = seconds >= settings.longCommandSec
                 AyanaLog.log(
@@ -161,6 +166,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val alive = projection.sessions.mapTo(HashSet()) { it.id }
         runStarted.keys.retainAll(alive)
         keepAliveWhileRunning(runStarted.isNotEmpty())
+    }
+
+    /**
+     * True when the answer of the command that just ended says the shared storage refused it: a
+     * "Permission denied" (or "Operation not permitted") on a line, or for a command, that names it.
+     */
+    private fun refusedOnStorage(session: iatheiya.ayana.session.SessionView): Boolean {
+        val blocks = session.blocks
+        val output = blocks.lastOrNull()?.block as? iatheiya.ayana.core.model.OutputBlock ?: return false
+        val command = (blocks.getOrNull(blocks.size - 2)?.block as? iatheiya.ayana.core.model.CommandBlock)?.text.orEmpty()
+        val commandNamesStorage = STORAGE_PATHS.any { it in command }
+        return output.text.takeLast(STORAGE_SCAN_CHARS).lineSequence().any { line ->
+            REFUSALS.any { it in line } && (commandNamesStorage || STORAGE_PATHS.any { it in line })
+        }
+    }
+
+    /** Asks once per run, and only while access is missing. */
+    private fun offerStorageAccess() {
+        if (storageOffered || hasStorageAccess()) return
+        storageOffered = true
+        AyanaLog.log("access", "a command was refused on the shared storage")
+        _state.update { it.copy(askStorage = true) }
+    }
+
+    fun dismissStorageAsk() = _state.update { it.copy(askStorage = false) }
+
+    fun hasStorageAccess(): Boolean {
+        val app = getApplication<Application>()
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            androidx.core.content.ContextCompat.checkSelfPermission(app, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
     }
 
     /**
@@ -723,6 +762,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private companion object {
+        /** Where the shared storage shows up in paths. */
+        private val STORAGE_PATHS = listOf("/sdcard", "/storage/", "/mnt/sdcard")
+        private val REFUSALS = listOf("Permission denied", "Operation not permitted")
+        /** How much of the end of an answer is looked at for a refusal. */
+        private const val STORAGE_SCAN_CHARS = 4_000
+
         const val KEEPALIVE_DELAY_MS = 1000L
         const val SHELL_ASSET = "mkshrc"
     }
