@@ -3,15 +3,10 @@ package iatheiya.ayana.ui.common
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.core.animateDp
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SeekableTransitionState
 import androidx.compose.animation.core.rememberTransition
-import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,9 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import androidx.compose.animation.ContentTransform
@@ -46,8 +38,9 @@ import androidx.compose.ui.Modifier
  * [depth] orders the screens: a target deeper than the current one is a step in.
  *
  * With [back], the screen that back leads to, the back gesture is followed as it is made: the
- * screen shrinks into a rounded card that moves with the finger, the one under it already in
- * view. Let go, the card goes and [onBack] makes the step; taken back, the screen returns whole.
+ * screen slides away under the finger and the one it was opened over comes in behind it from the
+ * other side, a shorter way, as a phone's own settings do. Let go, the slide finishes and [onBack]
+ * makes the step; taken back, the screen slides home.
  */
 @OptIn(ExperimentalAnimationApi::class)
 @Composable
@@ -89,51 +82,32 @@ internal fun <T> ScreenSwap(
         modifier = modifier.fillMaxSize(),
         transitionSpec = {
             val held = gesture
-            if (held != null) backCard(held) else sidewaysSwap(forward = depth(targetState) >= depth(initialState))
+            if (held != null) backSlide(held) else sidewaysSwap(forward = depth(targetState) >= depth(initialState))
         },
-    ) { shown ->
-        // The card's corners round as it shrinks.
-        val card = gesture != null
-        val corner by transition.animateDp(label = "card") { if (it == EnterExitState.PostExit && card) CARD_RADIUS else 0.dp }
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    if (corner > 0.dp) {
-                        shape = RoundedCornerShape(corner)
-                        clip = true
-                    }
-                },
-        ) { content(shown) }
-    }
+    ) { shown -> content(shown) }
 }
 
 /** A back gesture in progress: [fromLeft] when the finger came in from the left edge. */
 private class BackGesture(val fromLeft: Boolean)
 
 /**
- * The screen being left shrinks toward the side the finger moves to and drifts after it, fading
- * only at the very end; the screen back comes out from under it, a little dim at first. Linear, so
- * the card stays with the finger.
+ * The screen being left slides the whole width the way the finger moves, staying with it; the
+ * screen back comes in behind it from the other side, from a quarter of the width away, so the two
+ * move as layers rather than as one strip. Linear, so the screen stays under the finger.
  */
-private fun backCard(gesture: BackGesture): ContentTransform {
+private fun backSlide(gesture: BackGesture): ContentTransform {
     val side = if (gesture.fromLeft) 1 else -1
-    val follow = tween<Float>(SCREEN_SWAP_MS, easing = LinearEasing)
-    val exit = scaleOut(follow, targetScale = CARD_SCALE, transformOrigin = TransformOrigin(if (gesture.fromLeft) 1f else 0f, 0.5f)) +
-        slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> side * width / CARD_SHIFT_SHARE } +
-        fadeOut(tween(CARD_FADE_MS, delayMillis = SCREEN_SWAP_MS - CARD_FADE_MS, easing = LinearEasing))
-    val enter = fadeIn(follow, initialAlpha = UNDER_CARD_ALPHA)
-    // The card stays above the screen coming out from under it.
+    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> side * width }
+    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -side * width / UNDER_SHIFT_SHARE } +
+        fadeIn(tween(SCREEN_SWAP_MS, easing = LinearEasing), initialAlpha = UNDER_ALPHA)
+    // The screen being left stays above the one coming in behind it.
     return ContentTransform(enter, exit, targetContentZIndex = -1f, sizeTransform = SizeTransform(clip = false))
 }
 
-/** How small the card gets at the end of the gesture. */
-private const val CARD_SCALE = 0.62f
-/** How far the card drifts toward the finger's side, as a share of the width. */
-private const val CARD_SHIFT_SHARE = 6
-private const val CARD_FADE_MS = 90
-private const val UNDER_CARD_ALPHA = 0.55f
-private val CARD_RADIUS = 28.dp
+/** The screen behind starts this share of the width away. */
+private const val UNDER_SHIFT_SHARE = 4
+/** How dim the screen behind starts. */
+private const val UNDER_ALPHA = 0.7f
 
 private fun sidewaysSwap(forward: Boolean): ContentTransform {
     val side = if (forward) 1 else -1
