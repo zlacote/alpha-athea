@@ -110,6 +110,7 @@ import iatheiya.ayana.R
 import iatheiya.ayana.core.model.CommandBlock
 import iatheiya.ayana.core.model.OutputBlock
 import iatheiya.ayana.transcript.BlockView
+import iatheiya.ayana.session.SearchHit
 import iatheiya.ayana.session.SearchState
 import iatheiya.ayana.session.SessionView
 import iatheiya.ayana.ui.common.ContextMenuRequest
@@ -184,7 +185,7 @@ private sealed interface DisplayItem {
 fun TranscriptView(
     session: SessionView,
     search: SearchState?,
-    scrollRequests: Flow<String>,
+    scrollRequests: Flow<SearchHit>,
     jumpToBottom: Flow<Unit>,
     pageScroll: Flow<Int>,
     previewLines: Int,
