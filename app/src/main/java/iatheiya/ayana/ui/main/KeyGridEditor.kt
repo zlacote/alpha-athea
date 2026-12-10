@@ -5,6 +5,7 @@ import androidx.compose.ui.geometry.Rect
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.LaunchedEffect
 import iatheiya.ayana.ui.common.PageFling
+import iatheiya.ayana.ui.common.pagePadding
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
@@ -158,7 +159,10 @@ fun KeyGridEditor(
                 .onGloballyPositioned { dragAt.gridBounds = it.boundsInRoot() }
                 .horizontalScroll(scroll, flingBehavior = paging),
         ) {
-            columns.forEachIndexed { columnIndex, columnKeys ->
+            // Whole pages, the last one filled out with empty slots: a page with only a few keys on
+            // it opens like any other, instead of the grid stopping short at the keys before it.
+            val shownColumns = columns + List(pagePadding(columns.size, colsVisible)) { emptyList() }
+            shownColumns.forEachIndexed { columnIndex, columnKeys ->
                 if (columnIndex > 0) {
                     Box(
                         Modifier

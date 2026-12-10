@@ -137,6 +137,11 @@ fun <T> EqualCellGrid(
                     if (tail > 0.dp) Spacer(Modifier.height(tail))
                 }
             }
+            // The last screen is a whole screen even when only part of it is filled: without the
+            // room after its keys, the strip could not scroll all the way to it, and stopped
+            // short, showing keys of the screen before.
+            val missing = pagePadding(columns.size, cols)
+            if (missing > 0) Spacer(Modifier.width((cellWidth + separatorWidth) * missing))
         }
     }
 }
@@ -146,6 +151,13 @@ fun <T> EqualCellGrid(
  * finger let go decides the page: a flick or a drag past [TURN_SHARE] of a page turns to the
  * next one in that direction; less goes back to the page the swipe began on.
  */
+/** The empty columns that fill out the last page of [columns] columns, [perPage] to a page. */
+internal fun pagePadding(columns: Int, perPage: Int): Int {
+    if (perPage <= 0) return 0
+    val pages = ((columns + perPage - 1) / perPage).coerceAtLeast(1)
+    return pages * perPage - columns
+}
+
 internal class PageFling(private val state: ScrollState, private val pageWidthPx: Float) : FlingBehavior {
     /** The page the strip last rested on: where the next swipe starts from. */
     private var settled = if (pageWidthPx > 0f) (state.value / pageWidthPx).roundToInt() else 0
