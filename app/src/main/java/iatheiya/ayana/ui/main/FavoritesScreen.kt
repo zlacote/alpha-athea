@@ -50,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.boundsInRoot
@@ -71,6 +72,8 @@ import iatheiya.ayana.ui.common.AyanaScrollHeader
 import iatheiya.ayana.ui.common.AyanaTextFieldDialog
 import iatheiya.ayana.ui.common.ContextMenuLayer
 import iatheiya.ayana.ui.common.ContextMenuRequest
+import iatheiya.ayana.ui.common.PressPoint
+import iatheiya.ayana.ui.common.remembersPress
 import iatheiya.ayana.ui.common.ContextMenuState
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
@@ -201,9 +204,9 @@ fun FavoritesScreen(
                 FavoriteRow(
                     favorite = favorite,
                     onUse = { onInsert(favorite.text) },
-                    onMenu = { bounds ->
+                    onMenu = { bounds, touch ->
                         contextMenu.show(
-                            ContextMenuRequest(bounds) {
+                            ContextMenuRequest(bounds, touch) {
                                 item(icon = Icons.Default.PlayArrow, text = runLabel) { onRun(favorite.text) }
                                 item(icon = Icons.Default.ContentCopy, text = copyLabel) { onCopy(favorite.text) }
                                 item(icon = Icons.Default.Edit, text = editLabel) { editTarget = favorite }
@@ -324,12 +327,13 @@ private fun FavoriteDivider() {
 private fun FavoriteRow(
     favorite: FavoriteCommand,
     onUse: () -> Unit,
-    onMenu: (Rect) -> Unit,
+    onMenu: (bounds: Rect, touch: Offset?) -> Unit,
 ) {
     val ink = MaterialTheme.colorScheme.onSurface
     var open by remember(favorite.id) { mutableStateOf(false) }
     var overflows by remember(favorite.text) { mutableStateOf(false) }
     var bounds by remember { mutableStateOf(Rect.Zero) }
+    val pressPoint = remember { PressPoint() }
     // Only an opening or folding by hand glides: a folded command shows folded from the start,
     // with no fold played as the screen opens.
     var foldByHand by remember { mutableStateOf(false) }
@@ -337,7 +341,8 @@ private fun FavoriteRow(
         Modifier
             .fillMaxWidth()
             .onGloballyPositioned { bounds = it.boundsInRoot() }
-            .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds) })
+            .remembersPress(pressPoint)
+            .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds, pressPoint.inRoot) })
             .foldGlide(foldByHand) { foldByHand = false }
             .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceM),
     ) {

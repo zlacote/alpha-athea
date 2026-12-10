@@ -113,6 +113,8 @@ import iatheiya.ayana.transcript.BlockView
 import iatheiya.ayana.session.SearchState
 import iatheiya.ayana.session.SessionView
 import iatheiya.ayana.ui.common.ContextMenuRequest
+import iatheiya.ayana.ui.common.PressPoint
+import iatheiya.ayana.ui.common.remembersPress
 import iatheiya.ayana.ui.common.LocalContextMenu
 import iatheiya.ayana.ui.theme.AccentColor
 import iatheiya.ayana.ui.theme.contentOn
@@ -612,6 +614,7 @@ private fun CommandBubble(
     val selectLabel = stringResource(R.string.select_text)
     val favoriteLabel = stringResource(R.string.add_to_favorites)
     var bubbleBounds by remember { mutableStateOf(Rect.Zero) }
+    val pressPoint = remember { PressPoint() }
     // Only a fold made by hand glides; one Ayana makes itself (the previous answer folding as a new
     // command goes out) snaps, so nothing above slides about while the new message lands.
     var foldByHand by remember { mutableStateOf(false) }
@@ -662,6 +665,7 @@ private fun CommandBubble(
                 // Clipped first, so the press shows in the bubble's own round shape, not as a
                 // square around it.
                 .clip(Ui.bubbleShape)
+                .remembersPress(pressPoint)
                 .combinedClickable(
                     interactionSource = pressSource,
                     // The press is shown by the wash below, in the bubble's own ink.
@@ -671,7 +675,7 @@ private fun CommandBubble(
                     onClick = {},
                     onLongClick = {
                         contextMenu?.show(
-                            ContextMenuRequest(bubbleBounds) {
+                            ContextMenuRequest(bubbleBounds, pressPoint.inRoot) {
                                 item(icon = Icons.Default.ContentCopy, text = copyLabel) { onCopy() }
                                 item(icon = Icons.Default.TextFields, text = selectLabel) { onSelectText() }
                                 if (onFavorite != null) item(icon = Icons.Default.Star, text = favoriteLabel) { onFavorite() }
