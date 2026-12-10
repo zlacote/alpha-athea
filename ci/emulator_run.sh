@@ -67,11 +67,38 @@ if WmOut=$(timeout 5 adb shell wm size 2>/dev/null); then
     H=$(echo "$WmParsed" | cut -d'x' -f2)
   fi
 fi
-timeout 5 adb shell input tap "$((W / 2))" "$((H - 220))" || true
+# Taps where an element really is, read from the screen's element tree; the fixed spot is only
+# a fallback. Fixed spots alone missed the input field, so the command was never typed.
+tap_element() {
+  local match="$1" fallback_x="$2" fallback_y="$3" point=""
+  if timeout 15 adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 \
+    && timeout 10 adb pull /sdcard/ui.xml "$LOG_DIR/ui.xml" > /dev/null 2>&1; then
+    point=$(python3 -I - "$LOG_DIR/ui.xml" "$match" <<'PY'
+import re, sys
+xml = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for node in re.findall(r"<node [^>]*>", xml):
+    if sys.argv[2] in node:
+        m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            print((x1 + x2) // 2, (y1 + y2) // 2)
+            break
+PY
+)
+  fi
+  echo "tap '$match' at ${point:-fallback $fallback_x $fallback_y}"
+  if [ -n "$point" ]; then
+    timeout 5 adb shell input tap $point || true
+  else
+    timeout 5 adb shell input tap "$fallback_x" "$fallback_y" || true
+  fi
+}
+
+tap_element 'class="android.widget.EditText"' "$((W / 2))" "$((H - 220))"
 sleep 1
 timeout 5 adb shell input text "echo%sayana-smoke" || true
 sleep 1
-timeout 5 adb shell input tap "$((W - 90))" "$((H - 220))" || true
+tap_element 'content-desc="Send"' "$((W - 90))" "$((H - 220))"
 sleep 4
 # run-as only works for debuggable builds (debug APK); ignore failure for release
 # One quoted string: adb joins its arguments into a single command line for the device's shell,
