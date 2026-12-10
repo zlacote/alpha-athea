@@ -13,10 +13,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -231,7 +230,7 @@ fun Modifier.backdropGap(backdrop: LiquidBackdrop?, blur: Dp = GAP_BLUR): Modifi
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
         .drawBehind {
             val radius = blur.toPx()
-            if (layer.renderEffect == null) layer.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+            if (layer.renderEffect == null) layer.renderEffect = steadyBlur(radius).asComposeRenderEffect()
             // Recorded with a margin of the blur radius on every side, so the blur at the gap's
             // edges is made of the real neighbouring backdrop, not of clamped edge pixels.
             val margin = radius * 2

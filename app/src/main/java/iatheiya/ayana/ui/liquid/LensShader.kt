@@ -12,6 +12,9 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.platform.LocalDensity
 import iatheiya.ayana.util.AyanaLog
 import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 import kotlin.math.sin
 
 /**
@@ -75,7 +78,7 @@ internal class LensEffect(
         // The backdrop is blurred first, then the lens bends the blurred image.
         val built = RenderEffect.createChainEffect(
             RenderEffect.createRuntimeShaderEffect(shader, "content"),
-            RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP),
+            steadyBlur(blurPx),
         ).asComposeRenderEffect()
         applied = values
         effect = built
@@ -108,6 +111,42 @@ private fun createLensEffect(density: Float): LensEffect? = try {
 private const val DEGREES_TO_RADIANS = 0.017453292f
 
 /**
+ * A blur of [radiusPx] that holds still while the content under it moves.
+ *
+ * A strong blur is not computed at full size: the picture is shrunk (by 2, 4, 8...), blurred and
+ * stretched back. The grid it is shrunk on stays put while the chat scrolls under it, so a thin
+ * line of text fell on that grid differently from one pixel to the next and the blur flickered:
+ * lines pulsing brighter and dimmer as the text slid by. Here the detail too fine for that grid is
+ * softened first, at full size, so nothing is left for the grid to catch; the main blur is reduced
+ * by as much, so the two together blur exactly as much as asked.
+ */
+@RequiresApi(Build.VERSION_CODES.S)
+internal fun steadyBlur(radiusPx: Float): RenderEffect {
+    val sigma = radiusToSigma(radiusPx)
+    var shrink = 1f
+    while (sigma / shrink > FULL_SIZE_SIGMA) shrink *= 2f
+    if (shrink == 1f) return RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+    val preSigma = min(PRE_SIGMA_PER_SHRINK * shrink, FULL_SIZE_SIGMA - 0.5f)
+    val mainSigma = sqrt(max(sigma * sigma - preSigma * preSigma, MIN_SIGMA * MIN_SIGMA))
+    val pre = sigmaToRadius(preSigma)
+    val main = sigmaToRadius(mainSigma)
+    return RenderEffect.createChainEffect(
+        RenderEffect.createBlurEffect(main, main, Shader.TileMode.CLAMP),
+        RenderEffect.createBlurEffect(pre, pre, Shader.TileMode.CLAMP),
+    )
+}
+
+// How Android turns a blur radius into the spread of the blur, and back.
+private fun radiusToSigma(radius: Float): Float = 0.57735f * radius + 0.5f
+private fun sigmaToRadius(sigma: Float): Float = ((sigma - 0.5f) / 0.57735f).coerceAtLeast(0.01f)
+
+/** The largest spread blurred at full size; a larger one is blurred on a shrunk picture. */
+private const val FULL_SIZE_SIGMA = 4f
+/** How much fine detail is softened first, per step the picture is shrunk by. */
+private const val PRE_SIGMA_PER_SHRINK = 0.5f
+private const val MIN_SIGMA = 0.6f
+
+/**
  * Lens in AGSL. Inside a rounded rectangle the backdrop is sampled from nearer the
  * centre, so it is magnified toward the rim. The bend follows a circular profile:
  * strongest at the rim and falling to zero across the bezel, and toward the middle line of a
@@ -133,16 +172,25 @@ float roundBoxSdf(float2 p, float2 halfSize, float r) {
     return length(max(d, float2(0.0))) + min(max(d.x, d.y), 0.0) - r;
 }
 
-// The outward direction, turning smoothly. Taken as the nearest edge's normal it jumped by a
-// right angle along each corner's diagonal, and the bend drew that seam as a crease from every
-// corner of a large surface. A soft maximum of the two edge distances blends them across the
-// diagonal over a few pixels of the bezel, and in the round corner it is the corner's own normal.
-float2 outwardNormal(float2 p, float2 halfSize, float r, float softness) {
-    float2 d = abs(p) - halfSize + float2(r);
-    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+// The slope of the glass: which way its surface falls toward the rim, and how steeply, as one
+// surface over the whole shape. It is the gradient of a smoothed distance to the edge.
+//
+// The distance of a rounded rectangle is built in one quarter and mirrored (the abs()), and its
+// gradient turns over where the quarters meet: along the middle lines, and across each corner's
+// diagonal. Taken as it is, the outward direction jumped there, from left to right or from up to
+// down, and a strong bend tore the picture along those lines: a round button fell into four
+// pieces, a long one into two. Here the mirror is a smooth one, sqrt(x*x + e*e), so on a middle
+// line the slope across it passes through zero instead of turning over; and the two edge
+// distances are blended with a soft maximum, so across a diagonal the direction turns smoothly.
+// Where the halves meet the slope is flat, and so is the bend: the picture runs through unbroken.
+// Its length is at most 1, at the rim.
+float2 glassSlope(float2 p, float2 halfSize, float r, float softness) {
+    float2 e = float2(softness);
+    float2 smoothAbs = sqrt(p * p + e * e);
+    float2 d = smoothAbs - halfSize + float2(r);
     float2 k = d / softness;
     float2 soft = softness * (max(k, float2(0.0)) + log(float2(1.0) + exp(-abs(k))));
-    return s * normalize(soft + float2(1e-4));
+    return normalize(soft + float2(1e-4)) * (p / smoothAbs);
 }
 
 // 1 at the rim, 0 at the inner edge of the bezel, along a quarter circle.
@@ -167,7 +215,9 @@ half4 main(float2 xy) {
     }
     float minHalf = min(halfSize.x, halfSize.y);
     float bezelWidth = min(bezel, minHalf);
-    float2 n = outwardNormal(p, halfSize, r, max(bezelWidth * 0.25, 1.0));
+    float2 slope = glassSlope(p, halfSize, r, max(bezelWidth * 0.25, 1.0));
+    // The direction alone, for the light; the bend and the fringe follow the slope itself.
+    float2 n = normalize(slope + float2(1e-6));
 
     float depth = clamp(-sdf / bezelWidth, 0.0, 1.0);
     float edge = circleMap(1.0 - depth);
@@ -187,15 +237,15 @@ half4 main(float2 xy) {
     // scaled to real pixels and keyed to the edge, not to the bend, so it stays visible
     // even with little or no bend. 14px at full strength reads clearly at the rim.
     float spread = chroma * edge * 14.0 * joined;
-    half rChannel = content.eval(xy - n * (shift + spread)).r;
-    half gChannel = content.eval(xy - n * shift).g;
-    half bChannel = content.eval(xy - n * (shift - spread)).b;
+    half rChannel = content.eval(xy - slope * (shift + spread)).r;
+    half gChannel = content.eval(xy - slope * shift).g;
+    half bChannel = content.eval(xy - slope * (shift - spread)).b;
     half3 refracted = half3(rChannel, gChannel, bChannel);
 
     // The highlight is brightest where the rim faces the light and fades around the edge, and
     // toward the middle line as the bend does.
     float2 light = normalize(lightDir);
-    float facing = max(dot(n, -light), 0.0);
+    float facing = max(dot(n, -light), 0.0) * min(length(slope), 1.0);
     float rimBand = 1.0 - smoothstep(0.0, highlightWidth, -sdf);
     refracted += half3(facing * facing * rimBand * joined * highlightStrength);
 
