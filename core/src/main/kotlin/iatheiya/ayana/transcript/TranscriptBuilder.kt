@@ -215,7 +215,9 @@ class TranscriptBuilder(
         val wanted = (end - STREAM_RENDER_TAIL).coerceAtLeast(0L)
         val stepped = (wanted + STREAM_RENDER_STEP - 1) / STREAM_RENDER_STEP * STREAM_RENDER_STEP
         val from = (stepped - runningDropped).coerceIn(0L, runningText.length.toLong()).toInt()
-        return runningText.from(runningText.lineStartAtOrAfter(from))
+        // On a line when there is one ahead; output with no line breaks starts where it is.
+        val line = runningText.lineStartAtOrAfter(from)
+        return runningText.from(if (line < runningText.length) line else from)
     }
 
     private fun finishRunning(exitCode: Int?) {
