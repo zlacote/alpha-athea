@@ -1,5 +1,14 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.geometry.Rect
+import iatheiya.ayana.ui.common.ContextMenuLayer
+import iatheiya.ayana.ui.common.ContextMenuRequest
+import iatheiya.ayana.ui.common.ContextMenuState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -49,10 +58,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import iatheiya.ayana.R
 import iatheiya.ayana.session.SessionView
-import iatheiya.ayana.ui.common.AyanaMenuHost
 import iatheiya.ayana.ui.common.AyanaPill
 import iatheiya.ayana.ui.common.AyanaPillIcon
-import iatheiya.ayana.ui.common.rememberAyanaMenu
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
@@ -88,6 +95,9 @@ fun SessionsDrawerContent(
     // on screen (its own frosted glass, its shade, the sessions scrolling by). So the drawer, all
     // of it, is recorded into its own backdrop, and the pill lies over it, outside it.
     val drawerBackdrop = rememberLiquidBackdrop()
+    // A held session's menu is the same glass as every other menu: drawn in the drawer itself, over
+    // the drawer as it is seen, not in a grey popup window that cannot see what is under it.
+    val sessionMenu = remember { ContextMenuState() }
 
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
@@ -136,6 +146,7 @@ fun SessionsDrawerContent(
                         ) {
                             ordered.forEach { session ->
                                 SessionRow(
+                                    menuState = sessionMenu,
                                     session = session,
                                     selected = session.id == currentSessionId,
                                     onSelect = { onSelectSession(session.id) },
@@ -168,6 +179,10 @@ fun SessionsDrawerContent(
             }
         }
 
+        CompositionLocalProvider(LocalLiquidBackdrop provides drawerBackdrop) {
+            Box(Modifier.matchParentSize().zIndex(1f)) { ContextMenuLayer(sessionMenu) }
+        }
+
         // The compact pill, as at the top right of the main screen, left-aligned: glass over the
         // drawer, bending and blurring it as it is seen.
         CompositionLocalProvider(LocalLiquidBackdrop provides drawerBackdrop) {
@@ -197,6 +212,7 @@ fun SessionsDrawerContent(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionRow(
+    menuState: ContextMenuState,
     session: SessionView,
     selected: Boolean,
     onSelect: () -> Unit,
@@ -205,17 +221,33 @@ private fun SessionRow(
     onDelete: () -> Unit,
     pulsePeriodMs: Int,
 ) {
-    val menu = rememberAyanaMenu()
+    // Read here: the menu's items are composed in the drawer's menu layer, not in this row.
+    val renameLabel = stringResource(R.string.menu_rename)
+    val pinLabel = stringResource(if (session.pinned) R.string.menu_unpin else R.string.menu_pin)
+    val deleteLabel = stringResource(R.string.menu_delete)
+    var rowBounds by remember { mutableStateOf(Rect.Zero) }
 
     Box(
         Modifier
             .fillMaxWidth()
+            .onGloballyPositioned { rowBounds = it.boundsInRoot() }
             // Full-bleed selection, like before — edge to edge, no pill.
             .background(
                 if (selected) Glass.SELECTED
                 else Color.Transparent
             )
-            .combinedClickable(onClick = onSelect, onLongClick = menu::open),
+            .combinedClickable(
+                onClick = onSelect,
+                onLongClick = {
+                    menuState.show(
+                        ContextMenuRequest(rowBounds) {
+                            item(icon = Icons.Default.Edit, text = renameLabel) { onRename() }
+                            item(icon = Icons.Default.PushPin, text = pinLabel, crossed = session.pinned) { onTogglePin() }
+                            item(icon = Icons.Default.Delete, text = deleteLabel, tinted = true) { onDelete() }
+                        },
+                    )
+                },
+            ),
     ) {
         Row(
             Modifier.padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
@@ -239,24 +271,6 @@ private fun SessionRow(
                     modifier = Modifier.size(15.dp),
                 )
                 Spacer(Modifier.width(2.dp))
-            }
-            AyanaMenuHost(menu) {
-                item(
-                    icon = Icons.Default.Edit,
-                    text = stringResource(R.string.menu_rename),
-                ) { onRename() }
-                item(
-                    icon = Icons.Default.PushPin,
-                    text = stringResource(
-                        if (session.pinned) R.string.menu_unpin else R.string.menu_pin
-                    ),
-                    crossed = session.pinned,
-                ) { onTogglePin() }
-                item(
-                    icon = Icons.Default.Delete,
-                    text = stringResource(R.string.menu_delete),
-                    tinted = true,
-                ) { onDelete() }
             }
         }
     }

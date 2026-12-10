@@ -312,7 +312,7 @@ private fun FavoriteField(
 private fun FavoriteDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = Ui.screenGutter),
-        thickness = Dp.Hairline,
+        thickness = DIVIDER_THICKNESS,
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = DIVIDER_ALPHA),
     )
 }
@@ -344,7 +344,9 @@ private fun FavoriteRow(
             .remembersPress(pressPoint)
             .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds, pressPoint.inRoot) })
             .foldGlide(!open, foldByHand) { foldByHand = false }
-            .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceM),
+            .heightIn(min = FAVORITE_MIN_HEIGHT)
+            .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceL),
+        verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Ui.spaceS)) {
             Text(
@@ -392,4 +394,8 @@ private const val FAVORITE_PREVIEW_LINES = 4
 /** How many lines the field at the bottom grows to before it scrolls. */
 private const val FIELD_MAX_LINES = 5
 private val PIN_SIZE = 15.dp
-private const val DIVIDER_ALPHA = 0.12f
+private const val DIVIDER_ALPHA = 0.22f
+private val DIVIDER_THICKNESS = 1.dp
+
+/** The least height of a row: a one-line command gets as much room as a few lines would. */
+private val FAVORITE_MIN_HEIGHT = 64.dp
