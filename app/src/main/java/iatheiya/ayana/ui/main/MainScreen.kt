@@ -598,9 +598,7 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                 contentTopPadding = statusBarTop + Ui.topBarContentTop,
                                 contentBottomPadding = overlayBottom,
                                 onAreaResized = viewModel::onTranscriptAreaResized,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
+                                modifier = Modifier.fillMaxSize(),
                             )
                         } else key(current.id) {
                             // Each chat its own list: nothing of one (its items, its scroll) shows in another.
@@ -633,7 +631,9 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                 onSelectCommandText = viewModel::showSelectText,
                                 onAddToFavorites = if (state.workspace.settings.favoritesEnabled) viewModel::addFavorite else null,
                                 onAreaResized = viewModel::onTranscriptAreaResized,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
                             )
                         }
                         // The top shade and the glow of a running command are part of what the glass
