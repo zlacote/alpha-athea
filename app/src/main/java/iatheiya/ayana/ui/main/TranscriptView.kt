@@ -536,6 +536,7 @@ fun TranscriptView(
                                             currentMatch = block.id == currentMatchId,
                                             currentAt = currentAtIn(block.id, block.text, search),
                                             matchTicket = matchTicket,
+                                            matchRanges = matchRanges,
                                             virtualizeEnabled = virtualizeLargeOutput,
                                             previewLines = previewLines,
                                             jumpToBottom = jumpToBottom,
@@ -867,6 +868,7 @@ private fun OutputPanel(
     /** Where the search match being shown starts in this output; -1 when it is elsewhere. */
     currentAt: Int,
     matchTicket: MatchTicket,
+    matchRanges: MatchRanges,
     virtualizeEnabled: Boolean,
     previewLines: Int,
     jumpToBottom: Flow<Unit>,
