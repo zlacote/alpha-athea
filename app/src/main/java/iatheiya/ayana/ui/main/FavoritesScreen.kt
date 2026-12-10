@@ -334,8 +334,8 @@ private fun FavoriteRow(
     var overflows by remember(favorite.text) { mutableStateOf(false) }
     var bounds by remember { mutableStateOf(Rect.Zero) }
     val pressPoint = remember { PressPoint() }
-    // Only an opening or folding by hand glides: a folded command shows folded from the start,
-    // with no fold played as the screen opens.
+    // Opening and folding glide; a folded command shows folded from the start, with no fold
+    // played as the screen opens.
     var foldByHand by remember { mutableStateOf(false) }
     Column(
         Modifier
@@ -343,7 +343,7 @@ private fun FavoriteRow(
             .onGloballyPositioned { bounds = it.boundsInRoot() }
             .remembersPress(pressPoint)
             .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds, pressPoint.inRoot) })
-            .foldGlide(foldByHand) { foldByHand = false }
+            .foldGlide(!open, foldByHand) { foldByHand = false }
             .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceM),
     ) {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Ui.spaceS)) {

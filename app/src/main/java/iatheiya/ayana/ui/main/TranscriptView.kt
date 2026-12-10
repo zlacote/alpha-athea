@@ -1,6 +1,8 @@
 package iatheiya.ayana.ui.main
 
 import iatheiya.ayana.ui.common.foldGlide
+import iatheiya.ayana.ui.common.FoldFollow
+import iatheiya.ayana.ui.common.LocalFoldFollow
 import iatheiya.ayana.ui.common.pressWash
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.unit.LayoutDirection
@@ -91,6 +93,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -457,96 +460,106 @@ fun TranscriptView(
                 return@BoxWithConstraints
             }
 
-            LazyColumn(
-                state = listState,
-                reverseLayout = true,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (pinchZoomEnabled) Modifier.pinchToZoom(onTranscriptFontZoom) else Modifier),
-                contentPadding = remember(contentTopPadding, contentBottomPadding, contentBottomPaddingNow) {
-                    LivePadding(
-                        top = contentTopPadding + Ui.contentPaddingV,
-                        bottom = contentBottomPaddingNow ?: { contentBottomPadding },
-                    )
-                },
-            ) {
-                items(listItems, key = ::listKeyOf) { item ->
-                    Box(Modifier.flyingItem(flight, listKeyOf(item))) {
-                        when (item) {
-                            is DisplayItem.Block -> {
-                                val view = item.view
-                                when (val block = view.block) {
-                                    is CommandBlock -> CommandBubble(
-                                        block = block,
-                                        collapsed = view.collapsed,
-                                        maxWidth = maxBubbleWidth,
-                                        previewLines = previewLines,
-                                        currentMatch = block.id == currentMatchId,
-                                        currentAt = currentAtIn(block.id, block.text, search),
-                                        matchTicket = matchTicket,
-                                        scrollInside = virtualizeLargeOutput,
-                                        query = search?.query,
-                                        onToggle = { onToggleBlock(block.id) },
-                                        onCopy = { onCopyCommand(block.text) },
-                                        onSelectText = { onSelectCommandText(block.text) },
-                                        onFavorite = onAddToFavorites?.let { add -> { add(block.text) } },
-                                    )
-                                    is OutputBlock -> OutputPanel(
-                                        block = block,
-                                        collapsed = view.collapsed,
-                                        query = search?.query,
-                                        currentMatch = block.id == currentMatchId,
-                                        currentAt = currentAtIn(block.id, block.text, search),
-                                        matchTicket = matchTicket,
-                                        virtualizeEnabled = virtualizeLargeOutput,
-                                        previewLines = previewLines,
-                                        jumpToBottom = jumpToBottom,
-                                        onToggle = { onToggleBlock(block.id) },
-                                        onCopy = onCopyOutput,
-                                    )
+            // An item folded or opened by hand keeps its top where it is: the list scrolls by what
+            // it grows, so its bottom moves instead (the list is laid out from the bottom up).
+            var listTop by remember { mutableStateOf(0f) }
+            val topPaddingPx by rememberUpdatedState(with(LocalDensity.current) { (contentTopPadding + Ui.contentPaddingV).toPx() })
+            val foldFollow = remember(listState) {
+                FoldFollow(viewportTop = { listTop + topPaddingPx }, scrollBy = { listState.dispatchRawDelta(it) })
+            }
+            CompositionLocalProvider(LocalFoldFollow provides foldFollow) {
+                LazyColumn(
+                    state = listState,
+                    reverseLayout = true,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned { listTop = it.positionInRoot().y }
+                        .then(if (pinchZoomEnabled) Modifier.pinchToZoom(onTranscriptFontZoom) else Modifier),
+                    contentPadding = remember(contentTopPadding, contentBottomPadding, contentBottomPaddingNow) {
+                        LivePadding(
+                            top = contentTopPadding + Ui.contentPaddingV,
+                            bottom = contentBottomPaddingNow ?: { contentBottomPadding },
+                        )
+                    },
+                ) {
+                    items(listItems, key = ::listKeyOf) { item ->
+                        Box(Modifier.flyingItem(flight, listKeyOf(item))) {
+                            when (item) {
+                                is DisplayItem.Block -> {
+                                    val view = item.view
+                                    when (val block = view.block) {
+                                        is CommandBlock -> CommandBubble(
+                                            block = block,
+                                            collapsed = view.collapsed,
+                                            maxWidth = maxBubbleWidth,
+                                            previewLines = previewLines,
+                                            currentMatch = block.id == currentMatchId,
+                                            currentAt = currentAtIn(block.id, block.text, search),
+                                            matchTicket = matchTicket,
+                                            scrollInside = virtualizeLargeOutput,
+                                            query = search?.query,
+                                            onToggle = { onToggleBlock(block.id) },
+                                            onCopy = { onCopyCommand(block.text) },
+                                            onSelectText = { onSelectCommandText(block.text) },
+                                            onFavorite = onAddToFavorites?.let { add -> { add(block.text) } },
+                                        )
+                                        is OutputBlock -> OutputPanel(
+                                            block = block,
+                                            collapsed = view.collapsed,
+                                            query = search?.query,
+                                            currentMatch = block.id == currentMatchId,
+                                            currentAt = currentAtIn(block.id, block.text, search),
+                                            matchTicket = matchTicket,
+                                            virtualizeEnabled = virtualizeLargeOutput,
+                                            previewLines = previewLines,
+                                            jumpToBottom = jumpToBottom,
+                                            onToggle = { onToggleBlock(block.id) },
+                                            onCopy = onCopyOutput,
+                                        )
+                                    }
                                 }
-                            }
-                            is DisplayItem.Chunk -> {
-                                // Huge fully-expanded block split into outer items — true virtualization
-                                // No inner scroll, no label, fully visible but composed only when on screen.
-                                Column(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .background(
-                                            if (item.blockId == currentMatchId) MaterialTheme.colorScheme.primary.copy(alpha = Ui.highlightAlpha)
-                                            else androidx.compose.ui.graphics.Color.Transparent
-                                        )
-                                        .padding(horizontal = Ui.outputPaddingH, vertical = if (item.isFirst) Ui.headerPaddingV else 0.dp)
-                                ) {
-                                    if (item.isFirst && item.exitCode != null && item.exitCode != 0) {
-                                        Text(
-                                            text = stringResource(R.string.exit_code, item.exitCode),
-                                            color = MaterialTheme.colorScheme.error,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(bottom = Ui.keyRowPaddingV),
-                                        )
-                                    }
-                                    val blockAt = if (item.blockId == currentMatchId) currentAtIn(item.blockId, item.text, search) else -1
-                                    val chunkAt = (blockAt - item.start).takeIf { blockAt >= 0 && it in 0 until item.chunk.length } ?: -1
-                                    val reveal = rememberMatchReveal(chunkAt, matchTicket)
-                                    ClearableSelection {
-                                        Text(
-                                            text = remember(item.chunk, search?.query, chunkAt) { item.chunk.withSearchHighlights(search?.query, chunkAt) },
-                                            style = codeStyle(),
-                                            color = MaterialTheme.colorScheme.onBackground,
-                                            onTextLayout = reveal::laidOut,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .bringIntoViewRequester(reveal.requester),
-                                        )
-                                    }
-                                    if (item.isLast) {
-                                        OutputFooter(
-                                            expandable = true,
-                                            collapsed = false,
-                                            onCopy = { onCopyOutput(item.text.trimCommand()) },
-                                            onToggle = { onToggleBlock(item.blockId) },
-                                        )
+                                is DisplayItem.Chunk -> {
+                                    // Huge fully-expanded block split into outer items — true virtualization
+                                    // No inner scroll, no label, fully visible but composed only when on screen.
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                if (item.blockId == currentMatchId) MaterialTheme.colorScheme.primary.copy(alpha = Ui.highlightAlpha)
+                                                else androidx.compose.ui.graphics.Color.Transparent
+                                            )
+                                            .padding(horizontal = Ui.outputPaddingH, vertical = if (item.isFirst) Ui.headerPaddingV else 0.dp)
+                                    ) {
+                                        if (item.isFirst && item.exitCode != null && item.exitCode != 0) {
+                                            Text(
+                                                text = stringResource(R.string.exit_code, item.exitCode),
+                                                color = MaterialTheme.colorScheme.error,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(bottom = Ui.keyRowPaddingV),
+                                            )
+                                        }
+                                        val blockAt = if (item.blockId == currentMatchId) currentAtIn(item.blockId, item.text, search) else -1
+                                        val chunkAt = (blockAt - item.start).takeIf { blockAt >= 0 && it in 0 until item.chunk.length } ?: -1
+                                        val reveal = rememberMatchReveal(chunkAt, matchTicket)
+                                        ClearableSelection {
+                                            Text(
+                                                text = remember(item.chunk, search?.query, chunkAt) { item.chunk.withSearchHighlights(search?.query, chunkAt) },
+                                                style = codeStyle(),
+                                                color = MaterialTheme.colorScheme.onBackground,
+                                                onTextLayout = reveal::laidOut,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .bringIntoViewRequester(reveal.requester),
+                                            )
+                                        }
+                                        if (item.isLast) {
+                                            OutputFooter(
+                                                expandable = true,
+                                                collapsed = false,
+                                                onCopy = { onCopyOutput(item.text.trimCommand()) },
+                                                onToggle = { onToggleBlock(item.blockId) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -649,8 +662,8 @@ private fun CommandBubble(
     val favoriteLabel = stringResource(R.string.add_to_favorites)
     var bubbleBounds by remember { mutableStateOf(Rect.Zero) }
     val pressPoint = remember { PressPoint() }
-    // Only a fold made by hand glides; one Ayana makes itself (the previous answer folding as a new
-    // command goes out) snaps, so nothing above slides about while the new message lands.
+    // A fold made by hand keeps the top in place and moves the bottom; one Ayana makes itself (the
+    // previous answer folding as a new command goes out) glides with the send (see foldGlide).
     var foldByHand by remember { mutableStateOf(false) }
     val toggle = {
         foldByHand = true
@@ -743,7 +756,7 @@ private fun CommandBubble(
                 // Folding and opening glide, instead of the bubble snapping to its new height.
                 Column(
                     Modifier
-                        .foldGlide(foldByHand) { foldByHand = false }
+                        .foldGlide(collapsed, foldByHand) { foldByHand = false }
                         .padding(start = Ui.bubblePaddingH, end = Ui.bubblePaddingH, top = Ui.bubblePaddingTop, bottom = Ui.bubblePaddingBottom),
                 ) {
                     if (collapsed && collapsible) {
@@ -832,7 +845,7 @@ private fun OutputPanel(
     onToggle: () -> Unit,
     onCopy: (String) -> Unit,
 ) {
-    // Only a fold made by hand glides; the one Ayana makes itself when a new command goes out snaps.
+    // A fold by hand keeps the top in place; the one Ayana makes as a command goes out glides with it.
     var foldByHand by remember { mutableStateOf(false) }
     val toggle = {
         foldByHand = true
@@ -847,7 +860,7 @@ private fun OutputPanel(
                 if (block.running) {
                     Modifier
                 } else {
-                    Modifier.foldGlide(foldByHand) { foldByHand = false }
+                    Modifier.foldGlide(collapsed, foldByHand) { foldByHand = false }
                 },
             )
             .padding(horizontal = Ui.outputPaddingH, vertical = Ui.headerPaddingV)
