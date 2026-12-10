@@ -70,22 +70,36 @@ fi
 # Taps where an element really is, read from the screen's element tree; the fixed spot is only
 # a fallback. Fixed spots alone missed the input field, so the command was never typed.
 tap_element() {
-  local match="$1" fallback_x="$2" fallback_y="$3" point=""
-  if timeout 15 adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 \
-    && timeout 10 adb pull /sdcard/ui.xml "$LOG_DIR/ui.xml" > /dev/null 2>&1; then
-    point=$(python3 -I - "$LOG_DIR/ui.xml" "$match" <<'PY'
+  local match="$1" fallback_x="$2" fallback_y="$3" point="" attempt
+  # A dump can fail while the screen is still animating: tried a few times.
+  for attempt in 1 2 3; do
+    rm -f "$LOG_DIR/ui.xml"
+    if timeout 20 adb shell uiautomator dump /sdcard/ui.xml > "$LOG_DIR/ui_dump_$attempt.txt" 2>&1 \
+      && timeout 10 adb pull /sdcard/ui.xml "$LOG_DIR/ui.xml" > /dev/null 2>&1; then
+      point=$(python3 -I - "$LOG_DIR/ui.xml" "$match" <<'PY'
 import re, sys
 xml = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-for node in re.findall(r"<node [^>]*>", xml):
+nodes = re.findall(r"<node [^>]*>", xml)
+for node in nodes:
     if sys.argv[2] in node:
         m = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
         if m:
             x1, y1, x2, y2 = map(int, m.groups())
             print((x1 + x2) // 2, (y1 + y2) // 2)
             break
+else:
+    # Not found: what the screen holds goes to the job log, to see what to look for instead.
+    for node in nodes[:80]:
+        keep = re.findall(r'(class|text|content-desc|focusable|bounds)="([^"]*)"', node)
+        print("  node " + " ".join(k + "=" + v for k, v in keep if v), file=sys.stderr)
 PY
 )
-  fi
+      [ -n "$point" ] && break
+    else
+      cat "$LOG_DIR/ui_dump_$attempt.txt"
+    fi
+    sleep 2
+  done
   echo "tap '$match' at ${point:-fallback $fallback_x $fallback_y}"
   if [ -n "$point" ]; then
     timeout 5 adb shell input tap $point || true
