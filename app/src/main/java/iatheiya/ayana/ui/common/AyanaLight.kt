@@ -146,10 +146,14 @@ private class SpotLight {
     private val dst = android.graphics.RectF()
 
     fun draw(canvas: android.graphics.Canvas, w: Int, h: Int, cycle: Float?) {
-        // The picture is a square as wide as the box, the emblem in its middle; it reaches past a
-        // box shorter than it is wide, so it is cut to the box.
-        val image = Spots.emblem(w)
-        dst.set(0f, (h - w) / 2f, w.toFloat(), (h + w) / 2f)
+        // The picture is a square in the middle of the box, the emblem in its middle; it reaches a
+        // little past a box shorter than it is wide, so it is cut to the box. On a wide screen the
+        // square is held to the box's height, as on a phone, instead of growing with the width
+        // until only a slice of its middle showed.
+        val side = lightSide(w, h)
+        val image = Spots.emblem(side)
+        val left = (w - side) / 2f
+        dst.set(left, (h - side) / 2f, left + side, (h + side) / 2f)
         canvas.save()
         canvas.clipRect(0, 0, w, h)
         drawLight(canvas, image, w, h, cycle)
@@ -170,10 +174,11 @@ private class SpotLight {
         layPaint.alpha = (255 * SWELL_FLOOR).toInt()
         canvas.drawBitmap(image, null, dst, layPaint)
         // The bright pass, seen only through a band that travels from the lower end to the upper.
-        val band = w / SWELL_WAVES
+        val side = dst.width()
+        val band = side / SWELL_WAVES
         val shift = band * cycle
         swellPaint.shader = LinearGradient(
-            shift, h - shift, shift + band, h - shift - band,
+            dst.left + shift, h - shift, dst.left + shift + band, h - shift - band,
             SWELL_COLOURS, SWELL_AT, Shader.TileMode.REPEAT,
         )
         val layer = canvas.saveLayer(0f, 0f, w.toFloat(), h.toFloat(), layerPaint)
@@ -193,9 +198,15 @@ private const val EMBLEM_MARGIN = (1 - EMBLEM_SHARE) / 2
  * it will be shown in), so the screen that shows it opens on its first frame without stopping to
  * paint it.
  */
-fun warmLight(widthPx: Int) {
-    if (widthPx > 0) Spots.emblem(widthPx)
+fun warmLight(widthPx: Int, heightPx: Int) {
+    if (widthPx > 0 && heightPx > 0) Spots.emblem(lightSide(widthPx, heightPx))
 }
+
+/** The light's square in a box [w] by [h]: as wide as the box, but no wider than on a phone for that height. */
+private fun lightSide(w: Int, h: Int): Int = minOf(w, (h * SIDE_PER_HEIGHT).toInt()).coerceAtLeast(1)
+
+/** The widest the light's square gets for the height of its box: what a phone's width gives it. */
+private const val SIDE_PER_HEIGHT = 4f / 3f
 
 /** The spots, and the pictures painted from them. */
 private object Spots {

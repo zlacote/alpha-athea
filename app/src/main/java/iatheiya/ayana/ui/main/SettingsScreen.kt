@@ -39,7 +39,6 @@ import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -131,9 +130,8 @@ internal fun SettingsScreen(
 ) {
     val context = LocalContext.current
 
-    // Inside settings, back steps out of a sub-room first; at the root the outer
-    // handler (in MainScreen) closes settings. The back arrow follows the same rule.
-    BackHandler(enabled = pane != SettingsPane.ROOT) { onPaneChange(SettingsPane.ROOT) }
+    // Inside settings, back steps out of a sub-room first (the swap below follows the gesture);
+    // at the root the outer swap (in MainScreen) closes settings. The back arrow follows the same rule.
     val handleBack: () -> Unit = {
         if (pane != SettingsPane.ROOT) onPaneChange(SettingsPane.ROOT) else onBack()
     }
@@ -141,12 +139,18 @@ internal fun SettingsScreen(
     // The light About shows is painted now, away from the main thread, so About opens with it
     // already shimmering instead of stopping on its first frame to paint it.
     val windowWidth = LocalWindowInfo.current.containerSize.width
-    LaunchedEffect(windowWidth) {
-        withContext(Dispatchers.Default) { warmLight(windowWidth) }
+    val lightHeight = with(LocalDensity.current) { ABOUT_LIGHT_HEIGHT.roundToPx() }
+    LaunchedEffect(windowWidth, lightHeight) {
+        withContext(Dispatchers.Default) { warmLight(windowWidth, lightHeight) }
     }
 
     AyanaScaffold(onBack = handleBack, modifier = modifier) {
-        ScreenSwap(target = pane, depth = { if (it == SettingsPane.ROOT) 0 else 1 }) { shown ->
+        ScreenSwap(
+            target = pane,
+            depth = { if (it == SettingsPane.ROOT) 0 else 1 },
+            back = if (pane != SettingsPane.ROOT) SettingsPane.ROOT else null,
+            onBack = { onPaneChange(SettingsPane.ROOT) },
+        ) { shown ->
             when (shown) {
                 SettingsPane.ROOT -> AyanaPage(stringResource(R.string.settings), scrollState) {
                     SettingsCard {

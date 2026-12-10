@@ -7,7 +7,6 @@ import iatheiya.ayana.ui.common.AyanaDrawer
 import iatheiya.ayana.ui.common.ScreenSwap
 import iatheiya.ayana.ui.common.rememberAyanaDrawerState
 import iatheiya.ayana.util.toast
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -217,17 +216,43 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
     // reset waits until they have faded out, so the leaving screen does not jump while it fades.
     fun closeSettings() = viewModel.setShowSettings(false)
 
-    val screen = when {
-        state.showGlassTuning -> Screen.GLASS
-        state.showKeys -> Screen.KEYS
-        state.showSettings -> Screen.SETTINGS
-        state.showFavorites -> Screen.FAVORITES
+    fun screenOf(glass: Boolean, keys: Boolean, settings: Boolean, favorites: Boolean) = when {
+        glass -> Screen.GLASS
+        keys -> Screen.KEYS
+        settings -> Screen.SETTINGS
+        favorites -> Screen.FAVORITES
         else -> Screen.CHAT
     }
-    ScreenSwap(target = screen, depth = Screen::depth) { shown ->
+    val glass = state.showGlassTuning
+    val keys = state.showKeys
+    val inSettings = state.showSettings
+    val favorites = state.showFavorites
+    val screen = screenOf(glass, keys, inSettings, favorites)
+    // Back steps out of the screen in front, to the one it was opened over; the gesture shows
+    // that screen coming out from under it as it is made.
+    val back = when (screen) {
+        Screen.GLASS -> screenOf(false, keys, inSettings, favorites)
+        Screen.KEYS -> screenOf(false, false, inSettings, favorites)
+        Screen.SETTINGS -> screenOf(false, false, false, favorites)
+        Screen.FAVORITES -> Screen.CHAT
+        Screen.CHAT -> null
+    }
+    ScreenSwap(
+        target = screen,
+        depth = Screen::depth,
+        back = back,
+        onBack = {
+            when (screen) {
+                Screen.GLASS -> viewModel.setShowGlassTuning(false)
+                Screen.KEYS -> viewModel.setShowKeys(false)
+                Screen.SETTINGS -> closeSettings()
+                Screen.FAVORITES -> viewModel.setShowFavorites(false)
+                Screen.CHAT -> {}
+            }
+        },
+    ) { shown ->
         when (shown) {
             Screen.GLASS -> {
-                BackHandler(enabled = shown == screen) { viewModel.setShowGlassTuning(false) }
                 GlassTuningScreen(
                     onBack = { viewModel.setShowGlassTuning(false) },
                     onEnableAccent = {
@@ -237,7 +262,6 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                 )
             }
             Screen.KEYS -> {
-                BackHandler(enabled = shown == screen) { viewModel.setShowKeys(false) }
                 KeysScreen(
                     keys = effectiveKeyRow(state.workspace.customKeys),
                     keyRowVisible = state.workspace.settings.keyRowVisible,
@@ -251,7 +275,6 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                 )
             }
             Screen.SETTINGS -> {
-                BackHandler(enabled = shown == screen) { closeSettings() }
                 val leftFor by rememberUpdatedState(screen)
                 DisposableEffect(Unit) {
                     onDispose {
@@ -359,7 +382,6 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                 )
             }
             Screen.FAVORITES -> {
-                BackHandler(enabled = shown == screen) { viewModel.setShowFavorites(false) }
                 FavoritesScreen(
                     favorites = state.workspace.favorites,
                     onBack = { viewModel.setShowFavorites(false) },
