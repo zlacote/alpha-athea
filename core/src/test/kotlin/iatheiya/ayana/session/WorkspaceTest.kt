@@ -227,9 +227,25 @@ class WorkspaceTest {
         val first = ws.setSearchQuery("ALPHA")
 
         assertEquals(listOf("cmd-1", "cmd-3"), ws.state.value.search?.matchBlockIds)
-        assertEquals("cmd-1", first)
-        assertEquals("cmd-3", ws.nextSearchMatch())
-        assertEquals("cmd-1", ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-1", 0), first)
+        assertEquals(SearchHit("cmd-3", 0), ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-1", 0), ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-3", 0), ws.previousSearchMatch())
+    }
+
+    @Test
+    fun `search steps through every match inside a message`() = runTest {
+        val ws = workspace()
+        ws.updateDraft("echo ab; echo AB")
+        ws.sendDraft()
+
+        ws.enterSearch()
+        val first = ws.setSearchQuery("ab")
+
+        assertEquals(2, ws.state.value.search?.hits?.size)
+        assertEquals(SearchHit("cmd-1", 0), first)
+        assertEquals(SearchHit("cmd-1", 1), ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-1", 0), ws.nextSearchMatch())
     }
 
     @Test

@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui
 
+import iatheiya.ayana.session.SearchHit
 import iatheiya.ayana.ui.main.WallpaperCache
 import iatheiya.ayana.ui.main.shrinkWallpaper
 import iatheiya.ayana.util.toast
@@ -104,8 +105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val events: Flow<WorkspaceEvent> = workspace.events
 
     /** One-shot requests to scroll the transcript to a block (search jumps). */
-    private val _scrollRequests = dropOldestSharedFlow<String>(extraBufferCapacity = 8)
-    val scrollRequests: SharedFlow<String> = _scrollRequests.asSharedFlow()
+    private val _scrollRequests = dropOldestSharedFlow<SearchHit>(extraBufferCapacity = 8)
+    val scrollRequests: SharedFlow<SearchHit> = _scrollRequests.asSharedFlow()
 
     /** One-shot requests to scroll the transcript by a page: -1 up, 1 down (the page keys at an idle prompt). */
     private val _pageScroll = dropOldestSharedFlow<Int>(extraBufferCapacity = 4)

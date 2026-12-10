@@ -581,35 +581,31 @@ class Workspace(
     }
 
     /** Re-runs the search over the current session. Returns the first match to reveal, if any. */
-    fun setSearchQuery(query: String): String? {
+    fun setSearchQuery(query: String): SearchHit? {
         val id = _state.value.currentSessionId ?: return null
         val blocks = _state.value.sessions.firstOrNull { it.id == id }?.blocks.orEmpty()
-        val matches = TranscriptSearch.matchingBlockIds(blocks, query)
+        val hits = TranscriptSearch.hits(blocks, query)
         _state.update { st ->
             st.copy(
-                search = (st.search ?: SearchState()).copy(query = query, matchBlockIds = matches, index = 0),
+                search = (st.search ?: SearchState()).copy(query = query, hits = hits, index = 0),
             )
         }
-        return matches.firstOrNull()
+        return hits.firstOrNull()
     }
 
-    /** Advances to the next match, wrapping around. Returns the block to reveal. */
-    fun nextSearchMatch(): String? {
-        val search = _state.value.search ?: return null
-        if (search.matchBlockIds.isEmpty()) return null
-        val nextIndex = (search.index + 1) % search.matchBlockIds.size
-        _state.update { st -> st.copy(search = st.search?.copy(index = nextIndex)) }
-        return search.matchBlockIds[nextIndex]
-    }
+    /** Advances to the next match, the next one inside the same block first, wrapping around. */
+    fun nextSearchMatch(): SearchHit? = stepSearch(+1)
 
     /** The match before the current one, wrapping round to the last. */
-    fun previousSearchMatch(): String? {
+    fun previousSearchMatch(): SearchHit? = stepSearch(-1)
+
+    private fun stepSearch(step: Int): SearchHit? {
         val search = _state.value.search ?: return null
-        if (search.matchBlockIds.isEmpty()) return null
-        val size = search.matchBlockIds.size
-        val previousIndex = (search.index - 1 + size) % size
-        _state.update { st -> st.copy(search = st.search?.copy(index = previousIndex)) }
-        return search.matchBlockIds[previousIndex]
+        val size = search.hits.size
+        if (size == 0) return null
+        val index = ((search.index + step) % size + size) % size
+        _state.update { st -> st.copy(search = st.search?.copy(index = index)) }
+        return search.hits[index]
     }
 
     // ------------------------------------------------------- block interaction

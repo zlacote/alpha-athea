@@ -23,12 +23,21 @@ data class SessionView(
     val directory: String? = null,
 )
 
-/** Search within one session transcript. */
+/** One place the search found its words: the block, and which of its matches, counted from its start. */
+data class SearchHit(val blockId: String, val occurrence: Int)
+
+/** Search within one session transcript: every match, not only every block that has one. */
 data class SearchState(
     val query: String = "",
-    val matchBlockIds: List<String> = emptyList(),
+    val hits: List<SearchHit> = emptyList(),
     val index: Int = 0,
-)
+) {
+    /** The match being shown; null with none. */
+    val current: SearchHit? get() = hits.getOrNull(index)
+
+    /** The blocks with at least one match, in order. */
+    val matchBlockIds: List<String> get() = hits.map { it.blockId }.distinct()
+}
 
 /** Everything the workspace publishes. Presentation-only flags are not part of it. */
 data class WorkspaceState(

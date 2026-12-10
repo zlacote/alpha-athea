@@ -127,6 +127,12 @@ import iatheiya.ayana.ui.text.toAnnotated
 import iatheiya.ayana.ui.theme.messageStyle
 import iatheiya.ayana.util.trimCommand
 import kotlinx.coroutines.flow.Flow
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.text.TextLayoutResult
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 
 /** Share of the viewport one page key scrolls. */
 private const val PAGE_FRACTION = 0.85f
@@ -163,6 +169,8 @@ private sealed interface DisplayItem {
     data class Chunk(
         val blockId: String,
         val chunk: AnnotatedString,
+        /** Where the chunk begins in its block's text, for finding a search match in it. */
+        val start: Int,
         val chunkIndex: Int,
         val isFirst: Boolean,
         val isLast: Boolean,
@@ -270,6 +278,7 @@ fun TranscriptView(
             }
 
             val listState = rememberLazyListState()
+            val matchTicket = remember { MatchTicket() }
             val views = session.blocks
             // Viewport-adaptive chunk size: one screen of text, so each chunk fits viewport and scrollToItem(last) is truly very end.
             val viewportChunkSize = remember(constraints.maxHeight, constraints.maxWidth, cellStyle) {
@@ -294,9 +303,10 @@ fun TranscriptView(
                             val isHuge = lineCount > Ui.hugeLinesThreshold || plain.length > Ui.hugeCharsThreshold
                             if (isHuge) {
                                 val annotated = block.styled.trimTrailingNewlines().toAnnotated()
-                                val chunks = chunkAnnotated(annotated, viewportChunkSize)
+                                val starts = ArrayList<Int>()
+                                val chunks = chunkAnnotated(annotated, viewportChunkSize, starts)
                                 chunks.forEachIndexed { idx, chunk ->
-                                    list.add(DisplayItem.Chunk(block.id, chunk, idx, idx == 0, idx == chunks.lastIndex, block.exitCode, block.text))
+                                    list.add(DisplayItem.Chunk(block.id, chunk, starts[idx], idx, idx == 0, idx == chunks.lastIndex, block.exitCode, block.text))
                                 }
                                 continue
                             }
@@ -383,21 +393,30 @@ fun TranscriptView(
                 listState.glideToEnd()
             }
 
-            // Search navigation: reveal the block, then scroll to its first chunk.
+            // Search navigation: open the block, bring its item (the chunk holding the match, in a
+            // huge output) on screen, then let the text holding the match scroll it into view.
+            val itemsNow by rememberUpdatedState(displayItems)
+            val viewsNow by rememberUpdatedState(views)
+            val queryNow by rememberUpdatedState(search?.query)
             LaunchedEffect(session.id) {
-                scrollRequests.collect { blockId ->
-                    val index = blockToDisplayIndex[blockId] ?: onLocateBlock(blockId)
-                    if (index >= 0) {
-                        onRevealBlock(blockId)
-                        listState.animateScrollToItem(listIndexOf(index).coerceAtLeast(0))
-                    } else {
-                        val fallback = onLocateBlock(blockId)
-                        if (fallback >= 0) {
-                            onRevealBlock(blockId)
-                            val at = blockToDisplayIndex[views[fallback].block.id] ?: fallback
-                            listState.animateScrollToItem(listIndexOf(at).coerceAtLeast(0))
+                scrollRequests.collect { hit ->
+                    onRevealBlock(hit.blockId)
+                    val items = itemsNow
+                    val text = viewsNow.firstOrNull { it.block.id == hit.blockId }?.block?.searchText()
+                    val at = if (text != null) matchStart(text, queryNow, hit.occurrence) else -1
+                    var target = -1
+                    items.forEachIndexed { i, item ->
+                        when (item) {
+                            is DisplayItem.Block -> if (item.view.block.id == hit.blockId) target = i
+                            is DisplayItem.Chunk -> if (item.blockId == hit.blockId && (target < 0 || item.start <= at)) target = i
                         }
                     }
+                    if (target < 0) return@collect
+                    val listIndex = items.size - 1 - target
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == listIndex }) {
+                        try { listState.animateScrollToItem(listIndex) } catch (_: Exception) {}
+                    }
+                    matchTicket.request()
                 }
             }
 
@@ -429,7 +448,8 @@ fun TranscriptView(
             }
             DisposableEffect(Unit) { onDispose { onJumpAvailableChange(false) } }
 
-            val currentMatchId = search?.matchBlockIds?.getOrNull(search.index)
+            val currentHit = search?.current
+            val currentMatchId = currentHit?.blockId
 
             if (views.isEmpty()) {
                 EmptyGreeting(animated = greetingAnimated, modifier = Modifier.align(Alignment.Center))
@@ -461,6 +481,8 @@ fun TranscriptView(
                                         maxWidth = maxBubbleWidth,
                                         previewLines = previewLines,
                                         currentMatch = block.id == currentMatchId,
+                                        currentAt = currentAtIn(block.id, block.text, search),
+                                        matchTicket = matchTicket,
                                         scrollInside = virtualizeLargeOutput,
                                         query = search?.query,
                                         onToggle = { onToggleBlock(block.id) },
@@ -473,6 +495,8 @@ fun TranscriptView(
                                         collapsed = view.collapsed,
                                         query = search?.query,
                                         currentMatch = block.id == currentMatchId,
+                                        currentAt = currentAtIn(block.id, block.text, search),
+                                        matchTicket = matchTicket,
                                         virtualizeEnabled = virtualizeLargeOutput,
                                         previewLines = previewLines,
                                         jumpToBottom = jumpToBottom,
@@ -501,12 +525,18 @@ fun TranscriptView(
                                             modifier = Modifier.padding(bottom = Ui.keyRowPaddingV),
                                         )
                                     }
+                                    val blockAt = if (item.blockId == currentMatchId) currentAtIn(item.blockId, item.text, search) else -1
+                                    val chunkAt = (blockAt - item.start).takeIf { blockAt >= 0 && it in 0 until item.chunk.length } ?: -1
+                                    val reveal = rememberMatchReveal(chunkAt, matchTicket)
                                     ClearableSelection {
                                         Text(
-                                            text = remember(item.chunk, search?.query) { item.chunk.withSearchHighlights(search?.query) },
+                                            text = remember(item.chunk, search?.query, chunkAt) { item.chunk.withSearchHighlights(search?.query, chunkAt) },
                                             style = codeStyle(),
                                             color = MaterialTheme.colorScheme.onBackground,
-                                            modifier = Modifier.fillMaxWidth(),
+                                            onTextLayout = reveal::laidOut,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .bringIntoViewRequester(reveal.requester),
                                         )
                                     }
                                     if (item.isLast) {
@@ -594,6 +624,9 @@ private fun CommandBubble(
     maxWidth: Dp,
     previewLines: Int,
     currentMatch: Boolean,
+    /** Where the search match being shown starts in this message; -1 when it is elsewhere. */
+    currentAt: Int,
+    matchTicket: MatchTicket,
     /** Large output inside scroll: a long expanded message scrolls inside a bounded box too. */
     scrollInside: Boolean,
     /** The search text, highlighted in the message like in the outputs. */
@@ -638,7 +671,8 @@ private fun CommandBubble(
         ).lineCount
     }
     val collapsible = shownLines > previewLines
-    val text = remember(block.text, query) { AnnotatedString(block.text).withSearchHighlights(query) }
+    val text = remember(block.text, query, currentAt) { AnnotatedString(block.text).withSearchHighlights(query, currentAt) }
+    val reveal = rememberMatchReveal(currentAt, matchTicket)
     // Sent from the composer, the message flies out of it: its words stay where they stood in the
     // field and the bubble fills in around them, then it rises to its place (see MessageFlight).
     val flight = LocalMessageFlight.current
@@ -746,6 +780,8 @@ private fun CommandBubble(
                                     text = text,
                                     style = bubbleStyle,
                                     color = bubbleText,
+                                    onTextLayout = reveal::laidOut,
+                                    modifier = Modifier.bringIntoViewRequester(reveal.requester),
                                 )
                             }
                         } else {
@@ -753,6 +789,8 @@ private fun CommandBubble(
                                 text = text,
                                 style = bubbleStyle,
                                 color = bubbleText,
+                                onTextLayout = reveal::laidOut,
+                                modifier = Modifier.bringIntoViewRequester(reveal.requester),
                             )
                         }
                         if (collapsible) {
@@ -784,6 +822,9 @@ private fun OutputPanel(
     collapsed: Boolean,
     query: String?,
     currentMatch: Boolean,
+    /** Where the search match being shown starts in this output; -1 when it is elsewhere. */
+    currentAt: Int,
+    matchTicket: MatchTicket,
     virtualizeEnabled: Boolean,
     previewLines: Int,
     jumpToBottom: Flow<Unit>,
@@ -862,13 +903,17 @@ private fun OutputPanel(
             if (isHuge) {
                 ChunkedExpanded(annotated = displayAnnotated, query = query)
             } else {
+                val reveal = rememberMatchReveal(currentAt, matchTicket)
                 ClearableSelection {
-                    val annotated = remember(displayAnnotated, query) { displayAnnotated.withSearchHighlights(query) }
+                    val annotated = remember(displayAnnotated, query, currentAt) { displayAnnotated.withSearchHighlights(query, currentAt) }
                     Text(
                         text = annotated,
                         style = codeStyle(),
                         color = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.fillMaxWidth(),
+                        onTextLayout = reveal::laidOut,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .bringIntoViewRequester(reveal.requester),
                     )
                 }
             }
@@ -937,7 +982,12 @@ private fun OutputFooter(
     }
 }
 
-private fun chunkAnnotated(annotated: AnnotatedString, chunkSize: Int = Ui.chunkSize): List<AnnotatedString> {
+private fun chunkAnnotated(
+    annotated: AnnotatedString,
+    chunkSize: Int = Ui.chunkSize,
+    /** Filled with where each chunk begins in [annotated], when given. */
+    starts: MutableList<Int>? = null,
+): List<AnnotatedString> {
     val total = annotated.text.length
     val list = mutableListOf<AnnotatedString>()
     var offset = 0
@@ -950,6 +1000,7 @@ private fun chunkAnnotated(annotated: AnnotatedString, chunkSize: Int = Ui.chunk
             if (nextNl != -1 && nextNl - offset < chunkSize + Ui.chunkSlack) nextNl else end
         } else end
         // Avoid empty chunks when nextNl == offset
+        starts?.add(offset)
         if (chunkEnd == offset) {
             list.add(annotated.subSequence(offset, offset + 1))
             offset += 1
@@ -1078,23 +1129,114 @@ private fun ChunkedExpanded(annotated: AnnotatedString, query: String?) {
     }
 }
 
-private fun AnnotatedString.withSearchHighlights(query: String?): AnnotatedString {
+/**
+ * Marks every match of [query], as a browser's find does: all of them softly, and the one being
+ * shown, starting at [current] (-1 for none here), in full.
+ */
+private fun AnnotatedString.withSearchHighlights(query: String?, current: Int = -1): AnnotatedString {
     if (query.isNullOrBlank()) return this
     val needle = query.lowercase()
     val haystackLower = text.lowercase()
     val builder = AnnotatedString.Builder(this)
+    val others = SpanStyle(background = HighlightColor.copy(alpha = OTHER_MATCH_ALPHA))
+    val shown = SpanStyle(background = HighlightColor, color = OnHighlightColor)
     var from = 0
     while (true) {
         val idx = haystackLower.indexOf(needle, from)
         if (idx < 0) break
-        builder.addStyle(
-            SpanStyle(background = HighlightColor, color = OnHighlightColor),
-            idx, idx + needle.length
-        )
+        builder.addStyle(if (idx == current) shown else others, idx, idx + needle.length)
         from = idx + needle.length
     }
     return builder.toAnnotatedString()
 }
+
+/** How strongly the matches other than the one being shown are marked. */
+private const val OTHER_MATCH_ALPHA = 0.4f
+
+/** Where the [occurrence]-th match of [query] starts in [text], counted as the search counts; -1 if none. */
+private fun matchStart(text: String, query: String?, occurrence: Int): Int {
+    if (query.isNullOrBlank() || occurrence < 0) return -1
+    val needle = query.lowercase()
+    val haystack = text.lowercase()
+    var from = 0
+    var n = 0
+    while (true) {
+        val at = haystack.indexOf(needle, from)
+        if (at < 0) return -1
+        if (n == occurrence) return at
+        n++
+        from = at + needle.length
+    }
+}
+
+/** Where the match being shown starts in this block's [text]; -1 when it is in another block. */
+private fun currentAtIn(blockId: String, text: String, search: SearchState?): Int {
+    val hit = search?.current ?: return -1
+    if (hit.blockId != blockId) return -1
+    return matchStart(text, search.query, hit.occurrence)
+}
+
+private fun iatheiya.ayana.core.model.Block.searchText(): String = when (this) {
+    is CommandBlock -> text
+    is OutputBlock -> text
+}
+
+/**
+ * A search step waiting to be shown: the text holding the match scrolls it into view once, then
+ * the ticket is spent, so scrolling back to that text later does not pull the view to it again.
+ */
+private class MatchTicket {
+    var pending by mutableStateOf(0L)
+        private set
+    private var next = 0L
+
+    fun request() {
+        next++
+        pending = next
+    }
+
+    fun spend(ticket: Long) {
+        if (pending == ticket) pending = 0L
+    }
+}
+
+/** A text's layout and its handle for scrolling a part of it into view. */
+@OptIn(ExperimentalFoundationApi::class)
+private class MatchReveal {
+    val requester = BringIntoViewRequester()
+    var layout by mutableStateOf<TextLayoutResult?>(null)
+        private set
+
+    fun laidOut(result: TextLayoutResult) {
+        layout = result
+    }
+}
+
+/**
+ * When a search step is waiting and the match it shows starts at [at] in this text, scrolls the
+ * match's line into view, with a little room around it.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun rememberMatchReveal(at: Int, ticket: MatchTicket): MatchReveal {
+    val reveal = remember { MatchReveal() }
+    val pending = ticket.pending
+    if (at >= 0 && pending != 0L) {
+        LaunchedEffect(at, pending) {
+            val layout = snapshotFlow { reveal.layout }.filterNotNull().first { at < it.layoutInput.text.length }
+            val line = layout.getLineForOffset(at)
+            val top = layout.getLineTop(line)
+            val bottom = layout.getLineBottom(line)
+            val room = (bottom - top) * MATCH_ROOM_LINES
+            reveal.requester.bringIntoView(Rect(0f, top - room, layout.size.width.toFloat(), bottom + room))
+            ticket.spend(pending)
+        }
+    }
+    return reveal
+}
+
+/** Lines kept in view above and below a match scrolled to. */
+private const val MATCH_ROOM_LINES = 2f
 
 @Composable
 private fun RawStreamView(

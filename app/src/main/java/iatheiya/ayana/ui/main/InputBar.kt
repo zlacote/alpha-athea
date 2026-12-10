@@ -149,7 +149,7 @@ fun InputBar(
         SearchPanel(
             query = search.query,
             matchIndex = search.index,
-            matchCount = search.matchBlockIds.size,
+            matchCount = search.hits.size,
             onQueryChange = onSearchQueryChange,
             onNext = onSearchNext,
             onPrevious = onSearchPrevious,
