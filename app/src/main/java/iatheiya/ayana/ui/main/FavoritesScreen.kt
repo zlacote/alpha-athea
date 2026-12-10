@@ -3,7 +3,6 @@ package iatheiya.ayana.ui.main
 import iatheiya.ayana.ui.common.foldGlide
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -46,7 +47,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -74,15 +74,13 @@ import iatheiya.ayana.ui.common.ContextMenuRequest
 import iatheiya.ayana.ui.common.ContextMenuState
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
-import iatheiya.ayana.ui.theme.AccentColor
 import iatheiya.ayana.ui.theme.Ui
-import iatheiya.ayana.ui.theme.contentOn
-import iatheiya.ayana.ui.theme.glass
 import iatheiya.ayana.ui.theme.glassInk
 import iatheiya.ayana.ui.theme.messageStyle
 
 /**
- * The kept commands, each in a bubble like a sent message: a tap puts it in the composer, a
+ * The kept commands, as a browser lists its bookmarks: plain rows across the width on the page's
+ * own background, split by thin lines. A tap puts one in the composer, a
  * long press offers run, copy, edit, pin and delete in the same glass menu as a message's. Pinned ones
  * stay at the top; a long command shows its first lines and opens to the rest. At the bottom, a
  * field like the composer writes a new one; the magnifier at the top right swaps it for a search
@@ -193,13 +191,14 @@ fun FavoritesScreen(
                     )
                 }
             }
-            items(shown, key = { it.id }) { favorite ->
+            itemsIndexed(shown, key = { _, it -> it.id }) { index, favorite ->
+                if (index > 0) FavoriteDivider()
                 val runLabel = stringResource(R.string.favorites_run)
                 val copyLabel = stringResource(R.string.copy)
                 val editLabel = stringResource(R.string.favorites_edit)
                 val pinLabel = stringResource(if (favorite.pinned) R.string.menu_unpin else R.string.menu_pin)
                 val deleteLabel = stringResource(R.string.menu_delete)
-                FavoriteBubble(
+                FavoriteRow(
                     favorite = favorite,
                     onUse = { onInsert(favorite.text) },
                     onMenu = { bounds ->
@@ -305,20 +304,29 @@ private fun FavoriteField(
     }
 }
 
+/** The thin line between two kept commands, inset from the screen's edges like the rows' text. */
+@Composable
+private fun FavoriteDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = Ui.screenGutter),
+        thickness = Dp.Hairline,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = DIVIDER_ALPHA),
+    )
+}
+
 /**
- * One kept command, in the bubble a sent message wears (the accent, softened as everywhere, or
- * glass), across the width. Up to [FAVORITE_PREVIEW_LINES] lines show; a longer one opens with
- * the chevron under it.
+ * One kept command as a plain row across the width, its text on the page itself: no bubble, only
+ * the press shows. Up to [FAVORITE_PREVIEW_LINES] lines show; a longer one opens with the chevron
+ * under it.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FavoriteBubble(
+private fun FavoriteRow(
     favorite: FavoriteCommand,
     onUse: () -> Unit,
     onMenu: (Rect) -> Unit,
 ) {
-    val fill = AccentColor.shown
-    val ink = fill?.let(::contentOn) ?: MaterialTheme.colorScheme.onSecondaryContainer
+    val ink = MaterialTheme.colorScheme.onSurface
     var open by remember(favorite.id) { mutableStateOf(false) }
     var overflows by remember(favorite.text) { mutableStateOf(false) }
     var bounds by remember { mutableStateOf(Rect.Zero) }
@@ -328,13 +336,10 @@ private fun FavoriteBubble(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceXs)
             .onGloballyPositioned { bounds = it.boundsInRoot() }
-            .clip(Ui.bubbleShape)
-            .then(if (fill != null) Modifier.background(fill) else Modifier.glass(Ui.bubbleShape))
             .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds) })
             .foldGlide(foldByHand) { foldByHand = false }
-            .padding(horizontal = Ui.bubblePaddingH, vertical = Ui.spaceM),
+            .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceM),
     ) {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(Ui.spaceS)) {
             Text(
@@ -382,3 +387,4 @@ private const val FAVORITE_PREVIEW_LINES = 4
 /** How many lines the field at the bottom grows to before it scrolls. */
 private const val FIELD_MAX_LINES = 5
 private val PIN_SIZE = 15.dp
+private const val DIVIDER_ALPHA = 0.12f

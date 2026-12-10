@@ -250,6 +250,18 @@ class WorkspaceTest {
     }
 
     @Test
+    fun `a favourite goes on a line of its own`() = runTest {
+        val ws = workspace()
+        ws.insertOnNewLine("ls")
+        assertEquals("ls", ws.state.value.sessions.single().draft)
+        ws.insertOnNewLine("pwd")
+        assertEquals("ls\npwd", ws.state.value.sessions.single().draft)
+        ws.updateDraft("echo\n")
+        ws.insertOnNewLine("date")
+        assertEquals("echo\ndate", ws.state.value.sessions.single().draft)
+    }
+
+    @Test
     fun `typing a draft keeps the transcript block list`() = runTest {
         val ws = workspace()
         ws.updateDraft("ls -la")

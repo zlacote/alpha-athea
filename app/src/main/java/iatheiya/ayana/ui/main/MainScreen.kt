@@ -359,7 +359,7 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                     // A tap puts the command in the composer and goes back to the chat; Run sends it,
                     // Copy keeps it for elsewhere, from the long-press menu.
                     onInsert = { text ->
-                        viewModel.insertIntoDraft(text)
+                        viewModel.insertFavorite(text)
                         viewModel.setShowFavorites(false)
                     },
                     onRun = viewModel::executeDirectly,

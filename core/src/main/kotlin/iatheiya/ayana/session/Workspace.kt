@@ -386,6 +386,19 @@ class Workspace(
         mutateMeta(id) { it.copy(draft = it.draft + text) }
     }
 
+    /**
+     * Puts [text] on a line of its own at the end of the draft: after a line break when the last
+     * line already holds something, right there when the draft is empty or ends with a break.
+     */
+    fun insertOnNewLine(text: String) {
+        val id = _state.value.currentSessionId ?: return
+        mutateMeta(id) { meta ->
+            val draft = meta.draft
+            val separator = if (draft.isEmpty() || draft.endsWith('\n')) "" else "\n"
+            meta.copy(draft = draft + separator + text)
+        }
+    }
+
     /** Tab with a visible suggestion: take the whole command. */
     fun acceptSuggestion() {
         val id = _state.value.currentSessionId ?: return

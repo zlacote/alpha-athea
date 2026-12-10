@@ -286,6 +286,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (workspace.state.value.settings.autoScrollOnSend) _jumpToBottom.tryEmit(Unit)
     }
 
+    /** A favourite into the composer, on a line of its own. */
+    fun insertFavorite(text: String) {
+        workspace.insertOnNewLine(text)
+        _state.update { it.copy(composerSelection = null) }
+    }
+
     fun insertIntoDraft(text: String) {
         workspace.insertIntoDraft(text)
         _state.update { it.copy(composerSelection = null) }
