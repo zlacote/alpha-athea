@@ -21,6 +21,23 @@ class TranscriptBuilderTest {
     private fun TranscriptBuilder.out(text: String) = applyOutput(StyledText(text))
 
     @Test
+    fun `a failing command that printed nothing still shows its exit code`() {
+        val builder = TranscriptBuilder.replay(
+            listOf(
+                JournalEvent.CommandSubmitted(1, "false", 0),
+                outputEvent("\u001B]133;C\u0007\u001B]133;D;1\u0007"),
+                JournalEvent.CommandSubmitted(2, "true", 0),
+                outputEvent("\u001B]133;C\u0007\u001B]133;D;0\u0007"),
+            ),
+        )
+
+        val blocks = builder.snapshot(displayRaw = false).blocks.map { it.block }
+        assertEquals(3, blocks.size)
+        assertEquals(1, (blocks[1] as OutputBlock).exitCode)
+        assertTrue(blocks[2] is CommandBlock)
+    }
+
+    @Test
     fun `command and marked output produce closed block with exit code`() {
         val builder = TranscriptBuilder.replay(
             listOf(

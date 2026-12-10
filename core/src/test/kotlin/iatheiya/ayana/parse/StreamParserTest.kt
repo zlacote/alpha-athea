@@ -117,15 +117,25 @@ class StreamParserTest {
     }
 
     @Test
-    fun `output begin mark is emitted`() {
+    fun `output begin mark is consumed`() {
         val events = feedAll("\u001B]133;C\u0007out\n")
+        assertEquals(listOf<StreamEvent>(textEvent("out\n")), events)
+    }
+
+    @Test
+    fun `a carriage return takes back a line an earlier piece showed`() {
+        val parser = StreamParser()
+        assertEquals(listOf<StreamEvent>(textEvent("10%")), parser.feed("10%".toByteArray()))
         assertEquals(
-            listOf<StreamEvent>(
-                StreamEvent.OutputBegin,
-                textEvent("out\n"),
-            ),
-            events,
+            listOf<StreamEvent>(StreamEvent.Rewound(3), textEvent("55%")),
+            parser.feed("\r55%".toByteArray()),
         )
+        assertEquals(
+            listOf<StreamEvent>(StreamEvent.Rewound(3), textEvent("done\n")),
+            parser.feed("\rdone\n".toByteArray()),
+        )
+        // A finished line is never taken back.
+        assertEquals(listOf<StreamEvent>(textEvent("x")), parser.feed("\rx".toByteArray()))
     }
 
     @Test

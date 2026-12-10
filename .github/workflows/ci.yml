@@ -96,7 +96,7 @@ jobs:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: gradle :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace --warning-mode summary
+        run: gradle :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease --stacktrace --warning-mode summary
 
       - name: Collect outputs
         run: |
@@ -108,6 +108,8 @@ jobs:
             cp app/build/outputs/apk/release/*-"$ABI"-release.apk "build_out/release/ayana-$VERSION-$ABI.apk"
           done
           ( cd build_out/release && sha256sum *.apk > SHA256SUMS )
+          mkdir -p build_out/device_tests
+          cp app/build/outputs/apk/androidTest/debug/*.apk build_out/device_tests/device-tests.apk
           ls -lh build_out/release build_out/debug
 
       - name: Upload release APKs
@@ -123,6 +125,14 @@ jobs:
         with:
           name: ayana-debug
           path: build_out/debug
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload device tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: ayana-device-tests
+          path: build_out/device_tests
           if-no-files-found: error
           compression-level: 0
 
@@ -164,11 +174,19 @@ jobs:
           name: ayana-debug
           path: downloaded_apk
 
+      - name: Download device tests
+        uses: actions/download-artifact@v8
+        with:
+          name: ayana-device-tests
+          path: downloaded_tests
+
       - name: Locate APK
         run: |
           mkdir -p emulator_work
           cp "$(find downloaded_apk -name '*.apk' -print -quit)" emulator_work/app.apk
+          cp downloaded_tests/device-tests.apk emulator_work/device-tests.apk
           echo "APK_PATH=${GITHUB_WORKSPACE}/emulator_work/app.apk" >> $GITHUB_ENV
+          echo "TEST_APK_PATH=${GITHUB_WORKSPACE}/emulator_work/device-tests.apk" >> $GITHUB_ENV
 
       - name: Enable KVM
         run: |

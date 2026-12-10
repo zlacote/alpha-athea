@@ -15,10 +15,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Rule
 import org.junit.Test
 
-/**
- * Compose UI tests — satisfies audit "no UI tests".
- * Requires androidTestImplementation "androidx.compose.ui:ui-test-junit4".
- */
+/** The transcript draws a command and its output. Runs on the emulator in CI. */
 class TranscriptViewTest {
 
     @get:Rule
@@ -42,14 +39,16 @@ class TranscriptViewTest {
                     search = null,
                     scrollRequests = MutableSharedFlow(),
                     jumpToBottom = MutableSharedFlow(),
+                    pageScroll = MutableSharedFlow(),
                     previewLines = 3,
                     contentTopPadding = 16.dp,
                     pinchZoomEnabled = false,
-                    onOutputFontZoom = {},
+                    onTranscriptFontZoom = {},
                     onToggleBlock = {},
                     onRevealBlock = {},
                     onLocateBlock = { -1 },
                     onCopyCommand = {},
+                    onCopyOutput = {},
                     onSelectCommandText = {},
                     onAddToFavorites = {},
                     onAreaResized = { _, _ -> },

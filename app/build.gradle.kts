@@ -21,7 +21,7 @@ android {
         targetSdk = 37
         versionCode = 10
         versionName = "0.9.2"
-
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // One APK per processor family, and one universal APK that runs on all of them.
@@ -120,5 +120,8 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.test.core)
     androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.espresso.core)
+    // The empty activity a Compose test draws into; only in the debug build the tests run against.
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

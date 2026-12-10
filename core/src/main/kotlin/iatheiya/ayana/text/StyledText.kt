@@ -9,6 +9,10 @@ data class Style(
     val foreground: Rgb? = null,
     val background: Rgb? = null,
     val bold: Boolean = false,
+    val dim: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false,
 ) {
     companion object {
         val NONE = Style()
@@ -99,6 +103,19 @@ class StyledTextBuilder {
     fun tail(maxChars: Int): StyledText {
         val from = (text.length - maxChars).coerceAtLeast(0)
         return StyledText(text.substring(from), sliceSpans(spans, from, text.length))
+    }
+
+    /** Everything from [from] to the end, copied without touching the rest of the buffer. */
+    fun from(from: Int): StyledText {
+        val start = from.coerceIn(0, text.length)
+        return StyledText(text.substring(start), sliceSpans(spans, start, text.length))
+    }
+
+    /** Where the first line that begins at or after [from] begins; [length] when there is none. */
+    fun lineStartAtOrAfter(from: Int): Int {
+        if (from <= 0) return 0
+        val newline = text.indexOf("\n", from - 1)
+        return if (newline < 0) text.length else newline + 1
     }
 
     fun build(): StyledText = StyledText(text.toString(), spans.toList())

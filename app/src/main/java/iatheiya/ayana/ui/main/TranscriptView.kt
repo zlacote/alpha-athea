@@ -1109,9 +1109,23 @@ private fun VirtualizedOutput(
     matchTicket: MatchTicket,
     jumpToBottom: Flow<Unit>? = null,
 ) {
-    // Inner viewport is 50% screen, so chunk is half of outer viewport-adaptive size
-    val starts = remember(annotated) { ArrayList<Int>() }
-    val chunks = remember(annotated) { starts.clear(); chunkAnnotated(annotated, Ui.chunkSize / 2, starts) }
+    // Inner viewport is 50% screen, so chunk is half of outer viewport-adaptive size. Cut into
+    // pieces away from the main thread: a running output changes many times a second, and cutting
+    // a long one on the main thread at each change showed as stutter. The first cut is made at once,
+    // so the box never shows empty.
+    var pieces by remember {
+        val firstStarts = ArrayList<Int>()
+        mutableStateOf(chunkAnnotated(annotated, Ui.chunkSize / 2, firstStarts) to firstStarts.toList())
+    }
+    LaunchedEffect(annotated) {
+        val cut = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val cutStarts = ArrayList<Int>()
+            chunkAnnotated(annotated, Ui.chunkSize / 2, cutStarts) to cutStarts.toList()
+        }
+        if (cut != pieces) pieces = cut
+    }
+    val chunks = pieces.first
+    val starts = pieces.second
     val innerState = rememberLazyListState()
     // A search step to a match in here: the box scrolls to the piece that holds it, and that piece
     // brings the match's line into view (in the box, and the box in the chat).
@@ -1138,7 +1152,9 @@ private fun VirtualizedOutput(
         }
     }
     // Inner virtualized list pinned to bottom — auto instant, jump slightly slower (animate)
-    androidx.compose.runtime.LaunchedEffect(chunks.size) {
+    // Keyed on the text's length, not on the number of pieces: new lines usually land in the last
+    // piece without adding one, and the box did not follow them.
+    androidx.compose.runtime.LaunchedEffect(chunks.size, chunks.lastOrNull()?.length) {
         if (chunks.isNotEmpty() && stickToBottom) {
             try { innerState.scrollToEnd(chunks.size - 1) } catch (_: Exception) {}
         }

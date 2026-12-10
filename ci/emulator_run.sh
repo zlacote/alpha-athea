@@ -74,7 +74,9 @@ sleep 1
 timeout 5 adb shell input tap "$((W - 90))" "$((H - 220))" || true
 sleep 4
 # run-as only works for debuggable builds (debug APK); ignore failure for release
-timeout 10 adb shell run-as "$PKG" sh -c 'cat files/sessions/*/journal.log 2>/dev/null; echo "---index---"; cat files/sessions/index.json 2>/dev/null' \
+# One quoted string: adb joins its arguments into a single command line for the device's shell,
+# so separately quoted parts would lose their quoting there and run outside the app's folder.
+timeout 10 adb shell "run-as $PKG sh -c 'cat files/sessions/*/journal.log 2>/dev/null; echo ---index---; cat files/sessions/index.json 2>/dev/null'" \
   > "$LOG_DIR/app_journal.txt" 2>&1 || echo "run-as failed (release build or no data)" >> "$LOG_DIR/app_journal.txt"
 timeout 10 adb shell screencap -p /sdcard/screen_after.png || true
 timeout 10 adb pull /sdcard/screen_after.png "$LOG_DIR/screen_after.png" || true
@@ -117,6 +119,33 @@ if [ -n "$CRASHED" ] || grep -q "FATAL EXCEPTION" "$LOG_DIR/logcat.txt" 2>/dev/n
   echo "App crashed after launch:" >&2
   grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLinkError|beginning of crash" \
     "$LOG_DIR/logcat.txt" 2>/dev/null | tail -n 40 >&2 || true
+  exit 1
+fi
+
+# The command typed through the screen must have reached the shell and its journal: a green run
+# means a command can actually be sent, not only that the app opens.
+echo "--- typed command in the journal ---"
+if grep -a -q "echo ayana-smoke" "$LOG_DIR/app_journal.txt" 2>/dev/null; then
+  echo "FOUND"
+else
+  echo "The command typed in the smoke run is not in the journal:" >&2
+  head -c 2000 "$LOG_DIR/app_journal.txt" | strings | head -n 40 >&2 || true
+  exit 1
+fi
+
+# The device tests: the real shell on a real terminal, and the transcript drawing a message.
+TEST_APK="${TEST_APK_PATH:?TEST_APK_PATH_NOT_SET}"
+if ! adb install -r -t "$TEST_APK" > "$LOG_DIR/test_install_log.txt" 2>&1; then
+  echo "Could not install the device tests:" >&2
+  cat "$LOG_DIR/test_install_log.txt" >&2
+  exit 1
+fi
+echo "--- device tests ---"
+timeout 300 adb shell am instrument -w "${PKG}.test/androidx.test.runner.AndroidJUnitRunner" \
+  > "$LOG_DIR/device_tests.txt" 2>&1 || true
+cat "$LOG_DIR/device_tests.txt"
+if ! grep -q "^OK (" "$LOG_DIR/device_tests.txt"; then
+  echo "The device tests did not pass." >&2
   exit 1
 fi
 

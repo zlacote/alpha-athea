@@ -9,6 +9,7 @@ import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import iatheiya.ayana.util.AyanaLog
 import kotlinx.serialization.json.Json
 
 /**
@@ -29,22 +30,37 @@ class SessionJournal(private val file: File) {
     private val json = Json { ignoreUnknownKeys = true }
 
     private var formatChecked = false
-    private var binaryMode = false
+
+    /** The file is still in the old text format: converting it failed, so it is read the old way. */
+    private var legacyKept = false
 
     // Persistent output stream: opened on first append, reused for all
     // subsequent writes. Opening/closing a file per append is the single
     // biggest I/O bottleneck for heavy terminal output.
     private var writer: DataOutputStream? = null
 
+    /**
+     * Writes one record. Commands, ends and clears reach the disk at once; output is left in the
+     * buffer, because heavy output arrives in many pieces a second and a disk write for each was
+     * the cost. The owner calls [flush] on a short timer, so at most that much output is lost if
+     * the process is killed.
+     */
     fun append(event: JournalEvent) {
         synchronized(lock) {
             ensureFormat()
+            if (legacyKept) {
+                // The old file could not be converted (the disk is full or failing). A binary
+                // record written after JSON lines would make the whole file unreadable, so this
+                // record is given up instead, and the history so far stays readable.
+                AyanaLog.error("journal", "could not convert ${file.name}; a record was not saved")
+                return
+            }
             file.parentFile?.mkdirs()
             val out = writer ?: DataOutputStream(BufferedOutputStream(FileOutputStream(file, true), JOURNAL_BUFFER_BYTES)).also {
                 writer = it
             }
             writeRecord(out, event)
-            out.flush()
+            if (event !is JournalEvent.OutputArrived) out.flush()
         }
     }
 
@@ -62,31 +78,47 @@ class SessionJournal(private val file: File) {
     }
 
     fun readAll(): List<JournalEvent> {
+        val events = ArrayList<JournalEvent>()
+        read { events.add(it) }
+        return events
+    }
+
+    /**
+     * Hands every saved event to [consumer] in order, one at a time, so a long history is never
+     * held in memory as a whole list.
+     */
+    fun read(consumer: (JournalEvent) -> Unit) {
         synchronized(lock) {
             ensureFormat()
             closeWriter() // Flush buffered data before reading.
-            if (!file.exists() || file.length() == 0L) return emptyList()
-            return try {
+            if (!file.exists() || file.length() == 0L) return
+            if (legacyKept) {
+                readLegacy().forEach(consumer)
+                return
+            }
+            try {
                 DataInputStream(BufferedInputStream(file.inputStream())).use { input ->
-                    readBinary(input, file.length())
+                    readBinary(input, file.length(), consumer)
                 }
-            } catch (_: IOException) {
-                emptyList()
+            } catch (e: IOException) {
+                AyanaLog.error("journal", "could not read ${file.name} to the end", e)
             }
         }
     }
 
     /** Highest submitted-command sequence number; 0 when the journal is fresh. */
-    fun nextCommandSeq(): Long =
-        readAll().filterIsInstance<JournalEvent.CommandSubmitted>()
-            .maxOfOrNull { it.seq } ?: 0L
+    fun nextCommandSeq(): Long {
+        var highest = 0L
+        read { if (it is JournalEvent.CommandSubmitted && it.seq > highest) highest = it.seq }
+        return highest
+    }
 
     // -------------------------------------------------------------- format
 
     private fun ensureFormat() {
-        if (formatChecked) return
+        if (formatChecked && !legacyKept) return
         formatChecked = true
-        binaryMode = true
+        legacyKept = false
         if (file.exists() && file.length() > 0) {
             val first = file.inputStream().use { it.read() }
             if (first == '{'.code) {
@@ -97,11 +129,15 @@ class SessionJournal(private val file: File) {
                     DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
                         for (event in events) writeRecord(out, event)
                     }
-                    if (!tmp.renameTo(file)) tmp.delete()
-                } catch (_: IOException) {
+                    if (!tmp.renameTo(file)) {
+                        tmp.delete()
+                        legacyKept = true
+                    }
+                } catch (e: IOException) {
                     tmp.delete()
-                    // Keep the legacy file; reads still work through the
-                    // legacy path until a successful migration.
+                    // The old file stays and is read the old way; the next access tries again.
+                    legacyKept = true
+                    AyanaLog.error("journal", "could not convert ${file.name}", e)
                 }
             }
         }
@@ -198,8 +234,7 @@ class SessionJournal(private val file: File) {
 
     // -------------------------------------------------------------- reading
 
-    private fun readBinary(input: DataInputStream, fileSize: Long): List<JournalEvent> {
-        val events = ArrayList<JournalEvent>()
+    private fun readBinary(input: DataInputStream, fileSize: Long, events: (JournalEvent) -> Unit) {
         var consumed = 0L
         try {
             while (true) {
@@ -218,21 +253,21 @@ class SessionJournal(private val file: File) {
                         val seq = p.readLong()
                         val timestampMs = p.readLong()
                         val text = readBytes(p, p.readInt())
-                        events.add(
+                        events(
                             JournalEvent.CommandSubmitted(seq, text.decodeToString(), timestampMs)
                         )
                     }
 
-                    TAG_OUT -> events.add(JournalEvent.OutputArrived(payload))
+                    TAG_OUT -> events(JournalEvent.OutputArrived(payload))
 
                     TAG_FIN -> DataInputStream(ByteArrayInputStream(payload)).use { p ->
                         val hasCode = p.readBoolean()
                         val code = if (hasCode) p.readInt() else null
-                        events.add(JournalEvent.CommandFinished(code))
+                        events(JournalEvent.CommandFinished(code))
                     }
 
                     TAG_CLEAR -> DataInputStream(ByteArrayInputStream(payload)).use { p ->
-                        events.add(JournalEvent.ScreenCleared(p.readLong()))
+                        events(JournalEvent.ScreenCleared(p.readLong()))
                     }
 
                     else -> Unit // unknown future tag: payload already consumed
@@ -241,7 +276,6 @@ class SessionJournal(private val file: File) {
         } catch (_: EOFException) {
             // Torn tail from a mid-write kill: keep what parsed cleanly.
         }
-        return events
     }
 
     private fun readBytes(input: DataInputStream, length: Int): ByteArray {

@@ -169,6 +169,36 @@ class WorkspaceTest {
     }
 
     @Test
+    fun `a full-screen program works with a shell that reports command ends`() = runTest {
+        val ws = workspace()
+        started.single().printOutput("before\n\u001B[?1049hdrawn\u001B[?1049lafter\n")
+        runCurrent()
+        advanceTimeBy(200)
+
+        val text = ws.state.value.sessions.single().blocks
+            .mapNotNull { (it.block as? OutputBlock)?.text }.joinToString("")
+        assertEquals("before\nafter\n", text)
+        assertNull(ws.state.value.sessions.single().fullScreen)
+    }
+
+    @Test
+    fun `restored chats start their shells only when opened`() = runTest {
+        val storage = AyanaStorage(tmp.root)
+        val first = workspace(storage)
+        first.newSession()
+        first.persistTransientState()
+        first.close()
+        started.clear()
+
+        val ws = workspace(storage)
+        assertEquals(1, started.size)
+        val current = ws.state.value.currentSessionId
+        val other = ws.state.value.sessions.first { it.id != current }.id
+        ws.selectSession(other)
+        assertEquals(2, started.size)
+    }
+
+    @Test
     fun `favourites are unique by text and survive a restart`() = runTest {
         val storage = AyanaStorage(tmp.root)
         val ws = workspace(storage)

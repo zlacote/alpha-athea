@@ -44,6 +44,8 @@ class TranscriptBuilder(
     private var runningOutputId: String? = null
     private var runningOutputIndex: Int = -1
     private val runningText = StyledTextBuilder()
+    /** Characters already dropped from the head of [runningText], so its window keeps its place. */
+    private var runningDropped = 0L
     private var outputCounter = 0
 
     // Raw projection kept as chunks: trimming drops whole head chunks in
@@ -88,6 +90,7 @@ class TranscriptBuilder(
             if (text.isBlank()) return
             val id = nextOutputId()
             runningText.clear()
+        runningDropped = 0L
             runningText.append(styled)
             blocks.add(OutputBlock(id = id, styled = styled, running = true))
             runningOutputId = id
@@ -97,6 +100,30 @@ class TranscriptBuilder(
             trimRunningText()
         }
         appendRaw(text)
+    }
+
+    /** Takes back the last [count] characters of the running output, which is redrawing a line. */
+    fun applyRewound(count: Int) {
+        if (runningOutputId == null) return
+        val taken = minOf(count, runningText.length)
+        repeat(taken) { runningText.removeLast() }
+        dropRawTail(taken)
+    }
+
+    private fun dropRawTail(count: Int) {
+        var left = count
+        while (left > 0 && rawChunks.isNotEmpty()) {
+            val last = rawChunks.removeLast()
+            rawSize -= last.length
+            if (last.length > left) {
+                val kept = last.substring(0, last.length - left)
+                rawChunks.addLast(kept)
+                rawSize += kept.length
+                left = 0
+            } else {
+                left -= last.length
+            }
+        }
     }
 
     fun applyCommandEnd(exitCode: Int?) {
@@ -115,6 +142,7 @@ class TranscriptBuilder(
         runningOutputId = null
         runningOutputIndex = -1
         runningText.clear()
+        runningDropped = 0L
     }
 
     // ---------------------------------------------------------- interaction
@@ -141,7 +169,7 @@ class TranscriptBuilder(
         val views = ArrayList<BlockView>(blocks.size)
         for (block in blocks) {
             val shown = if (block is OutputBlock && block.running) {
-                block.copy(styled = runningText.tail(STREAM_RENDER_TAIL))
+                block.copy(styled = runningWindow())
             } else {
                 block
             }
@@ -171,12 +199,35 @@ class TranscriptBuilder(
         // Trim in batches: dropping the excess on every append would copy the
         // buffer once per chunk once the cap is reached.
         if (runningText.length > MAX_RUNNING_CHARS + RUNNING_TRIM_SLACK) {
-            runningText.dropHead(runningText.length - MAX_RUNNING_CHARS)
+            val drop = runningText.length - MAX_RUNNING_CHARS
+            runningText.dropHead(drop)
+            runningDropped += drop
         }
     }
 
+    /**
+     * What a running output shows: its last stretch, starting on a line. The start moves in large
+     * steps, not with every new line, so text a reader is looking at stays in place, and the view
+     * can keep the pieces it already laid out instead of all of them shifting at every update.
+     */
+    private fun runningWindow(): StyledText {
+        val end = runningDropped + runningText.length
+        val wanted = (end - STREAM_RENDER_TAIL).coerceAtLeast(0L)
+        val stepped = (wanted + STREAM_RENDER_STEP - 1) / STREAM_RENDER_STEP * STREAM_RENDER_STEP
+        val from = (stepped - runningDropped).coerceIn(0L, runningText.length.toLong()).toInt()
+        return runningText.from(runningText.lineStartAtOrAfter(from))
+    }
+
     private fun finishRunning(exitCode: Int?) {
-        val id = runningOutputId ?: return
+        val id = runningOutputId
+        if (id == null) {
+            // A command that printed nothing and failed still shows its code: without an output
+            // block there was nothing to carry it, and `false` looked the same as `true`.
+            if (exitCode != null && exitCode != 0 && blocks.lastOrNull() is CommandBlock) {
+                blocks.add(OutputBlock(id = nextOutputId(), styled = StyledText(""), exitCode = exitCode))
+            }
+            return
+        }
         val index = if (blocks.getOrNull(runningOutputIndex)?.id == id) runningOutputIndex else indexOfBlock(id)
         runningOutputId = null
         runningOutputIndex = -1
@@ -185,6 +236,7 @@ class TranscriptBuilder(
             blocks[index] = current.copy(styled = runningText.build(), running = false, exitCode = exitCode)
         }
         runningText.clear()
+        runningDropped = 0L
     }
 
     private fun indexOfBlock(id: String): Int =
@@ -237,7 +289,10 @@ class TranscriptBuilder(
         private const val RUNNING_TRIM_SLACK = 64 * 1024
 
         /** Chars shown in the UI while a command is streaming. */
-        const val STREAM_RENDER_TAIL = 3000
+        const val STREAM_RENDER_TAIL = 200_000L
+
+        /** How far the start of a running output's window moves at once. */
+        const val STREAM_RENDER_STEP = 50_000L
 
         /** Max chars rendered in raw view / finished block UI. */
         const val RAW_RENDER_CAP = 50_000
@@ -253,34 +308,44 @@ class TranscriptBuilder(
          * with the current parsing rules.
          */
         fun replay(
-            events: List<JournalEvent>,
+            events: Iterable<JournalEvent>,
             rawCapChars: Int = DEFAULT_RAW_CAP,
             previewLines: Int = PREVIEW_LINES,
         ): TranscriptBuilder {
-            val builder = TranscriptBuilder(rawCapChars, previewLines)
-            val parser = StreamParser()
-            for (event in events) {
-                when (event) {
-                    is JournalEvent.CommandSubmitted ->
-                        builder.applyCommandSubmitted(event.seq, event.text)
+            val replay = Replay(rawCapChars, previewLines)
+            events.forEach(replay::accept)
+            return replay.builder
+        }
+    }
 
-                    is JournalEvent.OutputArrived -> {
-                        val parsed = try {
-                            parser.feed(event.bytes)
-                        } catch (e: RuntimeException) {
-                            AyanaLog.error("replay", "could not read back a saved piece of output", e)
-                            emptyList()
-                        }
-                        for (item in parsed) item.applyTo(builder)
+    /** Rebuilds a transcript from saved events handed over one at a time, as they are read from disk. */
+    class Replay(
+        rawCapChars: Int = DEFAULT_RAW_CAP,
+        previewLines: Int = PREVIEW_LINES,
+    ) {
+        val builder = TranscriptBuilder(rawCapChars, previewLines)
+        private val parser = StreamParser()
+
+        fun accept(event: JournalEvent) {
+            when (event) {
+                is JournalEvent.CommandSubmitted ->
+                    builder.applyCommandSubmitted(event.seq, event.text)
+
+                is JournalEvent.OutputArrived -> {
+                    val parsed = try {
+                        parser.feed(event.bytes)
+                    } catch (e: RuntimeException) {
+                        AyanaLog.error("replay", "could not read back a saved piece of output", e)
+                        emptyList()
                     }
-
-                    is JournalEvent.CommandFinished ->
-                        builder.applyCommandEnd(event.exitCode)
-
-                    is JournalEvent.ScreenCleared -> builder.applyScreenCleared()
+                    for (item in parsed) item.applyTo(builder)
                 }
+
+                is JournalEvent.CommandFinished ->
+                    builder.applyCommandEnd(event.exitCode)
+
+                is JournalEvent.ScreenCleared -> builder.applyScreenCleared()
             }
-            return builder
         }
     }
 }

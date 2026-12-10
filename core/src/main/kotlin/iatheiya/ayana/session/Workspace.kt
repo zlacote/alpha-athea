@@ -14,6 +14,7 @@ import iatheiya.ayana.data.SessionMeta
 import iatheiya.ayana.data.SessionsIndex
 import iatheiya.ayana.parse.StreamParser
 import iatheiya.ayana.parse.applyTo
+import iatheiya.ayana.screen.FullScreenRouter
 import iatheiya.ayana.screen.TerminalScreen
 import iatheiya.ayana.transcript.TranscriptBuilder
 import iatheiya.ayana.transcript.TranscriptSearch
@@ -121,6 +122,9 @@ class Workspace(
                 synchronized(lock) {
                     for (id in toRefresh) refreshSession(id)
                 }
+                // Output is kept in the journal's buffer and written here, a few times a second,
+                // instead of once for every piece the shell sends.
+                for (id in toRefresh) synchronized(lock) { pipes[id] }?.journal?.flush()
             }
         }
     }
@@ -140,15 +144,20 @@ class Workspace(
         val allCommands = ArrayList<JournalEvent.CommandSubmitted>()
         val restored = index.items.map { meta ->
             val journal = storage.journalFor(meta.id)
-            val events = journal.readAll()
-            val commands = events.filterIsInstance<JournalEvent.CommandSubmitted>()
+            // Read and replayed one event at a time: a long history is never held as a whole list.
+            val replay = TranscriptBuilder.Replay(previewLines = settings.previewLines)
+            val commands = ArrayList<JournalEvent.CommandSubmitted>()
+            journal.read { event ->
+                if (event is JournalEvent.CommandSubmitted) commands += event
+                replay.accept(event)
+            }
             allCommands += commands
             RestoredSession(
                 meta = meta,
                 pipe = SessionPipe(
                     journal = journal,
                     parser = StreamParser(),
-                    builder = TranscriptBuilder.replay(events, previewLines = settings.previewLines),
+                    builder = replay.builder,
                 ),
                 history = commands.map { it.text }.toMutableList(),
                 nextSeq = (commands.maxOfOrNull { it.seq } ?: 0L) + 1,
@@ -163,7 +172,6 @@ class Workspace(
                 pipes[id] = session.pipe
                 histories[id] = session.history
                 nextCommandSeqs[id] = session.nextSeq
-                attachEngine(id, settings.shellPath)
                 refreshSession(id)
             }
             nextSessionIdValue = maxOf(index.nextSessionId, (metas.keys.maxOrNull() ?: 0L) + 1)
@@ -173,6 +181,9 @@ class Workspace(
                 // Back where the user was, when that session is still there.
                 val open = index.currentSessionId?.takeIf { it in pipes } ?: pipes.keys.first()
                 _state.update { it.copy(currentSessionId = open) }
+                // Only the open chat gets a shell now; every other one starts its shell when it
+                // is first opened, instead of all of them at once on every start.
+                ensureEngineLocked(open)
             }
         }
     }
@@ -188,8 +199,9 @@ class Workspace(
             return
         }
         backends[id] = engine
-        if (!engine.reportsCommandEnds) {
-            pipes[id]?.screen = TerminalScreen(INITIAL_ROWS, INITIAL_COLS)
+        // Every shell can start a full-screen program (an editor, a pager), whatever marks it sends.
+        pipes[id]?.let { pipe ->
+            pipe.router = FullScreenRouter(TerminalScreen(lastRows, lastCols))
         }
         // The collector only forwards into an unbounded queue, which can never
         // drop. A batch worker drains everything queued per iteration: one lock
@@ -214,9 +226,20 @@ class Workspace(
         }
     }
 
+    /** Starts the session's shell if it has none yet, at the screen's last size. */
+    private fun ensureEngineLocked(id: Long) {
+        if (id in backends || id !in pipes) return
+        attachEngine(id, _state.value.settings.shellPath)
+    }
+
     private fun processBatch(id: Long, batch: List<EngineEvent>) {
-        // Pure CPU and disk work, outside the lock. The pipe is removed only in
-        // deleteSession, which cancels this worker first.
+        // Under the lock as a whole: a command sent meanwhile must land in the journal in the
+        // same place, relative to this output, as in the transcript, or a restart would show the
+        // output under a different command than it was shown under before.
+        synchronized(lock) { processBatchLocked(id, batch) }
+    }
+
+    private fun processBatchLocked(id: Long, batch: List<EngineEvent>) {
         val pipe = pipes[id] ?: return
         var shellExited = false
         var exitCode = -1
@@ -230,30 +253,22 @@ class Workspace(
                 }
             }
         }
-        val bytes = output.toByteArray().takeIf { it.isNotEmpty() }
-        val screen = pipe.screen
-        val wasFullScreen = screen?.altActive == true
-        bytes?.let { screen?.feed(it) }
-        val isFullScreen = screen?.altActive == true
-        if (wasFullScreen != isFullScreen) AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
+        val bytes = output.toByteArray()
+        val router = pipe.router
+        val wasFullScreen = router?.screen?.altActive == true
         // A full-screen program's output is shown as its screen, so it is not journaled as transcript text.
-        val parsed = if (bytes == null || screen?.altActive == true) {
-            emptyList()
-        } else {
-            // The journal and the parser are per-session with a single writer each.
-            pipe.journal.append(JournalEvent.OutputArrived(bytes))
-            pipe.parser.feed(bytes)
+        val chat = if (router == null || bytes.isEmpty()) bytes else router.route(bytes)
+        val isFullScreen = router?.screen?.altActive == true
+        if (wasFullScreen != isFullScreen) AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
+        if (chat.isNotEmpty()) {
+            pipe.journal.append(JournalEvent.OutputArrived(chat))
+            for (event in pipe.parser.feed(chat)) event.applyTo(pipe.builder)
         }
-
-        synchronized(lock) {
-            if (pipes[id] == null) return // deleted while parsing
-            for (event in parsed) event.applyTo(pipe.builder)
-            if (shellExited) {
-                pipe.builder.applyCommandEnd(null)
-                restartShellLocked(id, exitCode)
-            }
-            dirtySessions.add(id)
+        if (shellExited) {
+            pipe.builder.applyCommandEnd(null)
+            restartShellLocked(id, exitCode)
         }
+        if (bytes.isNotEmpty() || shellExited) dirtySessions.add(id)
     }
 
     /**
@@ -266,6 +281,7 @@ class Workspace(
         val lived = System.currentTimeMillis() - (shellStarts[id] ?: 0L)
         backends.remove(id)
         rawQueues.remove(id)?.cancel()
+        pipes[id]?.router = null
         // This very worker is the one being replaced: it stops once this batch is done.
         val worker = backendJobs.remove(id)
         val restarted = lived >= MIN_SHELL_LIFE_MS
@@ -283,6 +299,11 @@ class Workspace(
     fun selectSession(id: Long) {
         synchronized(lock) {
             _state.update { it.copy(currentSessionId = id, search = null) }
+            ensureEngineLocked(id)
+            // Its shell may have been sized for another screen (the keyboard was up, the window
+            // was split): it learns the size the chat has now.
+            backends[id]?.resize(lastRows, lastCols)
+            pipes[id]?.router?.screen?.resize(lastRows, lastCols)
             persistIndexLocked()
         }
     }
@@ -347,7 +368,7 @@ class Workspace(
     fun sendDraft(): Boolean {
         val id = _state.value.currentSessionId ?: return false
         synchronized(lock) {
-            if (pipes[id]?.screen?.altActive == true) return sendToFullScreen(id)
+            if (pipes[id]?.router?.screen?.altActive == true) return sendToFullScreen(id)
             val draft = metas[id]?.draft.orEmpty().trimCommand()
             if (draft.isBlank()) return false
             // The draft is cleared before the command goes in, so the screen gets both in one
@@ -434,7 +455,10 @@ class Workspace(
     /** Raw bytes to the current shell, bypassing the draft (key row). */
     fun sendRaw(payload: String) {
         val id = _state.value.currentSessionId ?: return
-        val backend = synchronized(lock) { backends[id] } ?: return
+        val backend = synchronized(lock) {
+            ensureEngineLocked(id)
+            backends[id]
+        } ?: return
         backend.write(payload.toByteArray(Charsets.UTF_8))
     }
 
@@ -444,7 +468,7 @@ class Workspace(
         val safeCols = cols.coerceAtLeast(1)
         lastRows = safeRows
         lastCols = safeCols
-        val (backend, screen) = synchronized(lock) { backends[id] to pipes[id]?.screen }
+        val (backend, screen) = synchronized(lock) { backends[id] to pipes[id]?.router?.screen }
         screen?.resize(safeRows, safeCols)
         backend?.resize(safeRows, safeCols)
     }
@@ -466,7 +490,10 @@ class Workspace(
 
     /** Sends [text] to the session's shell and shows it in the transcript; false when it could not. */
     private fun submit(id: Long, text: String): Boolean {
-        val backend = synchronized(lock) { backends[id] }
+        val backend = synchronized(lock) {
+            ensureEngineLocked(id)
+            backends[id]
+        }
         if (backend == null) {
             AyanaLog.error("send", "chat $id has no shell to send to")
             return false
@@ -667,7 +694,10 @@ class Workspace(
 
     /** Persists metadata (names, drafts, pins). Call on pause and before shutdown. */
     fun persistTransientState() {
-        synchronized(lock) { persistIndexLocked() }
+        synchronized(lock) {
+            persistIndexLocked()
+            pipes.values.forEach { it.journal.flush() }
+        }
     }
 
     /** Stops every shell and closes every journal. */
@@ -731,7 +761,7 @@ class Workspace(
             blocks = snapshot.blocks,
             running = snapshot.running,
             rawText = snapshot.rawText,
-            fullScreen = pipe.screen?.takeIf { it.altActive }?.snapshot(),
+            fullScreen = pipe.router?.screen?.takeIf { it.altActive }?.snapshot(),
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
         )
         _state.update { st ->
@@ -768,8 +798,8 @@ class Workspace(
         val parser: StreamParser,
         val builder: TranscriptBuilder,
     ) {
-        /** Only for a shell that sends no command marks: it draws a full-screen program's output. */
-        var screen: TerminalScreen? = null
+        /** Sends a full-screen program's output to its screen; null while the session has no shell. */
+        var router: FullScreenRouter? = null
     }
 
     private class RestoredSession(

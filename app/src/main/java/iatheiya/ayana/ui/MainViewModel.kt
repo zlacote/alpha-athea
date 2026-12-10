@@ -342,11 +342,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(composerSelection = null) }
     }
 
-    /** Raw bytes to the shell. Ctrl+L clears the screen while no command runs. */
+    /**
+     * Raw bytes to the shell. Ctrl+L clears the screen while no command runs. While nothing runs
+     * the shell reads a plain line, without a line editor: an escape sequence (Esc, Alt, the arrow
+     * and function keys) or a control key it does not handle would wait unseen in that line and
+     * be glued to the front of the next command. Those are not sent then; Tab takes the suggestion.
+     */
     fun sendDirectText(payload: String) {
         val state = _state.value.workspace
-        val running = state.sessions.firstOrNull { it.id == state.currentSessionId }?.running == true
-        if (payload == FORM_FEED && !running) workspace.clearScreen() else workspace.sendRaw(payload)
+        val session = state.sessions.firstOrNull { it.id == state.currentSessionId }
+        val idle = session?.running != true && session?.fullScreen == null
+        when {
+            !idle -> workspace.sendRaw(payload)
+            payload == FORM_FEED -> workspace.clearScreen()
+            payload == TAB -> acceptSuggestion()
+            payload.any { it.code < 0x20 && it !in LINE_CONTROLS || it.code == 0x1b } ->
+                AyanaLog.log("keys", "a key with no meaning at the prompt was not sent")
+            else -> workspace.sendRaw(payload)
+        }
     }
 
     /**
@@ -777,3 +790,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         override fun <T : ViewModel> create(modelClass: Class<T>): T = MainViewModel(app) as T
     }
 }
+
+private const val TAB = "\t"
+
+/** Control keys a plain shell line handles itself: Enter, interrupt, end of input, stop, quit, erase. */
+private val LINE_CONTROLS = setOf('\r', '\n', '\u0003', '\u0004', '\u001a', '\u001c', '\u0015', '\u0017', '\b')

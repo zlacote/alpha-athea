@@ -14,8 +14,12 @@ sealed interface StreamEvent {
         val value: String get() = styled.text
     }
 
-    /** A command's output begins (OSC 133;C). */
-    data object OutputBegin : StreamEvent
+    /**
+     * The last [count] characters already handed over were taken back: a carriage return or a
+     * backspace went over a line that an earlier piece of output had already shown (a progress
+     * bar redrawing itself).
+     */
+    data class Rewound(val count: Int) : StreamEvent
 
     /** The running command finished (OSC 133;D), exit code when reported. */
     data class CommandEnd(val exitCode: Int?) : StreamEvent
@@ -56,6 +60,9 @@ class StreamParser {
 
     private val events = ArrayList<StreamEvent>()
     private var cursorAtLineStart = false
+
+    /** Characters of the unfinished line that earlier pieces already handed over. */
+    private var shownOfLine = 0
 
     private val decoder = Charsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPLACE)
@@ -148,16 +155,18 @@ class StreamParser {
                 line.append('\n', currentStyle())
                 pending.absorb(line)
                 cursorAtLineStart = false
+                shownOfLine = 0
             }
             '\r' -> cursorAtLineStart = true
             '\b' -> {
                 cursorAtLineStart = false
-                line.removeLast()
+                if (line.length > 0) line.removeLast() else rewind(1)
             }
             '\t' -> line.append('\t', currentStyle())
             else -> if (ch >= ' ') {
                 if (cursorAtLineStart) {
                     line.clear()
+                    rewind(shownOfLine)
                     cursorAtLineStart = false
                 }
                 line.append(ch, currentStyle())
@@ -176,10 +185,13 @@ class StreamParser {
         if (parts.firstOrNull()?.toIntOrNull() != 133) return
         finishLine()
         flushPending()
+        // What follows a mark belongs to another block: nothing before it is taken back.
+        shownOfLine = 0
         when (parts.getOrNull(1)) {
-            "C" -> events.add(StreamEvent.OutputBegin)
             "D" -> events.add(StreamEvent.CommandEnd(parts.getOrNull(2)?.toIntOrNull()))
-            else -> Unit // "A" and "B" prompt marks carry nothing Ayana shows
+            // "A" and "B" mark the prompt and "C" the start of output: an output block opens with
+            // its first text instead, and a command that prints nothing keeps its code anyway.
+            else -> Unit
         }
     }
 
@@ -195,15 +207,32 @@ class StreamParser {
 
     // ---------------------------------------------------------------- helpers
 
-    /** The chat projection of the current attributes: colour and weight only. */
+    /** The chat projection of the current attributes. Reverse video swaps the two colours. */
     private fun currentStyle(): Style =
         cachedStyle ?: Style(
-            foreground = sgr.foreground,
-            background = sgr.background,
+            foreground = if (sgr.reverse) sgr.background ?: REVERSE_FOREGROUND else sgr.foreground,
+            background = if (sgr.reverse) sgr.foreground ?: REVERSE_BACKGROUND else sgr.background,
             bold = sgr.bold,
+            dim = sgr.dim,
+            italic = sgr.italic,
+            underline = sgr.underline,
+            strikethrough = sgr.strikethrough,
         ).also { cachedStyle = it }
 
+    /** Takes back [count] characters of the line that earlier pieces already handed over. */
+    private fun rewind(count: Int) {
+        if (count <= 0 || shownOfLine <= 0) return
+        val taken = minOf(count, shownOfLine)
+        // Text gathered before this point in the same piece goes first, so the order holds.
+        finishLine()
+        flushPending()
+        events.add(StreamEvent.Rewound(taken))
+        shownOfLine -= taken
+    }
+
     private fun finishLine() {
+        // An unfinished line is handed over as it is now; a later piece may still go back over it.
+        shownOfLine += line.length
         pending.absorb(line)
     }
 
@@ -216,5 +245,7 @@ class StreamParser {
     private companion object {
         const val ESC = '\u001B'
         const val BEL = '\u0007'
+        val REVERSE_FOREGROUND = iatheiya.ayana.text.Rgb(0xFF000000)
+        val REVERSE_BACKGROUND = iatheiya.ayana.text.Rgb(0xFFCCCCCC)
     }
 }

@@ -15,7 +15,3 @@
 }
 -dontwarn kotlinx.serialization.**
 
-# JSch loads its crypto and key classes by name (for example com.jcraft.jsch.jce.KeyPairGenRSA),
-# so R8 cannot see them and would strip them from the release build.
--keep class com.jcraft.jsch.** { *; }
--dontwarn com.jcraft.jsch.**

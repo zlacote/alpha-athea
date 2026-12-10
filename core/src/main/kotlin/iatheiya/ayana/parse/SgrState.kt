@@ -75,6 +75,7 @@ class SgrState {
                 in 30..37 -> foreground = BASIC[code - 30]
                 in 90..97 -> foreground = BRIGHT[code - 90]
                 in 40..47 -> background = BASIC[code - 40]
+                in 100..107 -> background = BRIGHT[code - 100]
                 38, 48 -> i = applyExtendedColor(codes, i)
             }
             i++
