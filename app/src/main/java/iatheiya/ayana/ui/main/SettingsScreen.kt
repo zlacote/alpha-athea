@@ -1,6 +1,12 @@
 package iatheiya.ayana.ui.main
 
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.layout.layout
+import android.os.Build
 import androidx.compose.foundation.clickable
 import iatheiya.ayana.ui.common.AyanaPage
 import iatheiya.ayana.ui.common.ScreenSwap
@@ -347,11 +353,30 @@ internal fun SettingsScreen(
                         )
                         SettingsDivider()
                         // Actions, not rooms: their words say what they do, so they need no chevron.
+                        // The record of what happened, for when something went wrong: copied to send
+                        // along, or cleared to start a fresh one before trying again.
                         SettingsEntryRow(
                             icon = Icons.Outlined.Description,
-                            title = stringResource(R.string.settings_diag_copy),
+                            title = stringResource(R.string.settings_diag),
                             onClick = { copyDiagnostics(context) },
-                            trailing = {},
+                            trailing = {
+                                Row(Modifier.inlineInRow(), verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { copyDiagnostics(context) }) {
+                                        Icon(
+                                            Icons.Default.ContentCopy,
+                                            contentDescription = stringResource(R.string.settings_diag_copy),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = { clearDiagnostics(context) }) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = stringResource(R.string.settings_diag_clear),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            },
                         )
                         SettingsDivider()
                         // The one way back to the defaults, for every room at once. It asks first, as
@@ -391,18 +416,48 @@ internal fun SettingsScreen(
     }
 }
 
-/** Copies the last crash (if any) and the live log to the clipboard, then toasts. */
+/**
+ * Copies a short header (the app and Android versions), the last crash if there is one, and the
+ * journal of this run to the clipboard, then toasts.
+ */
 private fun copyDiagnostics(context: Context) {
-    val crash = File(context.filesDir, "crash.log").takeIf { it.exists() }?.readText()
-    val logs = AyanaLog.dump()
-    val text = if (crash != null) {
-        "=== last crash ===\n$crash\n\n=== live log ===\n$logs"
-    } else {
-        logs
+    val crash = crashFile(context).takeIf { it.exists() }?.readText()?.trim()
+    val logs = AyanaLog.dump().ifBlank { "(nothing recorded yet)" }
+    val text = buildString {
+        appendLine("Ayana ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        if (crash != null) {
+            appendLine()
+            appendLine("--- Last crash ---")
+            appendLine(crash)
+        }
+        appendLine()
+        appendLine("--- This run ---")
+        append(logs)
     }
     context.copyToClipboard(text, "ayana-logs")
     context.toast(R.string.settings_diag_copied)
 }
+
+/** Forgets the journal and the last crash, so the next copy holds only what happens from now on. */
+private fun clearDiagnostics(context: Context) {
+    AyanaLog.clear()
+    crashFile(context).delete()
+    context.toast(R.string.settings_diag_cleared)
+}
+
+private fun crashFile(context: Context) = File(context.filesDir, "crash.log")
+
+/**
+ * Buttons sit in a settings row without making it taller: they keep their full touch area, but
+ * the row is told they are only as tall as an icon.
+ */
+private fun Modifier.inlineInRow(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    val height = INLINE_ICON.roundToPx()
+    layout(placeable.width, height) { placeable.place(0, (height - placeable.height) / 2) }
+}
+
+private val INLINE_ICON = 24.dp
 
 /** False once the user has refused for good: Android then answers at once, without a dialog. */
 private fun mayAskAgain(context: Context): Boolean {

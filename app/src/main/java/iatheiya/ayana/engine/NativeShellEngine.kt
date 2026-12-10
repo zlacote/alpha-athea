@@ -42,22 +42,22 @@ internal class NativeShellEngine(
         return try {
             AyanaLog.log(
                 "shell",
-                "start: home=$homeDir rc=$rcPath rows=$initialRows cols=$initialCols",
+                "starting the shell, ${initialCols}x$initialRows, home $homeDir",
             )
             val handle = PtyBridge.createPty(initialRows, initialCols, homeDir, rcPath, shellPath)
             if (handle == null) {
-                AyanaLog.error("shell", "createPty returned null")
+                AyanaLog.error("shell", "could not open a terminal for the shell")
                 return false
             }
             masterFd = handle[0]
             childPid = handle[1]
             _isAlive.value = true
-            AyanaLog.log("shell", "spawned pid=$childPid fd=$masterFd")
+            AyanaLog.log("shell", "shell running, process $childPid")
             Thread({ readLoop(masterFd) }, "ayana-pty-reader").start()
             Thread({ waitLoop(childPid) }, "ayana-pty-waiter").start()
             true
         } catch (e: Exception) {
-            AyanaLog.error("shell", "start failed", e)
+            AyanaLog.error("shell", "the shell did not start", e)
             _isAlive.value = false
             false
         }
@@ -68,18 +68,18 @@ internal class NativeShellEngine(
         if (fd < 0 || !_isAlive.value || data.isEmpty()) {
             AyanaLog.log(
                 "shell",
-                "write skipped: fd=$fd alive=${_isAlive.value} size=${data.size}",
+                "input of ${data.size} bytes dropped: the shell is not running",
             )
             return
         }
         try {
             AyanaLog.log(
                 "shell",
-                "write size=${data.size} head=" + data.decodeToString().take(80),
+                "sent ${data.size} bytes: " + data.decodeToString().take(80),
             )
             PtyBridge.writePty(fd, data)
         } catch (e: Exception) {
-            AyanaLog.error("shell", "write failed", e)
+            AyanaLog.error("shell", "could not send input to the shell", e)
             // Process died mid-write; the waiter thread will report the exit.
         }
     }
@@ -110,11 +110,11 @@ internal class NativeShellEngine(
             val n = try {
                 PtyBridge.readPty(fd, buffer)
             } catch (e: Exception) {
-                AyanaLog.error("shell", "read failed", e)
+                AyanaLog.error("shell", "could not read the shell output", e)
                 -1
             }
             if (n <= 0) {
-                AyanaLog.log("shell", "read loop ended, totalBytes=$total")
+                AyanaLog.log("shell", "output closed after $total bytes")
                 break
             }
             total += n
@@ -123,7 +123,7 @@ internal class NativeShellEngine(
                 // drown the ring buffer otherwise.
                 AyanaLog.log(
                     "shell",
-                    "read n=$n head=" + buffer.copyOf(n).decodeToString().take(80),
+                    "got $n bytes: " + buffer.copyOf(n).decodeToString().take(80),
                 )
             }
             _events.tryEmit(EngineEvent.Output(buffer.copyOf(n)))
@@ -138,7 +138,7 @@ internal class NativeShellEngine(
         }
         if (exitReported.compareAndSet(false, true)) {
             _isAlive.value = false
-            AyanaLog.log("shell", "waitpid done, code=$code")
+            AyanaLog.log("shell", "shell exited with code $code")
             _events.tryEmit(EngineEvent.Exited(code))
             val fd = masterFd
             if (fd >= 0) {

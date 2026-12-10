@@ -37,7 +37,6 @@ import iatheiya.ayana.ui.theme.glass
 import iatheiya.ayana.ui.theme.glassFill
 import iatheiya.ayana.ui.theme.solidChrome
 import iatheiya.ayana.ui.theme.toPath
-import iatheiya.ayana.util.AyanaLog
 import kotlin.math.roundToInt
 
 /**
@@ -153,14 +152,9 @@ fun Modifier.liquidGlass(
             val radiusPx = cornerRadius.toPx()
             val bottomRadiusPx = bottomCornerRadius.toPx()
             val pixels = IntSize(size.width.roundToInt(), size.height.roundToInt())
-            var logged = false
             onDrawWithContent {
                 // Record the backdrop, moved so that it lines up with this surface.
                 val offset = placement.rootOrigin - backdrop.rootOrigin
-                if (!logged) {
-                    logged = true
-                    AyanaLog.log("lens", "surface size=$pixels offset=$offset shaded=${lensEffect != null}")
-                }
                 lensLayer.record(this@onDrawWithContent, layoutDirection, pixels) {
                     drawBackdropMirrored(backdrop.layer, offset)
                     if (over != null) {

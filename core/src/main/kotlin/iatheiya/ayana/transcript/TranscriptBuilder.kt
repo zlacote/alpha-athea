@@ -268,7 +268,7 @@ class TranscriptBuilder(
                         val parsed = try {
                             parser.feed(event.bytes)
                         } catch (e: RuntimeException) {
-                            AyanaLog.error("replay", "parser failed on a stored chunk", e)
+                            AyanaLog.error("replay", "could not read back a saved piece of output", e)
                             emptyList()
                         }
                         for (item in parsed) item.applyTo(builder)

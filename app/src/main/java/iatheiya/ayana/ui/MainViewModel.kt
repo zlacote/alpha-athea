@@ -150,7 +150,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val long = seconds >= settings.longCommandSec
                 AyanaLog.log(
                     "signal",
-                    "command ended after ${seconds}s long=$long on=${settings.signalLongCommands} front=$inForeground",
+                    "command ended after ${seconds}s" + if (long) ", long" + (if (settings.signalLongCommands) ", signalled" else ", signal off") + (if (inForeground) ", app open" else ", app in background") else "",
                 )
                 if (settings.signalLongCommands && long) {
                     signal.fire(session.name, seconds, inForeground)
@@ -438,12 +438,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     importOne(uri, context)
                 } catch (e: Exception) {
-                    AyanaLog.error("attach", "import failed", e)
+                    AyanaLog.error("attach", "could not copy a picked file", e)
                     null
                 }
             }
             if (imported.isEmpty()) return@launch
-            AyanaLog.log("attach", "imported ${imported.size} action=$action")
+            AyanaLog.log("attach", "copied ${imported.size} file(s) for \"$action\"")
             val line = Attachments.combined(action, imported)
             withContext(Dispatchers.Main) {
                 if (action == Attachments.PATH) workspace.placePath(line) else workspace.placeCommand(line)
@@ -666,7 +666,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prepare(target)
                 withContext(Dispatchers.Main) { done(target) }
             } catch (e: Exception) {
-                AyanaLog.error("appearance", "import failed", e)
+                AyanaLog.error("look", "could not load the picked file", e)
             }
         }
     }

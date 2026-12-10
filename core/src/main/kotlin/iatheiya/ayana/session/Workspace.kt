@@ -208,7 +208,7 @@ class Workspace(
                 try {
                     processBatch(id, batch)
                 } catch (e: Exception) {
-                    AyanaLog.error("pipeline", "processBatch failed", e)
+                    AyanaLog.error("output", "could not process a batch of shell output", e)
                 }
             }
         }
@@ -468,7 +468,7 @@ class Workspace(
     private fun submit(id: Long, text: String): Boolean {
         val backend = synchronized(lock) { backends[id] }
         if (backend == null) {
-            AyanaLog.error("submit", "no engine for session $id")
+            AyanaLog.error("send", "chat $id has no shell to send to")
             return false
         }
         val seq = synchronized(lock) {
@@ -493,7 +493,7 @@ class Workspace(
             seq
         }
         val payload = text.shellEval()
-        AyanaLog.log("submit", "seq=$seq payloadSize=${payload.length}")
+        AyanaLog.log("send", "command #$seq, ${payload.length} chars")
         backend.write(payload.toByteArray(Charsets.UTF_8))
         return true
     }

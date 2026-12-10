@@ -101,10 +101,10 @@ internal fun rememberLensEffect(): LensEffect? {
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private fun createLensEffect(density: Float): LensEffect? = try {
     val effect = LensEffect(RuntimeShader(LENS_AGSL), density)
-    AyanaLog.log("lens", "shader ready")
+    AyanaLog.log("glass", "refraction shader ready")
     effect
 } catch (e: Exception) {
-    AyanaLog.error("lens", "lens shader failed to compile; glass is shown without refraction", e)
+    AyanaLog.error("glass", "refraction shader failed to compile; glass is shown without refraction", e)
     null
 }
 
