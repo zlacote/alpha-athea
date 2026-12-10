@@ -75,6 +75,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
@@ -168,7 +169,7 @@ private fun Modifier.pinchToZoom(onZoom: (Float) -> Unit): Modifier = pointerInp
     }
 }
 
-private sealed interface DisplayItem {
+internal sealed interface DisplayItem {
     data class Block(val view: BlockView) : DisplayItem
     data class Chunk(
         val blockId: String,
@@ -281,6 +282,7 @@ fun TranscriptView(
                 return@BoxWithConstraints
             }
 
+            val memory = LocalTranscriptMemory.current ?: remember { TranscriptMemory() }
             val listState = rememberLazyListState()
             val matchTicket = remember { MatchTicket() }
             val views = session.blocks
@@ -295,7 +297,8 @@ fun TranscriptView(
             // LazyColumn items (chunks) so outer virtualization composes only visible
             // chunks and scrollToItem(last) is truly very end — no large offset hack.
             // Offload chunking from main thread to avoid jank when scrolling tools.
-            var builtItems by remember { mutableStateOf<List<DisplayItem>>(emptyList()) }
+            // Null until built for this session; a session shown before starts from what it showed.
+            var builtItems by remember { mutableStateOf(memory.itemsFor(session.id)) }
             LaunchedEffect(views, viewportChunkSize, virtualizeLargeOutput) {
                 val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     val list = mutableListOf<DisplayItem>()
@@ -320,19 +323,21 @@ fun TranscriptView(
                     list
                 }
                 builtItems = out
+                memory.keepItems(session.id, out)
             }
             // The list built in the background lags the session by a frame or two. Blocks it has not
             // seen yet (a command just sent, its answer just begun, both small) are shown as they
             // are at once, so a sent message is in the list in the same frame the composer clears.
             val displayItems = remember(builtItems, views) {
-                val built = builtItems.mapTo(HashSet()) { item ->
+                val builtNow = builtItems ?: return@remember emptyList()
+                val built = builtNow.mapTo(HashSet()) { item ->
                     when (item) {
                         is DisplayItem.Block -> item.view.block.id
                         is DisplayItem.Chunk -> item.blockId
                     }
                 }
                 val fresh = views.filter { it.block.id !in built }
-                if (fresh.isEmpty()) builtItems else builtItems + fresh.map { DisplayItem.Block(it) }
+                if (fresh.isEmpty()) builtNow else builtNow + fresh.map { DisplayItem.Block(it) }
             }
             // Map blockId -> first display index for search navigation
             val blockToDisplayIndex = remember(displayItems) {
@@ -356,7 +361,25 @@ fun TranscriptView(
 
             // At the end means the newest item's end is in view: nothing newer below it.
             // Only the finger lets go of the end; a glide of our own does not count as scrolling away.
-            var stickToBottom by remember { mutableStateOf(true) }
+            val saved = remember { memory.scrollFor(session.id) }
+            var stickToBottom by remember { mutableStateOf(saved?.atEnd ?: true) }
+            // Back from settings or the favorites, or from another chat, the chat is where it was
+            // left: the item that was at the bottom of the room, as far into it as it was.
+            var restored by remember { mutableStateOf(saved == null || saved.atEnd) }
+            if (!restored && listItems.isNotEmpty()) {
+                restored = true
+                val at = listItems.indexOfFirst { listKeyOf(it) == saved!!.key }
+                if (at >= 0) listState.requestScrollToItem(at, saved!!.offset)
+            }
+            DisposableEffect(listState) {
+                onDispose {
+                    val first = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+                    memory.keepScroll(
+                        session.id,
+                        SavedScroll(key = first?.key, offset = listState.firstVisibleItemScrollOffset, atEnd = stickToBottom && !listState.canScrollBackward),
+                    )
+                }
+            }
             val dragged by listState.interactionSource.collectIsDraggedAsState()
             LaunchedEffect(listState) {
                 snapshotFlow { Triple(!listState.canScrollBackward, listState.isScrollInProgress, dragged) }
@@ -1348,6 +1371,8 @@ private class Arrival {
      * holds when it is first shown is not new.
      */
     fun note(newestKey: Any?, following: Boolean): Boolean? {
+        // Nothing laid out yet (the list still being built): not a first sight either.
+        if (newestKey == null) return null
         if (seen && newestKey == lastKey) return null
         val first = !seen
         seen = true
@@ -1388,4 +1413,34 @@ private const val ARRIVAL_GLIDES = 3
 private fun listKeyOf(item: DisplayItem): Any = when (item) {
     is DisplayItem.Block -> item.view.block.id
     is DisplayItem.Chunk -> "${item.blockId}-chunk-${item.chunkIndex}"
+}
+
+/** Where a chat was left: the key of the item at the bottom of the room, how far into it, or at the end. */
+internal class SavedScroll(val key: Any?, val offset: Int, val atEnd: Boolean)
+
+/**
+ * What the chat remembers while it is not on screen (settings or the favorites over it, another chat
+ * shown): where each chat was scrolled, and the list last built for the chat shown, so coming back
+ * shows it at once, where it was, instead of at the end after a frame of nothing.
+ */
+internal val LocalTranscriptMemory = staticCompositionLocalOf<TranscriptMemory?> { null }
+
+internal class TranscriptMemory {
+    private val scrolls = HashMap<Long, SavedScroll>()
+    private var itemsSession = -1L
+    private var items: List<DisplayItem>? = null
+
+    fun scrollFor(sessionId: Long): SavedScroll? = scrolls[sessionId]
+
+    fun keepScroll(sessionId: Long, scroll: SavedScroll) {
+        scrolls[sessionId] = scroll
+    }
+
+    fun itemsFor(sessionId: Long): List<DisplayItem>? = items.takeIf { itemsSession == sessionId }
+
+    /** Only the chat shown is kept: the lists of huge outputs are large. */
+    fun keepItems(sessionId: Long, built: List<DisplayItem>) {
+        itemsSession = sessionId
+        items = built
+    }
 }

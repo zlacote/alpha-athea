@@ -88,6 +88,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
@@ -172,6 +173,9 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
     // The open settings room and its scroll live here too: Glass and Glow replace the settings on
     // screen, and going back from them must land in the room they were opened from.
     var settingsPane by rememberSaveable { mutableStateOf(SettingsPane.ROOT) }
+    // The chat leaves the screen while settings or the favorites are open; where it was scrolled
+    // waits here for it.
+    val transcriptMemory = remember { TranscriptMemory() }
     val appearanceScroll = rememberScrollState()
     val scope = rememberCoroutineScope()
 
@@ -403,6 +407,7 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                 CompositionLocalProvider(
                     LocalOutputFontSize provides state.workspace.settings.outputFontSizeSp,
                     LocalMessageFontSize provides state.workspace.settings.bubbleFontSizeSp,
+                    LocalTranscriptMemory provides transcriptMemory,
                 ) {
                     MainScreenContent(viewModel, state)
                 }
@@ -597,7 +602,8 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                     .fillMaxSize()
                                     .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
                             )
-                        } else {
+                        } else key(current.id) {
+                            // Each chat its own list: nothing of one (its items, its scroll) shows in another.
                             TranscriptView(
                                 session = current,
                                 search = state.workspace.search,
