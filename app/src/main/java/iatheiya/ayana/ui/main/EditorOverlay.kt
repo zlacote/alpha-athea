@@ -35,6 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import iatheiya.ayana.R
+import iatheiya.ayana.ui.common.TextFollowEffect
+import iatheiya.ayana.ui.common.rememberTextFollow
+import androidx.compose.ui.platform.LocalDensity
 import iatheiya.ayana.ui.theme.Ui
 import iatheiya.ayana.ui.theme.MessageStyle
 
@@ -65,6 +68,12 @@ fun EditorOverlay(
                 .safeDrawingPadding(),
         ) {
             val viewport = maxHeight
+            val scroll = rememberScrollState()
+            // What is being worked on stays in view: the caret as it types, a dragged selection end
+            // carried to an edge scrolls the page on.
+            val follow = rememberTextFollow(scroll)
+            follow.textTop = with(LocalDensity.current) { Ui.spaceS.toPx() }
+            TextFollowEffect(follow)
             val focus = remember { FocusRequester() }
             // Focused at once, so the keyboard is up and the cursor shows where it was.
             LaunchedEffect(Unit) { focus.requestFocus() }
@@ -96,6 +105,7 @@ fun EditorOverlay(
                 value = value,
                 onValueChange = { next ->
                     val changed = next.text != value.text
+                    follow.changed(value.text, value.selection, next.text, next.selection)
                     value = next
                     if (changed) {
                         sent.addLast(next.text)
@@ -110,11 +120,12 @@ fun EditorOverlay(
                 // never scrolled far enough to show it.
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(start = Ui.spaceL, end = EDITOR_LANE, top = Ui.spaceS, bottom = Ui.spaceS)
                     .heightIn(min = viewport - Ui.spaceS * 2)
                     .focusRequester(focus),
                 textStyle = MessageStyle.copy(color = MaterialTheme.colorScheme.onBackground),
+                onTextLayout = follow::laidOut,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.None,

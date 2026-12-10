@@ -1,5 +1,9 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.common.rememberTextFollow
+import iatheiya.ayana.ui.common.TextFollowEffect
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.animation.animateContentSize
 import androidx.compose.ui.unit.Constraints
@@ -210,6 +214,16 @@ private fun DraftPanel(
         visibleGhost(measurer, fieldStyle, fieldWidthPx, draft, suggestion)
     }
     var lineCount by remember { mutableStateOf(1) }
+    // Six lines, then the field scrolls. It is scrolled from outside, not by the field itself: the
+    // field scrolling itself pulled its text back to the end while a selection near its top was
+    // being made, and ran off with a selection dragged past its edge.
+    val density = LocalDensity.current
+    val sixLines = remember(fieldStyle, density) {
+        with(density) { measurer.measure(AnnotatedString("1\n2\n3\n4\n5\n6"), fieldStyle).size.height.toDp() }
+    }
+    val fieldScroll = rememberScrollState()
+    val follow = rememberTextFollow(fieldScroll)
+    TextFollowEffect(follow)
     var grown by remember { mutableStateOf(false) }
     if (draft.isEmpty()) grown = false
     if (lineCount > 1) grown = true
@@ -265,6 +279,7 @@ private fun DraftPanel(
                             } ?: TextRange(draft.length),
                         ),
                         onValueChange = { value ->
+                            follow.changed(draft, selection ?: TextRange(draft.length), value.text, value.selection)
                             if (value.text != draft) onDraftChange(value.text)
                             onSelectionChange(value.selection)
                         },
@@ -276,15 +291,19 @@ private fun DraftPanel(
                                 top = if (compact) 4.dp else Ui.composerFieldTopGrown,
                                 bottom = if (compact) 0.dp else Ui.composerButtonRowHeight,
                             )
+                            .heightIn(max = sixLines)
+                            .verticalScroll(fieldScroll)
                             .onSizeChanged { fieldWidthPx = it.width }
                             .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
                         textStyle = fieldStyle,
                         cursorBrush = SolidColor(if (caretHidden) Color.Transparent else MaterialTheme.colorScheme.primary),
-                        maxLines = 6,
                         // The ghost suggestion is part of the text as it is laid out, after its end: it
                         // wraps with it and stays at the end wherever the cursor goes.
                         visualTransformation = remember(ghost, ghostColor) { ghostTail(ghost, ghostColor) },
-                        onTextLayout = { lineCount = it.lineCount },
+                        onTextLayout = {
+                            lineCount = it.lineCount
+                            follow.laidOut(it)
+                        },
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
                             keyboardType = KeyboardType.Text,
