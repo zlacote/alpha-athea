@@ -61,6 +61,8 @@
     <string name="settings_enter_sends_desc">Off keeps Enter for a new line</string>
     <string name="settings_auto_scroll">Jump to bottom on send</string>
     <string name="settings_auto_scroll_desc">After sending, the transcript follows the newest answer</string>
+    <string name="settings_scroll_hides_keyboard">Scrolling hides the keyboard</string>
+    <string name="settings_scroll_hides_keyboard_desc">Moving through the chat while writing puts the keyboard away</string>
     <string name="appearance_screen_awake">Keep the screen on</string>
     <string name="appearance_screen_awake_off">Off</string>
     <string name="appearance_screen_awake_running">While a command runs</string>

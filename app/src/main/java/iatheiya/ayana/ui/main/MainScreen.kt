@@ -13,6 +13,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import kotlin.math.abs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -101,6 +104,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -324,6 +328,7 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                     },
                     enterSends = state.workspace.settings.enterSends,
                     autoScrollOnSend = state.workspace.settings.autoScrollOnSend,
+                    scrollHidesKeyboard = state.workspace.settings.scrollHidesKeyboard,
                     rawStream = state.workspace.settings.rawStream,
                     signalLongCommands = settings.signalLongCommands,
                     longCommandSec = settings.longCommandSec,
@@ -339,6 +344,7 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                     previewLines = state.workspace.settings.previewLines,
                     onEnterSendsChange = viewModel::setEnterSends,
                     onAutoScrollOnSendChange = viewModel::setAutoScrollOnSend,
+                    onScrollHidesKeyboardChange = viewModel::setScrollHidesKeyboard,
                     onRawStreamChange = viewModel::setRawStream,
                     onAutocompleteEnabledChange = viewModel::setAutocompleteEnabled,
                     onVirtualizeLargeOutputChange = viewModel::setVirtualizeLargeOutput,
@@ -562,7 +568,9 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                 contentTopPadding = statusBarTop + Ui.topBarContentTop,
                                 contentBottomPadding = overlayBottom,
                                 onAreaResized = viewModel::onTranscriptAreaResized,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
                             )
                         } else {
                             TranscriptView(
@@ -845,6 +853,32 @@ private fun Modifier.bleedPastEdges(bleed: Dp): Modifier = layout { measurable, 
     layout(placeable.width - extra * 2, (placeable.height - extra).coerceAtLeast(0)) {
         placeable.place(-extra, 0)
     }
+}
+
+/**
+ * A drag through the chat while the keyboard is up puts the keyboard away and lets go of the
+ * composer, as messengers do. Only the finger counts: a fling already under way or a scroll the
+ * app makes itself leaves the keyboard where it is.
+ */
+@Composable
+private fun Modifier.hidesKeyboardOnScroll(enabled: Boolean): Modifier {
+    if (!enabled) return this
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val connection = remember(focusManager, keyboard, density, ime) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f && ime.getBottom(density) > 0) {
+                    keyboard?.hide()
+                    focusManager.clearFocus()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    return nestedScroll(connection)
 }
 
 /** The navigation bar's height not already taken by the keyboard's inset. */

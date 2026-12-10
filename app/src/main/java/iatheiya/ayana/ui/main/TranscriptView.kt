@@ -1101,8 +1101,16 @@ private fun RawStreamView(
     modifier: Modifier = Modifier,
 ) {
     val scroll = rememberScrollState()
-    // Kept at the end as the text grows and as the room above the composer shrinks.
-    LaunchedEffect(text.length, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
+    // Follows the end only while the reader is there: once they scroll up, neither new text nor
+    // the keyboard opening or closing pulls them back down.
+    var following by remember { mutableStateOf(true) }
+    val endSlop = with(LocalDensity.current) { RAW_END_SLOP.roundToPx() }
+    LaunchedEffect(scroll) {
+        snapshotFlow { scroll.isScrollInProgress }.collect { moving ->
+            if (!moving) following = scroll.value >= scroll.maxValue - endSlop
+        }
+    }
+    LaunchedEffect(text.length, scroll.maxValue) { if (following) scroll.scrollTo(scroll.maxValue) }
     ClearableSelection {
         Text(
             text = AnnotatedString(text.ifEmpty { " " }).withSearchHighlights(query),
@@ -1151,6 +1159,9 @@ internal fun Modifier.fadeOutBottom(height: Dp): Modifier =
                 blendMode = BlendMode.DstIn,
             )
         }
+
+/** How close to the end of the raw stream still counts as being at the end. */
+private val RAW_END_SLOP = 24.dp
 
 /** How strongly a held message is washed with its own ink. */
 private const val BUBBLE_PRESS_ALPHA = 0.18f

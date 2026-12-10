@@ -73,6 +73,8 @@ data class AyanaSettings(
     val keyCols: Int = DEFAULT_KEY_COLS,
     val enterSends: Boolean = false,
     val autoScrollOnSend: Boolean = true,
+    /** Scrolling the chat while writing puts the keyboard away. */
+    val scrollHidesKeyboard: Boolean = true,
     val rawStream: Boolean = false,
     /**
      * The session made at the very first start, whose greeting shimmers until it fills up;

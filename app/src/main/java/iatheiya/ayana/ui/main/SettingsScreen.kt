@@ -80,6 +80,7 @@ internal enum class SettingsPane { ROOT, CHAT, NOTIFICATIONS, APPEARANCE, FONT, 
 internal fun SettingsScreen(
     enterSends: Boolean,
     autoScrollOnSend: Boolean,
+    scrollHidesKeyboard: Boolean,
     rawStream: Boolean,
     signalLongCommands: Boolean,
     longCommandSec: Int,
@@ -98,6 +99,7 @@ internal fun SettingsScreen(
     onFavoritesEnabledChange: (Boolean) -> Unit,
     onEnterSendsChange: (Boolean) -> Unit,
     onAutoScrollOnSendChange: (Boolean) -> Unit,
+    onScrollHidesKeyboardChange: (Boolean) -> Unit,
     onRawStreamChange: (Boolean) -> Unit,
     onAutocompleteEnabledChange: (Boolean) -> Unit,
     onVirtualizeLargeOutputChange: (Boolean) -> Unit,
@@ -236,6 +238,13 @@ internal fun SettingsScreen(
                             subtitle = stringResource(R.string.settings_auto_scroll_desc),
                             checked = autoScrollOnSend,
                             onChange = onAutoScrollOnSendChange,
+                        )
+                        SettingsDivider()
+                        SwitchRow(
+                            title = stringResource(R.string.settings_scroll_hides_keyboard),
+                            subtitle = stringResource(R.string.settings_scroll_hides_keyboard_desc),
+                            checked = scrollHidesKeyboard,
+                            onChange = onScrollHidesKeyboardChange,
                         )
                     }
                 }

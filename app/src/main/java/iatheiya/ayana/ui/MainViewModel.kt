@@ -547,6 +547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setEnterSends(value: Boolean) = workspace.updateSettings { it.copy(enterSends = value) }
 
     fun setAutoScrollOnSend(value: Boolean) = workspace.updateSettings { it.copy(autoScrollOnSend = value) }
+    fun setScrollHidesKeyboard(value: Boolean) = workspace.updateSettings { it.copy(scrollHidesKeyboard = value) }
 
     /** Global transcript view: raw stream instead of chat blocks. */
     fun setRawStream(enabled: Boolean) = workspace.updateSettings { it.copy(rawStream = enabled) }
