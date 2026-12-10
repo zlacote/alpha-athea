@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.background
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -106,6 +107,8 @@ fun FavoritesScreen(
     var newCommand by remember { mutableStateOf("") }
     var query by remember { mutableStateOf<String?>(null) }
     val contextMenu = remember { ContextMenuState() }
+    // Which kept command the open menu is for: it stays lit while the menu is up.
+    var menuFor by remember { mutableStateOf<Long?>(null) }
     var barHeightPx by remember { mutableIntStateOf(0) }
     val barHeight = with(LocalDensity.current) { barHeightPx.toDp() }
     val title = stringResource(R.string.favorites)
@@ -203,8 +206,10 @@ fun FavoritesScreen(
                 val deleteLabel = stringResource(R.string.menu_delete)
                 FavoriteRow(
                     favorite = favorite,
+                    selected = contextMenu.request != null && menuFor == favorite.id,
                     onUse = { onInsert(favorite.text) },
                     onMenu = { bounds, touch ->
+                        menuFor = favorite.id
                         contextMenu.show(
                             ContextMenuRequest(bounds, touch) {
                                 item(icon = Icons.Default.PlayArrow, text = runLabel) { onRun(favorite.text) }
@@ -326,6 +331,8 @@ private fun FavoriteDivider() {
 @Composable
 private fun FavoriteRow(
     favorite: FavoriteCommand,
+    /** Its menu is open: the row is lit, so it is clear which command the menu acts on. */
+    selected: Boolean,
     onUse: () -> Unit,
     onMenu: (bounds: Rect, touch: Offset?) -> Unit,
 ) {
@@ -344,6 +351,13 @@ private fun FavoriteRow(
             .remembersPress(pressPoint)
             .combinedClickable(onClick = onUse, onLongClick = { onMenu(bounds, pressPoint.inRoot) })
             .foldGlide(!open, foldByHand) { foldByHand = false }
+            .then(
+                if (selected) {
+                    Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = Ui.highlightAlpha))
+                } else {
+                    Modifier
+                },
+            )
             .heightIn(min = FAVORITE_MIN_HEIGHT)
             .padding(horizontal = Ui.screenGutter, vertical = Ui.spaceL),
         verticalArrangement = Arrangement.Center,

@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntSize
@@ -79,7 +80,15 @@ internal class MessageFlight {
 
     /** The composer sends: remember where its words stood. */
     fun takeOff() {
-        takeoff = composerText?.takeIf { it.isAttached }?.positionInRoot()
+        // A long draft is scrolled in the field: its first words may be far above the field, out of
+        // sight. The message starts from where the field shows the words, never from above it;
+        // starting from the hidden first line, it showed for a frame at the top of the screen and
+        // then fell down to its place.
+        takeoff = composerText?.takeIf { it.isAttached }?.let { text ->
+            val at = text.positionInRoot()
+            val shown = text.boundsInRoot()
+            Offset(at.x, at.y.coerceAtLeast(shown.top))
+        }
         takeoffAt = SystemClock.uptimeMillis()
         launching = takeoff != null
     }

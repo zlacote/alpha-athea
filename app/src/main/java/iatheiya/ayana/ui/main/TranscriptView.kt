@@ -94,7 +94,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -488,18 +488,18 @@ fun TranscriptView(
 
             // An item folded or opened by hand keeps its top where it is: the list scrolls by what
             // it grows, so its bottom moves instead (the list is laid out from the bottom up).
-            var listTop by remember { mutableStateOf(0f) }
-            val topPaddingPx by rememberUpdatedState(with(LocalDensity.current) { (contentTopPadding + Ui.contentPaddingV).toPx() })
             val foldFollow = remember(listState) {
-                FoldFollow(viewportTop = { listTop + topPaddingPx }, scrollBy = { listState.dispatchRawDelta(it) })
+                FoldFollow(scrollBy = { listState.dispatchRawDelta(it) })
             }
+            // The height each piece of a large open output last had, so the output, folded into one
+            // piece, glides down from that height instead of snapping to its folded size.
+            val pieceHeights = remember(session.id) { HashMap<String, HashMap<Int, Int>>() }
             CompositionLocalProvider(LocalFoldFollow provides foldFollow) {
                 LazyColumn(
                     state = listState,
                     reverseLayout = true,
                     modifier = Modifier
                         .fillMaxSize()
-                        .onGloballyPositioned { listTop = it.positionInRoot().y }
                         .then(if (pinchZoomEnabled) Modifier.pinchToZoom(onTranscriptFontZoom) else Modifier),
                     contentPadding = remember(contentTopPadding, contentBottomPadding, contentBottomPaddingNow) {
                         LivePadding(
@@ -540,6 +540,7 @@ fun TranscriptView(
                                             virtualizeEnabled = virtualizeLargeOutput,
                                             previewLines = previewLines,
                                             jumpToBottom = jumpToBottom,
+                                            glideFrom = { pieceHeights.remove(block.id)?.values?.sum() },
                                             onToggle = { onToggleBlock(block.id) },
                                             onCopy = onCopyOutput,
                                         )
@@ -551,6 +552,7 @@ fun TranscriptView(
                                     Column(
                                         Modifier
                                             .fillMaxWidth()
+                                            .onSizeChanged { pieceHeights.getOrPut(item.blockId) { HashMap() }[item.chunkIndex] = it.height }
                                             .background(
                                                 if (item.blockId == currentMatchId) MaterialTheme.colorScheme.primary.copy(alpha = Ui.highlightAlpha)
                                                 else androidx.compose.ui.graphics.Color.Transparent
@@ -872,11 +874,14 @@ private fun OutputPanel(
     virtualizeEnabled: Boolean,
     previewLines: Int,
     jumpToBottom: Flow<Unit>,
+    /** The height it had as separate pieces, when it was shown that way just before; read once. */
+    glideFrom: () -> Int? = { null },
     onToggle: () -> Unit,
     onCopy: (String) -> Unit,
 ) {
     // A fold by hand keeps the top in place; the one Ayana makes as a command goes out glides with it.
     var foldByHand by remember { mutableStateOf(false) }
+    val startHeight = remember { glideFrom() }
     val toggle = {
         foldByHand = true
         onToggle()
@@ -890,7 +895,7 @@ private fun OutputPanel(
                 if (block.running) {
                     Modifier
                 } else {
-                    Modifier.foldGlide(collapsed, foldByHand) { foldByHand = false }
+                    Modifier.foldGlide(collapsed, foldByHand, startHeight) { foldByHand = false }
                 },
             )
             .padding(horizontal = Ui.outputPaddingH, vertical = Ui.headerPaddingV)
@@ -923,11 +928,17 @@ private fun OutputPanel(
         val collapsible = lineCount > previewLines && !block.running
 
         if (collapsed && collapsible) {
-            val allLines = plainText.lines()
+            // The first lines, as a message folds: what the answer starts with, the rest below the
+            // fold. Cut from the shown text, so they keep their colours.
+            val firstLines = remember(displayAnnotated, previewLines) {
+                var end = -1
+                repeat(previewLines) { end = displayAnnotated.text.indexOf('\n', end + 1).takeIf { it >= 0 } ?: displayAnnotated.length }
+                displayAnnotated.subSequence(0, end.coerceIn(0, displayAnnotated.length))
+            }
             // Fade at the bottom: suggests more content, tap to expand. The text itself fades out, so
             // a wallpaper behind it is not covered by a black band.
             Text(
-                text = allLines.takeLast(previewLines).joinToString("\n"),
+                text = firstLines,
                 style = codeStyle(),
                 color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.fadeOutBottom(Ui.fadeHeight),

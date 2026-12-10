@@ -1,6 +1,5 @@
 package iatheiya.ayana.ui.common
 
-import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -25,7 +24,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 
@@ -65,7 +67,7 @@ internal fun <T> ScreenSwap(
         val to = back ?: return@PredictiveBackHandler
         try {
             events.collect { event ->
-                if (gesture == null) gesture = BackGesture(fromLeft = event.swipeEdge == BackEventCompat.EDGE_LEFT)
+                if (gesture == null) gesture = BackGesture()
                 state.seekTo(event.progress.coerceIn(0f, 1f), to)
             }
             latestOnBack()
@@ -81,24 +83,33 @@ internal fun <T> ScreenSwap(
     rememberTransition(state, label = "screen").AnimatedContent(
         modifier = modifier.fillMaxSize(),
         transitionSpec = {
-            val held = gesture
-            if (held != null) backSlide(held) else sidewaysSwap(forward = depth(targetState) >= depth(initialState))
+            if (gesture != null) backSlide() else sidewaysSwap(forward = depth(targetState) >= depth(initialState))
         },
-    ) { shown -> content(shown) }
+    ) { shown ->
+        // The screen being left covers the one coming in behind it: a screen's own background is
+        // see-through between its cards, and without this the screen behind showed through the
+        // gaps while the one in front kept only its buttons.
+        val leaving = gesture != null && shown != back
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(if (leaving) Modifier.background(MaterialTheme.colorScheme.background) else Modifier),
+        ) { content(shown) }
+    }
 }
 
-/** A back gesture in progress: [fromLeft] when the finger came in from the left edge. */
-private class BackGesture(val fromLeft: Boolean)
+/** A back gesture in progress. Which edge it came from does not matter: back always goes the same way. */
+private class BackGesture
 
 /**
- * The screen being left slides the whole width the way the finger moves, staying with it; the
- * screen back comes in behind it from the other side, from a quarter of the width away, so the two
- * move as layers rather than as one strip. Linear, so the screen stays under the finger.
+ * The screen being left slides the whole width to the right, from whichever edge the gesture
+ * starts, as a phone's own settings do; the screen back comes in behind it from the left, from a
+ * quarter of the width away, so the two move as layers rather than as one strip. Linear, so the
+ * screen follows the gesture's progress.
  */
-private fun backSlide(gesture: BackGesture): ContentTransform {
-    val side = if (gesture.fromLeft) 1 else -1
-    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> side * width }
-    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -side * width / UNDER_SHIFT_SHARE } +
+private fun backSlide(): ContentTransform {
+    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> width }
+    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -width / UNDER_SHIFT_SHARE } +
         fadeIn(tween(SCREEN_SWAP_MS, easing = LinearEasing), initialAlpha = UNDER_ALPHA)
     // The screen being left stays above the one coming in behind it.
     return ContentTransform(enter, exit, targetContentZIndex = -1f, sizeTransform = SizeTransform(clip = false))

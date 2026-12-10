@@ -16,18 +16,15 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Constraints
 import kotlin.math.roundToInt
 
 /**
  * A list whose items grow from their bottom (one laid out from the bottom up, as the chat is)
  * tells [foldGlide] how to keep an item's top in place instead: it scrolls the list by what the
- * item grows, in the same frame. [viewportTop] is where the list's visible part begins, in root
- * coordinates; an item whose top is above it keeps its bottom in place, as before.
+ * item grows, in the same frame. That holds wherever the item is, at the top of the screen too.
  */
-class FoldFollow(val viewportTop: () -> Float, val scrollBy: (Float) -> Unit)
+class FoldFollow(val scrollBy: (Float) -> Unit)
 
 val LocalFoldFollow = staticCompositionLocalOf<FoldFollow?> { null }
 
@@ -41,14 +38,20 @@ val LocalFoldFollow = staticCompositionLocalOf<FoldFollow?> { null }
  * when a glide is done, to put [byHand] back.
  */
 @Composable
-fun Modifier.foldGlide(folded: Boolean, byHand: Boolean, onSettled: () -> Unit): Modifier {
+fun Modifier.foldGlide(
+    folded: Boolean,
+    byHand: Boolean,
+    /** A height to glide from on first sight: what the same content took just before, shown another way. */
+    startHeight: Int? = null,
+    onSettled: () -> Unit,
+): Modifier {
     val follow = LocalFoldFollow.current
     val glide = remember { FoldGlideState() }
     val settled by rememberUpdatedState(onSettled)
     val job = glide.job
     if (job != null) {
         LaunchedEffect(job) {
-            val keepTop = job.byHand && follow != null && glide.topInRoot >= follow.viewportTop()
+            val keepTop = job.byHand && follow != null
             animate(
                 initialValue = glide.shown.toFloat(),
                 targetValue = job.to.toFloat(),
@@ -63,14 +66,19 @@ fun Modifier.foldGlide(folded: Boolean, byHand: Boolean, onSettled: () -> Unit):
         }
     }
     return this
-        .onGloballyPositioned { glide.topInRoot = it.positionInRoot().y }
         .clipToBounds()
         .layout { measurable, constraints ->
             val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
             val full = placeable.height
             when {
-                // First sight: as it is, nothing played.
-                glide.measured < 0 -> glide.shown = full
+                // First sight: as it is, nothing played; unless it stands in for content that
+                // was taller a moment ago, which it then glides down from.
+                glide.measured < 0 -> if (startHeight != null && startHeight > full) {
+                    glide.shown = startHeight
+                    glide.job = Glide(full, byHand)
+                } else {
+                    glide.shown = full
+                }
                 full != glide.measured && folded != glide.folded -> {
                     // Folded or opened: glide from the height last shown.
                     glide.shown = glide.displayed
@@ -97,7 +105,6 @@ private class FoldGlideState {
     var measured = -1
     var folded = false
     var displayed = 0
-    var topInRoot = 0f
 }
 
 /** A fold by hand: unhurried, without a bounce. */

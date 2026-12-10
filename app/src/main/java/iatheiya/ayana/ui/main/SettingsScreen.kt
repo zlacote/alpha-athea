@@ -1,8 +1,9 @@
 package iatheiya.ayana.ui.main
 
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.foundation.layout.offset
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.IconButton
 import androidx.compose.foundation.layout.Row
 import androidx.compose.ui.layout.layout
@@ -364,7 +365,12 @@ internal fun SettingsScreen(
                             title = stringResource(R.string.settings_diag),
                             onClick = { copyDiagnostics(context) },
                             trailing = {
-                                Row(Modifier.inlineInRow(), verticalAlignment = Alignment.CenterVertically) {
+                                // Moved out by a button's inner margin, so the last icon ends where the
+                                // other rows' icons end, not a margin short of them.
+                                Row(
+                                    Modifier.inlineInRow().offset(x = ICON_BUTTON_INSET),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     IconButton(onClick = { copyDiagnostics(context) }) {
                                         Icon(
                                             Icons.Default.ContentCopy,
@@ -374,7 +380,8 @@ internal fun SettingsScreen(
                                     }
                                     IconButton(onClick = { clearDiagnostics(context) }) {
                                         Icon(
-                                            Icons.Default.DeleteOutline,
+                                            // Filled, as the copy icon is: the outlined bin looked smaller.
+                                            Icons.Default.Delete,
                                             contentDescription = stringResource(R.string.settings_diag_clear),
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -462,6 +469,9 @@ private fun Modifier.inlineInRow(): Modifier = layout { measurable, constraints 
 }
 
 private val INLINE_ICON = 24.dp
+
+/** The margin an icon button keeps around its icon. */
+private val ICON_BUTTON_INSET = 12.dp
 
 /** False once the user has refused for good: Android then answers at once, without a dialog. */
 private fun mayAskAgain(context: Context): Boolean {
