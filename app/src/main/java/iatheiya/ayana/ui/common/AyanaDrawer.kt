@@ -4,7 +4,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.ui.draw.drawWithContent
+import kotlinx.coroutines.CancellationException
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -58,6 +60,11 @@ class AyanaDrawerState internal constructor(private val scope: CoroutineScope) {
 
     fun open() = slideTo(1f)
     fun close() = slideTo(0f)
+
+    /** Put where a back gesture has it, at once. */
+    internal fun follow(to: Float) {
+        scope.launch { progress.snapTo(to.coerceIn(0f, 1f)) }
+    }
 
     /** Shut at once, with no glide: for when it is out of sight anyway. */
     fun shut() {
@@ -130,7 +137,21 @@ fun AyanaDrawer(
     drawerContent: @Composable () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    BackHandler(enabled = state.isVisible) { state.close() }
+    // Back closes it under the finger, as a screen is swiped away: it follows the gesture, goes on
+    // closing when let go, and comes back out when the gesture is taken back. Only while the
+    // screen it is on is the one in front.
+    val inFront = LocalScreenInFront.current
+    PredictiveBackHandler(enabled = state.isVisible && inFront) { events ->
+        val from = state.progress.value
+        try {
+            // Never quite shut while the finger is still on it, so the gesture stays its own to the end.
+            events.collect { event -> state.follow(maxOf(FOLLOW_FLOOR, from * (1f - event.progress.coerceIn(0f, 1f)))) }
+            state.close()
+        } catch (cancelled: CancellationException) {
+            state.open()
+            throw cancelled
+        }
+    }
     CompositionLocalProvider(LocalAyanaDrawer provides state) {
         Box(
             Modifier
@@ -158,8 +179,11 @@ fun AyanaDrawer(
                     .onSizeChanged { state.widthPx = it.width.toFloat().coerceAtLeast(1f) }
                     .offset { IntOffset(((p - 1f) * state.widthPx).roundToInt(), 0) },
             ) {
-                // Kept composed while hidden, so pulling it out does not stall on its first frame.
-                drawerContent()
+                // Kept composed while hidden, so pulling it out does not stall on its first frame,
+                // but not drawn: out of sight it costs no drawing at all.
+                Box(Modifier.drawWithContent { if (state.progress.value > 0f) drawContent() }) {
+                    drawerContent()
+                }
             }
         }
     }
@@ -169,6 +193,9 @@ fun AyanaDrawer(
 val LocalAyanaDrawer = compositionLocalOf<AyanaDrawerState?> { null }
 
 private const val SCRIM_ALPHA = 0.4f
+
+/** The least a back gesture closes the drawer to while it lasts. */
+private const val FOLLOW_FLOOR = 0.001f
 
 /** Waits for the finger to lift; true when it lifted without being taken by a drag. */
 private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.awaitPointerEventUp(): Boolean {

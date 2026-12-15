@@ -3,6 +3,7 @@ package iatheiya.ayana.ui.main
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import iatheiya.ayana.R
+import kotlin.math.roundToInt
 
 /**
  * The glow of a running command, as one card for the Notifications room: the switch on top, and
@@ -53,11 +54,13 @@ internal fun GlowCard(
             enabled = glowEnabled,
         )
         SettingsDivider()
+        // In seconds, to a tenth: a millisecond is finer than anyone can see.
         SliderRow(
             title = stringResource(R.string.settings_glow_period),
-            value = glowPeriodMs,
-            range = 1000f..5000f,
-            onChange = onGlowPeriodChange,
+            value = glowPeriodMs / 1000f,
+            valueText = stringResource(R.string.settings_seconds, "%.1f".format(glowPeriodMs / 1000f)),
+            range = 1f..5f,
+            onChange = { onGlowPeriodChange((it * 10).roundToInt() * 100) },
             enabled = glowEnabled,
         )
     }

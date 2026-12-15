@@ -32,7 +32,11 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import androidx.compose.ui.layout.ContentScale
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Larger photos are decoded at a fraction of their size: the screen never needs more. */
@@ -66,7 +70,7 @@ fun Wallpaper(file: File, version: Long, dimPct: Int, blurDp: Int = 0, modifier:
             // The picture is cropped to fill the box: its blur, in its own pixels, is the blur on
             // screen divided by how much it is enlarged.
             val enlarged = maxOf(boxSize.width / bitmap.width.toFloat(), boxSize.height / bitmap.height.toFloat())
-            withContext(Dispatchers.Default) { blurredWallpaper(bitmap, blurPx / enlarged) }
+            withContext(Dispatchers.Default) { blurredWallpaper(bitmap, blurPx / enlarged, enlarged) }
         }
     }
     Box(
@@ -109,7 +113,13 @@ object WallpaperCache {
         cached(file, version)?.let { return it }
         val decoded = decodeWallpaper(file) ?: return null
         return synchronized(this) {
-            cached(file, version) ?: decoded.also { put(file, version, it) }
+            val held = entry
+            when {
+                held != null && held.path == file.path && held.version == version -> held.image
+                // A newer picture went in while this one was being decoded: it stays.
+                held != null && held.path == file.path && held.version > version -> decoded
+                else -> decoded.also { put(file, version, it) }
+            }
         }
     }
 
@@ -181,10 +191,24 @@ private fun upright(bitmap: Bitmap, file: File): Bitmap {
  * few pixels wide, then three box blurs each way (which together come out as a smooth bell).
  * Shown stretched back to size, it looks the same as a full-size blur at a fraction of the work.
  */
-private fun blurredWallpaper(image: ImageBitmap, radiusPx: Float): ImageBitmap? = runCatching {
+private suspend fun blurredWallpaper(image: ImageBitmap, radiusPx: Float, enlarged: Float): ImageBitmap? {
+    val job = currentCoroutineContext()[Job]
+    return runCatching { blurPicture(image, radiusPx, enlarged) { job?.ensureActive() } }
+        .onFailure { if (it is CancellationException) throw it }
+        .onFailure { AyanaLog.error("look", "could not blur the wallpaper", it) }
+        .getOrNull()
+}
+
+/**
+ * The work of the blur, stopping when [stillWanted] says it is no longer wanted (a slider moved
+ * on). Never on more pixels than the screen shows: a picture larger than the screen is shrunk to
+ * it first, whatever the blur.
+ */
+private fun blurPicture(image: ImageBitmap, radiusPx: Float, enlarged: Float, stillWanted: () -> Unit): ImageBitmap {
     val source = image.asAndroidBitmap()
     val sigma = radiusPx * BLUR_SIGMA_PER_RADIUS + 0.5f
-    val shrink = (sigma / SMALL_SIGMA).coerceAtLeast(1f)
+    val toScreen = if (enlarged in 0f..1f && enlarged > 0f) 1f / enlarged else 1f
+    val shrink = maxOf(sigma / SMALL_SIGMA, toScreen, 1f)
     val w = (source.width / shrink).roundToInt().coerceAtLeast(1)
     val h = (source.height / shrink).roundToInt().coerceAtLeast(1)
     val small = Bitmap.createScaledBitmap(source, w, h, true)
@@ -195,19 +219,20 @@ private fun blurredWallpaper(image: ImageBitmap, radiusPx: Float): ImageBitmap? 
     val r = ((sqrt(4 * s * s + 1) - 1) / 2).roundToInt().coerceAtLeast(1)
     val spare = IntArray(w * h)
     repeat(3) {
-        boxBlur(pixels, spare, w, h, r, horizontal = true)
-        boxBlur(spare, pixels, w, h, r, horizontal = false)
+        boxBlur(pixels, spare, w, h, r, horizontal = true, stillWanted)
+        boxBlur(spare, pixels, w, h, r, horizontal = false, stillWanted)
     }
-    Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888).asImageBitmap()
-}.onFailure { AyanaLog.error("look", "could not blur the wallpaper", it) }.getOrNull()
+    return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888).asImageBitmap()
+}
 
 /** One pass of a running-sum box blur of radius [r] along rows or columns, edges held. */
-private fun boxBlur(from: IntArray, to: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean) {
+private fun boxBlur(from: IntArray, to: IntArray, w: Int, h: Int, r: Int, horizontal: Boolean, stillWanted: () -> Unit) {
     val lines = if (horizontal) h else w
     val length = if (horizontal) w else h
     val step = if (horizontal) 1 else w
     val span = 2 * r + 1
     for (line in 0 until lines) {
+        if (line % CHECK_EVERY_LINES == 0) stillWanted()
         val start = if (horizontal) line * w else line
         var a = 0; var red = 0; var green = 0; var blue = 0
         for (k in -r..r) {
@@ -225,6 +250,9 @@ private fun boxBlur(from: IntArray, to: IntArray, w: Int, h: Int, r: Int, horizo
         }
     }
 }
+
+/** How often, in lines, the blur asks whether it is still wanted. */
+private const val CHECK_EVERY_LINES = 32
 
 /** How the platform turns a blur radius into the width of its bell. */
 private const val BLUR_SIGMA_PER_RADIUS = 0.57735f

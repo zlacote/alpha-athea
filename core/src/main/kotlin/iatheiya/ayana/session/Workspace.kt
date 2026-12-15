@@ -345,7 +345,6 @@ class Workspace(
             pipes.remove(id)?.journal?.close()
             nextCommandSeqs.remove(id)
             histories.remove(id)
-            storage.deleteSession(id)
             if (pipes.isEmpty()) {
                 createSessionLocked()
             } else {
@@ -354,6 +353,8 @@ class Workspace(
             }
             rebuildAllSessions()
         }
+        // Its files go away outside the lock and off the caller's thread: nothing waits on them.
+        scope.launch(dispatcher) { storage.deleteSession(id) }
     }
 
     private fun neighbourOf(order: List<Long>, id: Long): Long? {

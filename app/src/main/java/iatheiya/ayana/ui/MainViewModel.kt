@@ -48,6 +48,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** How long typing in search must pause before the search runs. */
+private const val SEARCH_SETTLE_MS = 300L
+
 /**
  * Everything the main screen renders: the workspace projection plus the
  * presentation-only flags that never leave the view model.
@@ -81,9 +84,6 @@ data class UiState(
  * presentation-only flags (dialogs, overlays, sticky modifier) and mirrors
  * the workspace into [state] for Compose.
  */
-/** How long typing in search must pause before the search runs. */
-private const val SEARCH_SETTLE_MS = 300L
-
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = AyanaStorage(application.filesDir)
@@ -102,9 +102,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Declared before init: the workspace collector below may run at once (Main.immediate).
     private val signal = LongCommandSignal(application)
 
-    /** When each running session's command started, on the monotonic clock. */
     /** Storage access was offered in this run already: refused once, it is not asked again. */
     private var storageOffered = false
+
+    /** When each running session's command started, on the monotonic clock. */
     private val runStarted = HashMap<Long, Long>()
 
     /** Ayana is on screen; a long command's end then only vibrates, without a notification. */
@@ -573,7 +574,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             delay(SEARCH_SETTLE_MS)
-            runSearch(query)
+            // Going through a long chat is done away from the main thread.
+            val first = withContext(Dispatchers.Default) { workspace.setSearchQuery(query) }
+            searchJob = null
+            first?.let { _scrollRequests.tryEmit(it) }
+            _state.update { it.copy(searchTyped = null) }
         }
     }
 
@@ -813,8 +818,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ----------------------------------------------------------- lifecycle
 
-    /** Persists metadata (names, drafts, modes); called from onPause too. */
-    fun persistTransientState() = workspace.persistTransientState()
+    /**
+     * Persists metadata (names, drafts, modes) and whatever else waits to be written; called from
+     * onPause too. Off the main thread: leaving the app never waits for the disk.
+     */
+    fun persistTransientState() {
+        viewModelScope.launch(Dispatchers.IO) { workspace.persistTransientState() }
+    }
 
     override fun onCleared() {
         iatheiya.ayana.CommandKeepAliveService.stop(getApplication())

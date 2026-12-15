@@ -342,25 +342,11 @@ fun TranscriptView(
                 val fresh = views.filter { it.block.id !in built }
                 if (fresh.isEmpty()) builtNow else builtNow + fresh.map { DisplayItem.Block(it) }
             }
-            // Map blockId -> first display index for search navigation
-            val blockToDisplayIndex = remember(displayItems) {
-                val map = mutableMapOf<String, Int>()
-                displayItems.forEachIndexed { idx, item ->
-                    val id = when (item) {
-                        is DisplayItem.Block -> item.view.block.id
-                        is DisplayItem.Chunk -> item.blockId
-                    }
-                    map.putIfAbsent(id, idx)
-                }
-                map
-            }
-            val itemCount = displayItems.size
             // The list runs from the bottom up, newest first, as a chat does: index 0 is the newest
             // item, its end held at the bottom of the room above the composer. So an answer that
             // grows, the keyboard rising or falling, and a message folding or opening above all
             // leave the end where it is, with nothing to correct after the fact.
             val listItems = remember(displayItems) { displayItems.reversed() }
-            fun listIndexOf(displayIndex: Int) = itemCount - 1 - displayIndex
 
             // At the end means the newest item's end is in view: nothing newer below it.
             // Only the finger lets go of the end; a glide of our own does not count as scrolling away.
@@ -1421,7 +1407,15 @@ private fun rememberMatchReveal(at: Int, ticket: MatchTicket, insideBox: Boolean
                     under = (spare - over).coerceAtLeast(0f)
                 }
             }
-            reveal.requester.bringIntoView(Rect(0f, top - around - over, layout.size.width.toFloat(), bottom + around + under))
+            val area = Rect(0f, top - around - over, layout.size.width.toFloat(), bottom + around + under)
+            // A message search has just opened is still growing, from its bottom up, and carries
+            // its top (where the match often is) up out of view as it grows: the match is brought
+            // back into view until the growing is done.
+            val until = System.nanoTime() + REVEAL_SETTLE_NANOS
+            do {
+                reveal.requester.bringIntoView(area)
+                withFrameNanos { }
+            } while (System.nanoTime() < until)
             ticket.spend(pending)
         }
     }
@@ -1432,6 +1426,9 @@ private fun rememberMatchReveal(at: Int, ticket: MatchTicket, insideBox: Boolean
 internal class RevealCover(val top: () -> Float, val bottom: () -> Float, val viewport: () -> Float)
 
 internal val LocalRevealCover = staticCompositionLocalOf<RevealCover?> { null }
+
+/** How long a match is held in view while the message it is in finishes opening. */
+private const val REVEAL_SETTLE_NANOS = 700_000_000L
 
 /** Lines kept in view above and below a match scrolled to. */
 private const val MATCH_ROOM_LINES = 2f

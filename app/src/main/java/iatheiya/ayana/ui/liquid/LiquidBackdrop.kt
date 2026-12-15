@@ -245,27 +245,28 @@ private val GAP_BLUR = 24.dp
 /** Which edge of the screen a soft edge leans against. */
 enum class Edge { Top, Bottom }
 
-/**
- * The soft edge at the top and bottom of a scrolling place: what is behind it blurs and darkens,
- * most at the very edge, fading out on a curve with no line where it starts. One set of numbers
+/*
+ * The soft edge at the top and bottom of a scrolling place: what is behind it blurs ([edgeBlur],
+ * outside what the backdrop records) and darkens ([edgeDim], inside it, so glass sees it), most at
+ * the very edge, fading out on a curve with no line where it starts. One set of numbers
  * ([Ui.edgeFadeExtent], [Ui.edgeDimAlpha], [Ui.edgeBlur]) for every such edge.
  */
-@Composable
-fun Modifier.softEdge(edge: Edge, backdrop: LiquidBackdrop?): Modifier =
-    edgeBlur(edge, backdrop).edgeDim(edge)
 
-/** Only the darkening of [softEdge], for a place that is itself recorded into a backdrop. */
-fun Modifier.edgeDim(edge: Edge): Modifier = drawWithCache {
+/** The darkening of a soft edge, [strength] of the way; for a place recorded into a backdrop. */
+fun Modifier.edgeDim(edge: Edge, strength: () -> Float = { 1f }): Modifier = drawWithCache {
     val brush = edgeBrush(edge, Ui.edgeDimAlpha)
-    onDrawBehind { drawRect(brush) }
+    onDrawBehind {
+        val now = strength().coerceIn(0f, 1f)
+        if (now > 0f) drawRect(brush, alpha = now)
+    }
 }
 
 /**
- * Only the blur of [softEdge]: [backdrop] blurred, shown through a mask that is whole at the edge
+ * The blur of a soft edge, [strength] of the way: [backdrop] blurred, shown through a mask that is whole at the edge
  * and fades out on the same curve as the darkening. Must sit outside what [backdrop] records.
  */
 @Composable
-fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
+fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?, strength: () -> Float = { 1f }): Modifier {
     val blurred = rememberGraphicsLayer()
     val placement = remember { GlassPlacement() }
     if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
@@ -283,7 +284,9 @@ fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
             // Its own buffer, so the mask cuts only the picture under it.
             blurred.compositingStrategy = CompositingStrategy.Offscreen
             onDrawBehind {
-                if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
+                val now = strength().coerceIn(0f, 1f)
+                if (size.width <= 0f || size.height <= 0f || now <= 0f) return@onDrawBehind
+                blurred.alpha = now
                 val offset = placement.rootOrigin - backdrop.rootOrigin
                 blurred.record(this, layoutDirection, pixels) {
                     drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))

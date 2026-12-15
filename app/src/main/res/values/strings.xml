@@ -191,5 +191,6 @@
     <string name="settings_glow_strength">Strength, %</string>
     <string name="settings_glow_height">Height, dp</string>
     <string name="settings_glow_width">Width, %</string>
-    <string name="settings_glow_period">Pulse every, ms</string>
+    <string name="settings_glow_period">Breath length</string>
+    <string name="settings_seconds">%1$s s</string>
 </resources>

@@ -15,7 +15,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -58,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,10 +90,6 @@ fun SessionsDrawerContent(
     /** Null while favorites are off: the pill then shows Settings alone. */
     onOpenFavorites: (() -> Unit)?,
     onSettings: () -> Unit,
-    /** The glow's period, which the dot of a running session pulses with. */
-    pulsePeriodMs: Int,
-    /** Whether the drawer is out at all: a hidden drawer's dots stand still, costing no frames. */
-    pulseShown: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     // Stable sort: pinned rise to the top, original order preserved otherwise.
@@ -112,6 +108,11 @@ fun SessionsDrawerContent(
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
     // The dark tint sits between the glass and the rows, so the panel darkens and the text does not.
+    val listScroll = rememberScrollState()
+    // The top edge comes in as the list leaves its top: the first session, where nothing lies
+    // above it, is never shaded.
+    val edgeIn = with(LocalDensity.current) { TOP_EDGE_IN.toPx() }
+    val topStrength = { listScroll.value / edgeIn }
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
     Box(
@@ -135,7 +136,7 @@ fun SessionsDrawerContent(
                     Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(listScroll)
                         .padding(top = statusTop + DRAWER_TITLE_HEIGHT, bottom = navBottom + DRAWER_LIST_BOTTOM),
                 ) {
                     ordered.forEach { session ->
@@ -147,8 +148,6 @@ fun SessionsDrawerContent(
                             onRename = { onRenameSession(session.id) },
                             onTogglePin = { onTogglePin(session.id) },
                             onDelete = { onDeleteSession(session.id) },
-                            pulsePeriodMs = pulsePeriodMs,
-                            pulseShown = pulseShown,
                         )
                     }
                 }
@@ -159,7 +158,7 @@ fun SessionsDrawerContent(
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
                         .height(statusTop + Ui.edgeFadeExtent)
-                        .edgeDim(Edge.Top),
+                        .edgeDim(Edge.Top, topStrength),
                 )
                 Box(
                     Modifier
@@ -177,7 +176,7 @@ fun SessionsDrawerContent(
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
                 .height(statusTop + Ui.edgeFadeExtent)
-                .edgeBlur(Edge.Top, drawerBackdrop),
+                .edgeBlur(Edge.Top, drawerBackdrop, topStrength),
         )
         Box(
             Modifier
@@ -242,8 +241,6 @@ private fun SessionRow(
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
-    pulsePeriodMs: Int,
-    pulseShown: () -> Boolean,
 ) {
     // Read here: the menu's items are composed in the drawer's menu layer, not in this row.
     val renameLabel = stringResource(R.string.menu_rename)
@@ -277,7 +274,7 @@ private fun SessionRow(
             Modifier.padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ProcessDot(running = session.running, periodMs = pulsePeriodMs, shown = pulseShown)
+            ProcessDot(running = session.running)
             Text(
                 text = session.name,
                 style = MaterialTheme.typography.bodyLarge,
@@ -300,21 +297,20 @@ private fun SessionRow(
     }
 }
 
-/** A session's dot: hollow while it is idle, filled and pulsing while a command runs in it. */
+/** A session's dot: hollow while it is idle, filled and breathing with the glow while a command runs. */
 @Composable
-private fun ProcessDot(running: Boolean, periodMs: Int, shown: () -> Boolean) {
+private fun ProcessDot(running: Boolean) {
     val color = MaterialTheme.colorScheme.primary
-    val visible by remember(shown) { derivedStateOf(shown) }
+    val pulse = LocalCommandPulse.current
     Box(
         Modifier
             .size(9.dp)
             .clip(CircleShape)
             .then(
                 when {
-                    running && visible -> {
-                        // In step with the glow at the top: the same pulse, from the same clock.
-                        val pulse by rememberCommandPulse(periodMs)
-                        Modifier.drawBehind { drawRect(color.copy(alpha = DOT_DIM + (1 - DOT_DIM) * pulse)) }
+                    // The beat is read only as it is drawn: it costs no recomposition.
+                    running && pulse != null -> Modifier.drawBehind {
+                        drawRect(color.copy(alpha = DOT_DIM + (1 - DOT_DIM) * pulse.value))
                     }
                     running -> Modifier.background(color.copy(alpha = Ui.dotAlpha))
                     else -> Modifier.border(DOT_RING, color.copy(alpha = Ui.dotAlpha), CircleShape)
@@ -322,6 +318,9 @@ private fun ProcessDot(running: Boolean, periodMs: Int, shown: () -> Boolean) {
             ),
     )
 }
+
+/** How far the list scrolls for the top edge to come in fully. */
+private val TOP_EDGE_IN = 56.dp
 
 /** The ring of an idle session's dot. */
 private val DOT_RING = 1.5.dp

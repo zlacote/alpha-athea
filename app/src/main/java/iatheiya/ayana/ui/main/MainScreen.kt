@@ -516,6 +516,10 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
         }
     }
 
+    // One beat for every running command shown (the glow, the drawer's dots), while any runs.
+    val anyRunning = state.workspace.sessions.any { it.running }
+    val beat = if (anyRunning) rememberCommandPulse(state.workspace.settings.glowPeriodMs) else null
+    CompositionLocalProvider(LocalCommandPulse provides beat) {
     AyanaDrawer(
         state = drawerState,
         // Drawer swipes must not fight with fullscreen overlays.
@@ -543,8 +547,6 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                     viewModel.setShowSettings(true)
                     shutDrawerBehind()
                 },
-                pulsePeriodMs = state.workspace.settings.glowPeriodMs,
-                pulseShown = { drawerState.isVisible },
             )
         },
     ) {
@@ -758,6 +760,7 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                 }
             }
         }
+    }
     }
 
     // ---- Fullscreen overlays -------------------------------------------

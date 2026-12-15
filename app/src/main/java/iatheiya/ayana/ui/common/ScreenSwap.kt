@@ -7,6 +7,11 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SeekableTransitionState
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,26 +61,37 @@ internal fun <T> ScreenSwap(
 ) {
     val state = remember { SeekableTransitionState(target) }
     val scope = rememberCoroutineScope()
-    // Set while the screen follows a back gesture: from which edge it came.
+    // Set while the screen follows a back gesture.
     var gesture by remember { mutableStateOf<BackGesture?>(null) }
     LaunchedEffect(target) {
         if (state.currentState != target || state.targetState != target) state.animateTo(target)
         gesture = null
     }
     val latestOnBack by rememberUpdatedState(onBack)
-    PredictiveBackHandler(enabled = back != null && back != target) { events ->
+    // Back belongs to the innermost screen that has somewhere to go back to: a settings room steps
+    // back to the settings, never past them to the chat, however a gesture before it ended.
+    val outer = LocalBackNesting.current
+    val inner = remember { BackNesting() }
+    val canGoBack = back != null && back != target
+    DisposableEffect(outer, canGoBack) {
+        outer?.innerCanGoBack = canGoBack
+        onDispose { outer?.innerCanGoBack = false }
+    }
+    PredictiveBackHandler(enabled = canGoBack && !inner.innerCanGoBack) { events ->
         val to = back ?: return@PredictiveBackHandler
+        val mine = BackGesture()
         try {
             events.collect { event ->
-                if (gesture == null) gesture = BackGesture()
+                gesture = mine
                 state.seekTo(event.progress.coerceIn(0f, 1f), to)
             }
             latestOnBack()
         } catch (cancelled: CancellationException) {
-            // Taken back: the screen grows whole again where it was.
+            // Taken back: the screen grows whole again where it was. A new gesture begun meanwhile
+            // keeps its own state: only this one's is cleared.
             scope.launch {
                 state.animateTo(state.currentState)
-                gesture = null
+                if (gesture === mine) gesture = null
             }
             throw cancelled
         }
@@ -89,14 +105,47 @@ internal fun <T> ScreenSwap(
         // The screen being left covers the one coming in behind it: a screen's own background is
         // see-through between its cards, and without this the screen behind showed through the
         // gaps while the one in front kept only its buttons.
-        val leaving = gesture != null && shown != back
+        val following = gesture != null
+        val leaving = following && shown != back
+        // The screen coming out from under is darkened by a shade drawn over it, not faded: a
+        // whole screen of glass made see-through is drawn twice over every frame, and the chat
+        // coming back stuttered for it.
+        val under = following && shown == back
         Box(
             Modifier
                 .fillMaxSize()
-                .then(if (leaving) Modifier.background(MaterialTheme.colorScheme.background) else Modifier),
-        ) { content(shown) }
+                .then(if (leaving) Modifier.background(MaterialTheme.colorScheme.background) else Modifier)
+                .then(
+                    if (under) {
+                        Modifier.drawWithContent {
+                            drawContent()
+                            drawRect(Color.Black.copy(alpha = UNDER_SHADE * (1f - state.fraction)))
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            CompositionLocalProvider(
+                LocalBackNesting provides inner,
+                LocalScreenInFront provides (shown == target),
+            ) { content(shown) }
+        }
     }
 }
+
+/** What a swap inside a screen tells the swap around it: that back is its to take now. */
+internal class BackNesting {
+    var innerCanGoBack by mutableStateOf(false)
+}
+
+internal val LocalBackNesting = compositionLocalOf<BackNesting?> { null }
+
+/**
+ * Whether the screen around this content is the one in front, not one on its way out or shown
+ * only under a back gesture: what is in it (an open drawer) takes back only while it is.
+ */
+val LocalScreenInFront = compositionLocalOf { true }
 
 /** A back gesture in progress. Which edge it came from does not matter: back always goes the same way. */
 private class BackGesture
@@ -109,16 +158,15 @@ private class BackGesture
  */
 private fun backSlide(): ContentTransform {
     val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> width }
-    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -width / UNDER_SHIFT_SHARE } +
-        fadeIn(tween(SCREEN_SWAP_MS, easing = LinearEasing), initialAlpha = UNDER_ALPHA)
+    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -width / UNDER_SHIFT_SHARE }
     // The screen being left stays above the one coming in behind it.
     return ContentTransform(enter, exit, targetContentZIndex = -1f, sizeTransform = SizeTransform(clip = false))
 }
 
 /** The screen behind starts this share of the width away. */
 private const val UNDER_SHIFT_SHARE = 4
-/** How dim the screen behind starts. */
-private const val UNDER_ALPHA = 0.7f
+/** How dark the screen behind starts. */
+private const val UNDER_SHADE = 0.3f
 
 private fun sidewaysSwap(forward: Boolean): ContentTransform {
     val side = if (forward) 1 else -1

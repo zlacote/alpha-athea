@@ -1,6 +1,5 @@
 package iatheiya.ayana.ui.main
 
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -15,6 +14,9 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameMillis
+import androidx.compose.runtime.staticCompositionLocalOf
+import kotlin.math.PI
+import kotlin.math.cos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
@@ -42,7 +44,7 @@ fun RunningGlow(running: Boolean, settings: AyanaSettings, modifier: Modifier = 
 
 @Composable
 private fun GlowPulse(presence: Float, settings: AyanaSettings, modifier: Modifier) {
-    val pulse by rememberCommandPulse(settings.glowPeriodMs)
+    val pulse by (LocalCommandPulse.current ?: rememberCommandPulse(settings.glowPeriodMs))
     val glow = MaterialTheme.colorScheme.primary
     val peak = settings.glowStrengthPct / 100f
     Box(
@@ -70,31 +72,27 @@ private fun GlowPulse(presence: Float, settings: AyanaSettings, modifier: Modifi
     )
 }
 
-/** How long one pulse lasts, flare and fade, however far apart the pulses come. */
-private const val PULSE_MS = 1200
-
 /**
- * The pulse of a running command, 0 to 1: a quick flare, a slower fade, and dark until the next,
- * one every [periodMs]. It is read from the frame clock, the same for everything on screen, so the
- * glow at the top and the dot of the running session in the drawer pulse together.
+ * The beat of a running command, 0 to 1: a slow, even breath, rising and falling over the whole
+ * [periodMs], with no flash and no dark pause between. Read from the frame clock.
  */
 @Composable
 fun rememberCommandPulse(periodMs: Int): State<Float> {
     val pulse = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(periodMs) {
         val period = periodMs.coerceAtLeast(1).toLong()
-        val length = minOf(periodMs, PULSE_MS).toFloat()
         while (true) {
             withFrameMillis { now ->
-                val t = (now % period).toFloat()
-                val flare = length / 8
-                pulse.floatValue = when {
-                    t < flare -> FastOutSlowInEasing.transform(t / flare)
-                    t < length -> 1f - FastOutSlowInEasing.transform((t - flare) / (length - flare))
-                    else -> 0f
-                }
+                val phase = (now % period).toFloat() / period
+                pulse.floatValue = 0.5f - 0.5f * cos(2f * PI.toFloat() * phase)
             }
         }
     }
     return pulse
 }
+
+/**
+ * The one beat everything showing a running command follows (the glow at the top, the dots in the
+ * drawer), so they rise and fall together. Null while nothing runs.
+ */
+val LocalCommandPulse = staticCompositionLocalOf<State<Float>?> { null }
