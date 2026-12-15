@@ -68,6 +68,12 @@ class SessionJournal(private val file: File) {
         synchronized(lock) { runCatching { writer?.flush() } }
     }
 
+    /** How long the file is, with everything written so far counted. */
+    fun length(): Long = synchronized(lock) {
+        runCatching { writer?.flush() }
+        if (file.exists()) file.length() else 0L
+    }
+
     fun close() {
         synchronized(lock) { closeWriter() }
     }
@@ -106,10 +112,108 @@ class SessionJournal(private val file: File) {
         }
     }
 
+    /**
+     * Goes over the saved events without reading any output: each command and each clear is handed
+     * to [consumer] with where its record starts and ends in the file. Output records, nearly all of
+     * a long history, are skipped over unread, so this costs little even for a huge journal.
+     * A journal still in the old text format reports everything at the start of the file, so it is
+     * only ever read whole.
+     */
+    fun skim(consumer: (mark: JournalMark) -> Unit) {
+        synchronized(lock) {
+            ensureFormat()
+            closeWriter()
+            if (!file.exists() || file.length() == 0L) return
+            if (legacyKept) {
+                for (event in readLegacy()) {
+                    if (event is JournalEvent.CommandSubmitted) consumer(JournalMark(0L, 0L, event))
+                }
+                return
+            }
+            val fileSize = file.length()
+            try {
+                DataInputStream(BufferedInputStream(file.inputStream())).use { input ->
+                    var at = 0L
+                    while (true) {
+                        val tag = input.read()
+                        if (tag == -1) break
+                        val len = input.readInt()
+                        if (len < 0 || at + 5 + len > fileSize) break
+                        val end = at + 5 + len
+                        when (tag) {
+                            TAG_CMD -> {
+                                val payload = readBytes(input, len)
+                                DataInputStream(ByteArrayInputStream(payload)).use { p ->
+                                    val seq = p.readLong()
+                                    val timestampMs = p.readLong()
+                                    val text = readBytes(p, p.readInt())
+                                    consumer(JournalMark(at, end, JournalEvent.CommandSubmitted(seq, text.decodeToString(), timestampMs)))
+                                }
+                            }
+
+                            TAG_CLEAR -> {
+                                val payload = readBytes(input, len)
+                                DataInputStream(ByteArrayInputStream(payload)).use { p ->
+                                    consumer(JournalMark(at, end, JournalEvent.ScreenCleared(p.readLong())))
+                                }
+                            }
+
+                            else -> skipBytes(input, len)
+                        }
+                        at = end
+                    }
+                }
+            } catch (_: EOFException) {
+                // Torn tail: what was skimmed cleanly stands.
+            } catch (e: IOException) {
+                AyanaLog.error("journal", "could not skim ${file.name} to the end", e)
+            }
+        }
+    }
+
+    /**
+     * Hands the events whose records start at or after [from] and before [until] to [consumer], in
+     * order. [from] must be where a record starts, as [skim] reports it. The old text format is
+     * read whole, and only from the start.
+     */
+    fun read(from: Long, until: Long, consumer: (JournalEvent) -> Unit) {
+        synchronized(lock) {
+            ensureFormat()
+            closeWriter()
+            if (!file.exists() || file.length() == 0L || from >= until) return
+            if (legacyKept) {
+                if (from == 0L) readLegacy().forEach(consumer)
+                return
+            }
+            val fileSize = minOf(file.length(), until)
+            try {
+                DataInputStream(BufferedInputStream(file.inputStream())).use { input ->
+                    skipBytes(input, from)
+                    readBinary(input, fileSize - from, consumer)
+                }
+            } catch (e: IOException) {
+                AyanaLog.error("journal", "could not read ${file.name} to the end", e)
+            }
+        }
+    }
+
+    private fun skipBytes(input: DataInputStream, count: Long) {
+        var left = count
+        while (left > 0) {
+            val skipped = input.skip(left)
+            if (skipped <= 0) {
+                if (input.read() == -1) throw EOFException("journal ended early")
+                left -= 1
+            } else {
+                left -= skipped
+            }
+        }
+    }
+
     /** Highest submitted-command sequence number; 0 when the journal is fresh. */
     fun nextCommandSeq(): Long {
         var highest = 0L
-        read { if (it is JournalEvent.CommandSubmitted && it.seq > highest) highest = it.seq }
+        skim { mark -> (mark.event as? JournalEvent.CommandSubmitted)?.let { if (it.seq > highest) highest = it.seq } }
         return highest
     }
 
@@ -237,7 +341,7 @@ class SessionJournal(private val file: File) {
     private fun readBinary(input: DataInputStream, fileSize: Long, events: (JournalEvent) -> Unit) {
         var consumed = 0L
         try {
-            while (true) {
+            while (consumed < fileSize) {
                 val tag = input.read()
                 if (tag == -1) break // clean end
                 val len = input.readInt()
@@ -292,3 +396,6 @@ class SessionJournal(private val file: File) {
         const val TAG_CLEAR = 4
     }
 }
+
+/** A command or a clear found by [SessionJournal.skim], with where its record lies in the file. */
+class JournalMark(val start: Long, val end: Long, val event: JournalEvent)

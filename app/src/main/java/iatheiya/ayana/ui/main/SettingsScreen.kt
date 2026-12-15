@@ -75,45 +75,40 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import iatheiya.ayana.R
+import iatheiya.ayana.data.AyanaSettings
 import iatheiya.ayana.ui.common.AyanaScaffold
 import iatheiya.ayana.util.AyanaLog
 import iatheiya.ayana.util.notificationsAllowed
 import iatheiya.ayana.util.copyToClipboard
 import java.io.File
 
+/** What the settings rooms change, apart from Appearance, which has its own. */
+internal class SettingsActions(
+    val onEnterSendsChange: (Boolean) -> Unit,
+    val onAutocompleteEnabledChange: (Boolean) -> Unit,
+    val onDownSetsDraftAsideChange: (Boolean) -> Unit,
+    val onAttachSendsNowChange: (Boolean) -> Unit,
+    val onFavoritesEnabledChange: (Boolean) -> Unit,
+    val onAutoScrollOnSendChange: (Boolean) -> Unit,
+    val onScrollHidesKeyboardChange: (Boolean) -> Unit,
+    val onSearchWholeChatChange: (Boolean) -> Unit,
+    val onSignalLongCommandsChange: (Boolean) -> Unit,
+    val onNotificationsAsked: () -> Unit,
+    val onWaitForNotificationSettings: () -> Unit,
+    val onLongCommandSecChange: (Int) -> Unit,
+    val onRawStreamChange: (Boolean) -> Unit,
+    val onVirtualizeLargeOutputChange: (Boolean) -> Unit,
+    val onPreviewLinesChange: (Int) -> Unit,
+    val onOpenKeys: () -> Unit,
+)
+
 /** Which room of the settings is on screen: the entry list or one of its sub-rooms. */
 internal enum class SettingsPane { ROOT, CHAT, NOTIFICATIONS, APPEARANCE, FONT, ABOUT }
 
 @Composable
 internal fun SettingsScreen(
-    enterSends: Boolean,
-    autoScrollOnSend: Boolean,
-    scrollHidesKeyboard: Boolean,
-    rawStream: Boolean,
-    signalLongCommands: Boolean,
-    longCommandSec: Int,
-    onSignalLongCommandsChange: (Boolean) -> Unit,
-    notificationsAsked: Boolean,
-    onNotificationsAsked: () -> Unit,
-    onWaitForNotificationSettings: () -> Unit,
-    onLongCommandSecChange: (Int) -> Unit,
-    autocompleteEnabled: Boolean,
-    downSetsDraftAside: Boolean,
-    onDownSetsDraftAsideChange: (Boolean) -> Unit,
-    virtualizeLargeOutput: Boolean,
-    previewLines: Int,
-    attachSendsNow: Boolean,
-    favoritesEnabled: Boolean,
-    onFavoritesEnabledChange: (Boolean) -> Unit,
-    onEnterSendsChange: (Boolean) -> Unit,
-    onAutoScrollOnSendChange: (Boolean) -> Unit,
-    onScrollHidesKeyboardChange: (Boolean) -> Unit,
-    onRawStreamChange: (Boolean) -> Unit,
-    onAutocompleteEnabledChange: (Boolean) -> Unit,
-    onVirtualizeLargeOutputChange: (Boolean) -> Unit,
-    onPreviewLinesChange: (Int) -> Unit,
-    onAttachSendsNowChange: (Boolean) -> Unit,
-    onOpenKeys: () -> Unit,
+    settings: AyanaSettings,
+    actions: SettingsActions,
     /**
      * The open room, owned by the caller: a screen opened from a room (Glass, Glow) replaces the
      * settings on screen, and on its way back the settings must still be in that same room.
@@ -192,7 +187,7 @@ internal fun SettingsScreen(
                         SettingsEntryRow(
                             icon = Icons.Default.KeyboardCommandKey,
                             title = stringResource(R.string.settings_key_row),
-                            onClick = onOpenKeys,
+                            onClick = actions.onOpenKeys,
                         )
                     }
                     SettingsCard {
@@ -211,22 +206,22 @@ internal fun SettingsScreen(
                         SwitchRow(
                             title = stringResource(R.string.settings_enter_sends),
                             subtitle = stringResource(R.string.settings_enter_sends_desc),
-                            checked = enterSends,
-                            onChange = onEnterSendsChange,
+                            checked = settings.enterSends,
+                            onChange = actions.onEnterSendsChange,
                         )
                         SettingsDivider()
                         SwitchRow(
                             title = stringResource(R.string.settings_autocomplete),
                             subtitle = stringResource(R.string.settings_autocomplete_desc),
-                            checked = autocompleteEnabled,
-                            onChange = onAutocompleteEnabledChange,
+                            checked = settings.autocompleteEnabled,
+                            onChange = actions.onAutocompleteEnabledChange,
                         )
                         SettingsDivider()
                         SwitchRow(
                             title = stringResource(R.string.settings_down_aside),
                             subtitle = stringResource(R.string.settings_down_aside_desc),
-                            checked = downSetsDraftAside,
-                            onChange = onDownSetsDraftAsideChange,
+                            checked = settings.downSetsDraftAside,
+                            onChange = actions.onDownSetsDraftAsideChange,
                         )
                     }
                     // The commands made for you to send: by the + menu, and the favorites.
@@ -234,30 +229,38 @@ internal fun SettingsScreen(
                         SwitchRow(
                             title = stringResource(R.string.settings_attach_sends_now),
                             subtitle = stringResource(R.string.settings_attach_sends_now_desc),
-                            checked = attachSendsNow,
-                            onChange = onAttachSendsNowChange,
+                            checked = settings.attachSendsNow,
+                            onChange = actions.onAttachSendsNowChange,
                         )
                         SettingsDivider()
                         SwitchRow(
                             title = stringResource(R.string.favorites),
                             subtitle = stringResource(R.string.settings_favorites_desc),
-                            checked = favoritesEnabled,
-                            onChange = onFavoritesEnabledChange,
+                            checked = settings.favoritesEnabled,
+                            onChange = actions.onFavoritesEnabledChange,
                         )
                     }
                     SettingsCard {
                         SwitchRow(
                             title = stringResource(R.string.settings_auto_scroll),
                             subtitle = stringResource(R.string.settings_auto_scroll_desc),
-                            checked = autoScrollOnSend,
-                            onChange = onAutoScrollOnSendChange,
+                            checked = settings.autoScrollOnSend,
+                            onChange = actions.onAutoScrollOnSendChange,
                         )
                         SettingsDivider()
                         SwitchRow(
                             title = stringResource(R.string.settings_scroll_hides_keyboard),
                             subtitle = stringResource(R.string.settings_scroll_hides_keyboard_desc),
-                            checked = scrollHidesKeyboard,
-                            onChange = onScrollHidesKeyboardChange,
+                            checked = settings.scrollHidesKeyboard,
+                            onChange = actions.onScrollHidesKeyboardChange,
+                        )
+                    }
+                    SettingsCard {
+                        SwitchRow(
+                            title = stringResource(R.string.settings_search_whole),
+                            subtitle = stringResource(R.string.settings_search_whole_desc),
+                            checked = settings.searchWholeChat,
+                            onChange = actions.onSearchWholeChatChange,
                         )
                     }
                 }
@@ -270,22 +273,22 @@ internal fun SettingsScreen(
                     // when Android no longer shows one, in the app's notification settings.
                     val askNotifications = rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestPermission(),
-                    ) { granted -> if (granted) onSignalLongCommandsChange(true) }
+                    ) { granted -> if (granted) actions.onSignalLongCommandsChange(true) }
                     SettingsCard {
                         SwitchRow(
                             title = stringResource(R.string.settings_long_signal),
                             subtitle = stringResource(R.string.settings_long_signal_desc),
-                            checked = signalLongCommands,
+                            checked = settings.signalLongCommands,
                             onChange = { on ->
                                 when {
-                                    !on -> onSignalLongCommandsChange(false)
-                                    context.notificationsAllowed() -> onSignalLongCommandsChange(true)
-                                    notificationsAsked && !mayAskAgain(context) -> {
-                                        onWaitForNotificationSettings()
+                                    !on -> actions.onSignalLongCommandsChange(false)
+                                    context.notificationsAllowed() -> actions.onSignalLongCommandsChange(true)
+                                    settings.notificationsAsked && !mayAskAgain(context) -> {
+                                        actions.onWaitForNotificationSettings()
                                         openNotificationSettings(context)
                                     }
                                     else -> {
-                                        onNotificationsAsked()
+                                        actions.onNotificationsAsked()
                                         askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                 }
@@ -294,10 +297,10 @@ internal fun SettingsScreen(
                         SettingsDivider()
                         SliderRow(
                             title = stringResource(R.string.settings_long_after),
-                            value = longCommandSec,
+                            value = settings.longCommandSec,
                             range = 3f..120f,
-                            onChange = onLongCommandSecChange,
-                            enabled = signalLongCommands,
+                            onChange = actions.onLongCommandSecChange,
+                            enabled = settings.signalLongCommands,
                         )
                     }
                     // The light at the top edge while a command runs: how a running command shows.
@@ -315,24 +318,24 @@ internal fun SettingsScreen(
                             SwitchRow(
                                 title = stringResource(R.string.settings_raw_stream),
                                 subtitle = stringResource(R.string.settings_raw_stream_desc),
-                                checked = rawStream,
-                                onChange = onRawStreamChange,
+                                checked = settings.rawStream,
+                                onChange = actions.onRawStreamChange,
                             )
                             SettingsDivider()
                             SwitchRow(
                                 title = stringResource(R.string.settings_virtualize),
                                 subtitle = stringResource(R.string.settings_virtualize_desc),
-                                checked = virtualizeLargeOutput,
-                                onChange = onVirtualizeLargeOutputChange,
+                                checked = settings.virtualizeLargeOutput,
+                                onChange = actions.onVirtualizeLargeOutputChange,
                                 // The raw stream is one continuous text, with no blocks to scroll inside.
-                                enabled = !rawStream,
+                                enabled = !settings.rawStream,
                             )
                             SettingsDivider()
                             SliderRow(
                                 title = stringResource(R.string.settings_preview_lines),
-                                value = previewLines,
+                                value = settings.previewLines,
                                 range = 1f..10f,
-                                onChange = onPreviewLinesChange,
+                                onChange = actions.onPreviewLinesChange,
                             )
                         }
                     },

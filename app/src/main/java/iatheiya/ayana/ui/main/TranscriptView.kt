@@ -220,6 +220,8 @@ fun TranscriptView(
     /** Null while favorites are off: then a message offers no way to keep it. */
     onAddToFavorites: ((String) -> Unit)?,
     onAreaResized: (rows: Int, cols: Int) -> Unit,
+    /** Reads the stretch of history above what the chat shows. */
+    onLoadEarlier: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // A tap anywhere on the transcript lets go of a selection, not only a tap on the message that
@@ -468,6 +470,20 @@ fun TranscriptView(
             }
             DisposableEffect(Unit) { onDispose { onJumpAvailableChange(false) } }
 
+            // Near the top of what is shown, the stretch above it is read, as a messenger does: the
+            // list grows upward, past the circle, while the messages in view stay where they are.
+            val hasEarlier = session.hasEarlier
+            val loadEarlierNow by rememberUpdatedState(onLoadEarlier)
+            // Keyed on the list's size too: a stretch read while still near the top asks for the next.
+            LaunchedEffect(listState, hasEarlier, listItems.size) {
+                if (!hasEarlier) return@LaunchedEffect
+                snapshotFlow {
+                    val info = listState.layoutInfo
+                    val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                    info.totalItemsCount > 0 && last >= info.totalItemsCount - 1 - EARLIER_AHEAD
+                }.collect { near -> if (near) loadEarlierNow() }
+            }
+
             val currentHit = search?.current
             val currentMatchId = currentHit?.blockId
 
@@ -598,12 +614,32 @@ fun TranscriptView(
                             }
                         }
                     }
+                    // The circle at the top while there is more above; the list being laid out from the
+                    // bottom up, the last item is the topmost.
+                    if (hasEarlier) {
+                        item(key = EARLIER_KEY) {
+                            Box(Modifier.fillMaxWidth().padding(vertical = Ui.spaceM), contentAlignment = Alignment.Center) {
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = Modifier.size(EARLIER_SPINNER),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
         }
     }
 }
+
+/** The circle shown above the chat while earlier history is there to read. */
+private const val EARLIER_KEY = "earlier-history"
+private val EARLIER_SPINNER = 22.dp
+
+/** How many items before the top of what is shown the stretch above it starts being read. */
+private const val EARLIER_AHEAD = 4
 
 /** Grows by one each time a tap lets go of the transcript's selections; see [ClearableSelection]. */
 private val LocalSelectionEpoch = compositionLocalOf { 0 }

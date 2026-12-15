@@ -122,6 +122,8 @@ data class AyanaSettings(
     val pinchZoomEnabled: Boolean = true,
     val shellPath: String = DEFAULT_SHELL_PATH,
     val virtualizeLargeOutput: Boolean = false,
+    /** The search reads the whole chat first, so it finds everything; off, it covers what is shown. */
+    val searchWholeChat: Boolean = false,
     /** Commands made from picked files run at once; off, they wait in the composer on a new line. */
     val attachSendsNow: Boolean = false,
     /** Favorites at all: off, nothing offers to keep a command or to open the kept ones. */

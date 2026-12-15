@@ -21,6 +21,12 @@ data class SessionView(
     val fullScreen: ScreenSnapshot? = null,
     /** The shell's working directory with the home folder shown as `~`; null until reported. */
     val directory: String? = null,
+    /** False while the chat's history is still being read, when it is first opened. */
+    val loaded: Boolean = true,
+    /** Earlier history is there to read, above what is shown. */
+    val hasEarlier: Boolean = false,
+    /** The whole history is being read, so the search covers all of it. */
+    val loadingWhole: Boolean = false,
 )
 
 /** One place the search found its words: the block, and which of its matches, counted from its start. */

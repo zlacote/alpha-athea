@@ -576,6 +576,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         workspace.exitSearch()
     }
 
+    /** Reads the stretch of the chat above what it shows. */
+    fun loadEarlier() = workspace.loadEarlier()
+
+    /** Stops reading the chat's history; the search covers what was read. */
+    fun stopLoading() = workspace.stopLoading()
+
     /** The search waiting for typing to pause. */
     private var searchJob: Job? = null
 
@@ -799,6 +805,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setVirtualizeLargeOutput(value: Boolean) =
         workspace.updateSettings { it.copy(virtualizeLargeOutput = value) }
+
+    fun setSearchWholeChat(value: Boolean) = workspace.updateSettings { it.copy(searchWholeChat = value) }
 
     fun setOutputFontSize(sizeSp: Int) = workspace.updateSettings { it.copy(outputFontSizeSp = sizeSp) }
 

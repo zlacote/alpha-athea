@@ -109,6 +109,11 @@
     <string name="settings_pinch_zoom">Pinch to zoom text</string>
     <string name="settings_pinch_zoom_desc">Two-finger pinch on the transcript scales the font</string>
     <string name="settings_virtualize">Large output inside scroll</string>
+    <string name="settings_search_whole">Search the whole chat</string>
+    <string name="settings_search_whole_desc">Long chats show their latest part and load earlier messages as you scroll up. With this on, the search loads the rest first, so it finds everything</string>
+    <string name="history_stop_title">Stop loading?</string>
+    <string name="history_stop_text">The search will cover only what has loaded so far.</string>
+    <string name="history_stop_confirm">Stop</string>
     <string name="settings_virtualize_desc">When large, scroll inside instead of full page; uses same lines as collapsed view ×4</string>
     <string name="settings_favorites_desc">Long-press a sent command to keep it</string>
     <string name="keys_title">Keys</string>

@@ -245,6 +245,84 @@ class WorkspaceTest {
     }
 
     @Test
+    fun `a long chat opens with its last stretch and reads the rest upward`() = runTest {
+        val storage = AyanaStorage(tmp.root)
+        val first = workspace(storage)
+        repeat(100) { n ->
+            first.updateDraft("echo $n")
+            first.sendDraft()
+        }
+        first.persistTransientState()
+        first.close()
+
+        val ws = workspace(storage)
+        val opened = ws.state.value.sessions.single()
+        assertEquals(40, opened.blocks.size)
+        assertEquals("echo 60", (opened.blocks.first().block as CommandBlock).text)
+        assertTrue(opened.hasEarlier)
+
+        ws.loadEarlier()
+        runCurrent()
+        val more = ws.state.value.sessions.single()
+        assertEquals(80, more.blocks.size)
+        assertEquals("echo 20", (more.blocks.first().block as CommandBlock).text)
+
+        ws.loadEarlier()
+        runCurrent()
+        val all = ws.state.value.sessions.single()
+        assertEquals((0 until 100).map { "echo $it" }, all.blocks.map { (it.block as CommandBlock).text })
+        assertTrue(!all.hasEarlier)
+        // Sending goes on below everything, numbered after the last command ever sent.
+        ws.updateDraft("echo next")
+        assertTrue(ws.sendDraft())
+        assertEquals("cmd-101", ws.state.value.sessions.single().blocks.last().block.id)
+    }
+
+    @Test
+    fun `the search can read the whole chat first`() = runTest {
+        val storage = AyanaStorage(tmp.root)
+        val first = workspace(storage)
+        first.updateDraft("needle")
+        first.sendDraft()
+        repeat(60) { n ->
+            first.updateDraft("echo $n")
+            first.sendDraft()
+        }
+        first.updateSettings { it.copy(searchWholeChat = true) }
+        first.persistTransientState()
+        first.close()
+
+        val ws = workspace(storage)
+        assertTrue(ws.state.value.sessions.single().hasEarlier)
+        ws.enterSearch()
+        ws.setSearchQuery("needle")
+        runCurrent()
+        assertEquals(listOf("cmd-1"), ws.state.value.search?.matchBlockIds)
+        assertTrue(!ws.state.value.sessions.single().hasEarlier)
+        assertTrue(!ws.state.value.sessions.single().loadingWhole)
+    }
+
+    @Test
+    fun `nothing above a clear is read back`() = runTest {
+        val storage = AyanaStorage(tmp.root)
+        val first = workspace(storage)
+        repeat(50) { n ->
+            first.updateDraft("echo $n")
+            first.sendDraft()
+        }
+        first.clearScreen()
+        first.updateDraft("after")
+        first.sendDraft()
+        first.persistTransientState()
+        first.close()
+
+        val ws = workspace(storage)
+        val session = ws.state.value.sessions.single()
+        assertEquals(listOf("after"), session.blocks.map { (it.block as CommandBlock).text })
+        assertTrue(!session.hasEarlier)
+    }
+
+    @Test
     fun `search finds matching blocks and cycles through them`() = runTest {
         val ws = workspace()
         ws.updateDraft("alpha one")

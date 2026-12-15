@@ -37,6 +37,8 @@ data class TranscriptSnapshot(
 class TranscriptBuilder(
     private val rawCapChars: Int = DEFAULT_RAW_CAP,
     previewLines: Int = PREVIEW_LINES,
+    /** Set apart the answers of an earlier piece of history, read later, from those already shown. */
+    private val outputIdTag: String = "",
 ) {
 
     private val blocks = ArrayList<Block>()
@@ -145,6 +147,27 @@ class TranscriptBuilder(
         runningDropped = 0L
     }
 
+    // --------------------------------------------------------------- history
+
+    /** Whether anything is shown. */
+    val isEmpty: Boolean get() = blocks.isEmpty()
+
+    /**
+     * Ends this piece of history and hands over its blocks: an answer still open at the cut is
+     * finished as it stands, since the rest of it is in the piece after.
+     */
+    fun takeBlocks(): List<Block> {
+        if (runningOutputId != null) finishRunning(null)
+        return blocks.toList()
+    }
+
+    /** Puts blocks read from earlier in the history above everything shown. */
+    fun prepend(earlier: List<Block>) {
+        if (earlier.isEmpty()) return
+        blocks.addAll(0, earlier)
+        if (runningOutputIndex >= 0) runningOutputIndex += earlier.size
+    }
+
     // ---------------------------------------------------------- interaction
 
     /** Flips the manual expand/collapse override for one block. */
@@ -244,7 +267,7 @@ class TranscriptBuilder(
     private fun indexOfBlock(id: String): Int =
         blocks.indexOfFirst { it.id == id }
 
-    private fun nextOutputId(): String = "out-${++outputCounter}"
+    private fun nextOutputId(): String = "out-$outputIdTag${++outputCounter}"
 
     /**
      * The output stays expanded only while it is the newest transcript
@@ -324,8 +347,9 @@ class TranscriptBuilder(
     class Replay(
         rawCapChars: Int = DEFAULT_RAW_CAP,
         previewLines: Int = PREVIEW_LINES,
+        outputIdTag: String = "",
     ) {
-        val builder = TranscriptBuilder(rawCapChars, previewLines)
+        val builder = TranscriptBuilder(rawCapChars, previewLines, outputIdTag)
         private val parser = StreamParser()
 
         fun accept(event: JournalEvent) {

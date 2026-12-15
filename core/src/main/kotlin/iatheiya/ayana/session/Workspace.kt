@@ -29,6 +29,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -159,21 +160,36 @@ class Workspace(
         val allCommands = ArrayList<JournalEvent.CommandSubmitted>()
         val restored = index.items.map { meta ->
             val journal = storage.journalFor(meta.id)
-            // Read and replayed one event at a time: a long history is never held as a whole list.
-            val replay = TranscriptBuilder.Replay(previewLines = settings.previewLines)
+            // Only the commands are read now, the output skipped over unread: what a chat shows is
+            // read when it is opened, and then only its last stretch.
             val commands = ArrayList<JournalEvent.CommandSubmitted>()
-            journal.read { event ->
-                if (event is JournalEvent.CommandSubmitted) commands += event
-                replay.accept(event)
+            var floor = 0L
+            val starts = ArrayList<Long>()
+            journal.skim { mark ->
+                when (val event = mark.event) {
+                    is JournalEvent.CommandSubmitted -> {
+                        commands += event
+                        starts += mark.start
+                    }
+                    // Nothing before a clear is ever shown again.
+                    is JournalEvent.ScreenCleared -> {
+                        floor = mark.end
+                        starts.clear()
+                    }
+                    else -> Unit
+                }
             }
             allCommands += commands
+            val pipe = SessionPipe(
+                journal = journal,
+                parser = StreamParser(),
+                builder = TranscriptBuilder(previewLines = settings.previewLines),
+            )
+            pipe.pieces = (listOf(floor) + starts).distinct().toLongArray()
+            pipe.loaded = false
             RestoredSession(
                 meta = meta,
-                pipe = SessionPipe(
-                    journal = journal,
-                    parser = StreamParser(),
-                    builder = replay.builder,
-                ),
+                pipe = pipe,
                 history = commands.map { it.text }.toMutableList(),
                 nextSeq = (commands.maxOfOrNull { it.seq } ?: 0L) + 1,
             )
@@ -196,9 +212,9 @@ class Workspace(
                 // Back where the user was, when that session is still there.
                 val open = index.currentSessionId?.takeIf { it in pipes } ?: pipes.keys.first()
                 _state.update { it.copy(currentSessionId = open) }
-                // Only the open chat gets a shell now; every other one starts its shell when it
-                // is first opened, instead of all of them at once on every start.
-                ensureEngineLocked(open)
+                // Only the open chat is read and gets a shell now; every other one when it is
+                // first opened, instead of all of them at once on every start.
+                openLocked(open)
             }
         }
     }
@@ -243,8 +259,136 @@ class Workspace(
 
     /** Starts the session's shell if it has none yet, at the screen's last size. */
     private fun ensureEngineLocked(id: Long) {
-        if (id in backends || id !in pipes) return
+        val pipe = pipes[id] ?: return
+        // Not before its history is read: the shell's first words belong below it.
+        if (id in backends || !pipe.loaded) return
         attachEngine(id, _state.value.settings.shellPath)
+    }
+
+    // ---------------------------------------------------------------- history
+
+    /**
+     * Makes the chat ready to be shown: its last stretch of history is read, then its shell started.
+     * A short stretch is read at once; a long one in the background, while the chat shows that it
+     * is loading.
+     */
+    private fun openLocked(id: Long) {
+        val pipe = pipes[id] ?: return
+        if (pipe.loaded) {
+            ensureEngineLocked(id)
+            return
+        }
+        if (pipe.loading != null) return
+        val from = (pipe.pieces.size - TAIL_PIECES).coerceAtLeast(0)
+        val start = pipe.pieces.getOrElse(from) { 0L }
+        if (pipe.journal.length() - start <= READ_AT_ONCE_BYTES) {
+            installTailLocked(id, pipe, readHistory(pipe, start, Long.MAX_VALUE, ""), from)
+            return
+        }
+        pipe.loading = scope.launch(dispatcher) {
+            val builder = readHistory(pipe, start, Long.MAX_VALUE, "")
+            synchronized(lock) {
+                if (pipes[id] !== pipe) return@synchronized
+                pipe.loading = null
+                installTailLocked(id, pipe, builder, from)
+            }
+        }
+        refreshSession(id)
+    }
+
+    private fun installTailLocked(id: Long, pipe: SessionPipe, builder: TranscriptBuilder, hidden: Int) {
+        pipe.builder = builder
+        pipe.hidden = hidden
+        pipe.loaded = true
+        if (_state.value.currentSessionId == id) {
+            ensureEngineLocked(id)
+            backends[id]?.resize(lastRows, lastCols)
+        }
+        refreshSession(id)
+    }
+
+    /** Replays the journal between two places into a fresh transcript. */
+    private fun readHistory(pipe: SessionPipe, from: Long, until: Long, tag: String): TranscriptBuilder {
+        val replay = TranscriptBuilder.Replay(previewLines = _state.value.settings.previewLines, outputIdTag = tag)
+        pipe.journal.read(from, until, replay::accept)
+        return replay.builder
+    }
+
+    /** Reads the stretch of the current chat just above what it shows, when there is one. */
+    fun loadEarlier() {
+        val id = _state.value.currentSessionId ?: return
+        synchronized(lock) {
+            val pipe = pipes[id] ?: return
+            if (!pipe.loaded || pipe.hidden == 0 || pipe.loading != null) return
+            startEarlierLocked(id, pipe, whole = false)
+        }
+    }
+
+    /** Reads all of the current chat's history, so the search finds everything in it. */
+    private fun loadWholeLocked(id: Long) {
+        val pipe = pipes[id] ?: return
+        if (!pipe.loaded || pipe.hidden == 0 || pipe.loadingWhole) return
+        pipe.loading?.cancel()
+        startEarlierLocked(id, pipe, whole = true)
+    }
+
+    /** Stops reading the history of the current chat; what was read so far stays. */
+    fun stopLoading() {
+        val id = _state.value.currentSessionId ?: return
+        synchronized(lock) {
+            val pipe = pipes[id] ?: return
+            if (!pipe.loaded) return
+            pipe.loading?.cancel()
+            pipe.loading = null
+            pipe.loadingWhole = false
+            refreshSession(id)
+        }
+    }
+
+    private fun startEarlierLocked(id: Long, pipe: SessionPipe, whole: Boolean) {
+        pipe.loadingWhole = whole
+        // The job holds the lock-guarded slot only while it is the one reading: a stopped or
+        // replaced reader puts nothing in, so no stretch is ever shown twice.
+        pipe.loading = scope.launch(dispatcher) {
+            val me = coroutineContext[Job]
+            try {
+                while (true) {
+                    val range = synchronized(lock) {
+                        if (pipes[id] !== pipe || pipe.loading !== me || pipe.hidden == 0) null
+                        else (pipe.hidden - if (whole) WHOLE_PIECES else EARLIER_PIECES).coerceAtLeast(0) to pipe.hidden
+                    } ?: break
+                    val (from, to) = range
+                    val blocks = readHistory(pipe, pipe.pieces[from], pipe.pieces[to], "p$from-").takeBlocks()
+                    ensureActive()
+                    val done = synchronized(lock) {
+                        if (pipes[id] !== pipe || pipe.loading !== me) return@launch
+                        pipe.builder.prepend(blocks)
+                        pipe.hidden = from
+                        if (from == 0 || !whole) {
+                            pipe.loading = null
+                            pipe.loadingWhole = false
+                        }
+                        refreshSession(id)
+                        from == 0 || !whole
+                    }
+                    if (done) break
+                }
+                // Everything is there now: the search runs again over all of it.
+                synchronized(lock) {
+                    val query = _state.value.search?.query
+                    if (whole && query != null && _state.value.currentSessionId == id) rerunSearchLocked(id, query)
+                }
+            } finally {
+                synchronized(lock) {
+                    if (pipe.loading === me) {
+                        pipe.loading = null
+                        pipe.loadingWhole = false
+                        if (pipes[id] === pipe) refreshSession(id)
+                    }
+                }
+            }
+        }
+        refreshSession(id)
     }
 
     private fun processBatch(id: Long, batch: List<EngineEvent>) {
@@ -314,7 +458,7 @@ class Workspace(
     fun selectSession(id: Long) {
         synchronized(lock) {
             _state.update { it.copy(currentSessionId = id, search = null) }
-            ensureEngineLocked(id)
+            openLocked(id)
             // Its shell may have been sized for another screen (the keyboard was up, the window
             // was split): it learns the size the chat has now.
             backends[id]?.resize(lastRows, lastCols)
@@ -342,7 +486,10 @@ class Workspace(
             rawQueues.remove(id)?.cancel()
             backendJobs.remove(id)?.cancel()
             metas.remove(id)
-            pipes.remove(id)?.journal?.close()
+            pipes.remove(id)?.let { pipe ->
+                pipe.loading?.cancel()
+                pipe.journal.close()
+            }
             nextCommandSeqs.remove(id)
             histories.remove(id)
             if (pipes.isEmpty()) {
@@ -458,8 +605,14 @@ class Workspace(
         val id = _state.value.currentSessionId ?: return
         synchronized(lock) {
             val pipe = pipes[id] ?: return
+            if (!pipe.loaded) return
             pipe.journal.append(JournalEvent.ScreenCleared(timestampMs = System.currentTimeMillis()))
             pipe.builder.applyScreenCleared()
+            // Nothing above the clear is shown again, so there is nothing left to read for it.
+            pipe.loading?.cancel()
+            pipe.loading = null
+            pipe.loadingWhole = false
+            pipe.hidden = 0
             refreshSession(id)
         }
     }
@@ -620,6 +773,11 @@ class Workspace(
 
     fun enterSearch() {
         _state.update { it.copy(search = SearchState()) }
+        // With the setting on, the search covers the whole chat: what is not read yet is read now.
+        if (_state.value.settings.searchWholeChat) {
+            val id = _state.value.currentSessionId ?: return
+            synchronized(lock) { loadWholeLocked(id) }
+        }
     }
 
     fun exitSearch() {
@@ -637,6 +795,12 @@ class Workspace(
             )
         }
         return hits.firstOrNull()
+    }
+
+    private fun rerunSearchLocked(id: Long, query: String) {
+        val blocks = _state.value.sessions.firstOrNull { it.id == id }?.blocks.orEmpty()
+        val hits = TranscriptSearch.hits(blocks, query)
+        _state.update { st -> st.copy(search = st.search?.copy(hits = hits, index = 0)) }
     }
 
     /** Advances to the next match, the next one inside the same block first, wrapping around. */
@@ -800,6 +964,9 @@ class Workspace(
             rawText = snapshot.rawText,
             fullScreen = pipe.router?.screen?.takeIf { it.altActive }?.snapshot(),
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
+            loaded = pipe.loaded,
+            hasEarlier = pipe.loaded && pipe.hidden > 0,
+            loadingWhole = pipe.loadingWhole,
         )
         _state.update { st ->
             val sessions = st.sessions.toMutableList()
@@ -833,10 +1000,28 @@ class Workspace(
     private class SessionPipe(
         val journal: SessionJournal,
         val parser: StreamParser,
-        val builder: TranscriptBuilder,
+        var builder: TranscriptBuilder,
     ) {
         /** Sends a full-screen program's output to its screen; null while the session has no shell. */
         var router: FullScreenRouter? = null
+
+        /**
+         * Where the stretches of the chat's history start in its journal, oldest first: one at the
+         * last clear (or the start), then one at every command after it.
+         */
+        var pieces: LongArray = longArrayOf(0L)
+
+        /** How many of [pieces], from the oldest, are not shown yet. */
+        var hidden: Int = 0
+
+        /** Whether the last stretch of the history has been read; a new chat has nothing to read. */
+        var loaded: Boolean = true
+
+        /** The history being read in the background, if any. */
+        var loading: Job? = null
+
+        /** Whether that reading goes on to the very start, for the search. */
+        var loadingWhole: Boolean = false
     }
 
     private class RestoredSession(
@@ -857,5 +1042,17 @@ class Workspace(
         /** How long a file write waits for newer changes of its kind, so a slider drag writes once. */
         const val WRITE_COALESCE_MS = 250L
         const val EVENT_QUEUE_CAPACITY = 16
+
+        /** How many commands of a chat, with their answers, are read when it is opened. */
+        const val TAIL_PIECES = 40
+
+        /** How many more are read each time the chat is scrolled to the top of what it shows. */
+        const val EARLIER_PIECES = 40
+
+        /** How many at a time while the whole chat is read for the search. */
+        const val WHOLE_PIECES = 200
+
+        /** A last stretch this short is read at once, without showing that the chat is loading. */
+        const val READ_AT_ONCE_BYTES = 512L * 1024
     }
 }

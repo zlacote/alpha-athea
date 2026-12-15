@@ -52,6 +52,7 @@ import iatheiya.ayana.ui.liquid.GlassTuning
 import iatheiya.ayana.ui.theme.AccentColor
 import iatheiya.ayana.ui.theme.SearchHighlight
 import iatheiya.ayana.ui.theme.LocalTranscriptFont
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -294,6 +295,26 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                         }
                     }
                 }
+                val settingsActions = remember(viewModel) {
+                    SettingsActions(
+                        onEnterSendsChange = viewModel::setEnterSends,
+                        onAutocompleteEnabledChange = viewModel::setAutocompleteEnabled,
+                        onDownSetsDraftAsideChange = viewModel::setDownSetsDraftAside,
+                        onAttachSendsNowChange = viewModel::setAttachSendsNow,
+                        onFavoritesEnabledChange = viewModel::setFavoritesEnabled,
+                        onAutoScrollOnSendChange = viewModel::setAutoScrollOnSend,
+                        onScrollHidesKeyboardChange = viewModel::setScrollHidesKeyboard,
+                        onSearchWholeChatChange = viewModel::setSearchWholeChat,
+                        onSignalLongCommandsChange = viewModel::setSignalLongCommands,
+                        onNotificationsAsked = viewModel::markNotificationsAsked,
+                        onWaitForNotificationSettings = viewModel::waitForNotificationSettings,
+                        onLongCommandSecChange = viewModel::setLongCommandSec,
+                        onRawStreamChange = viewModel::setRawStream,
+                        onVirtualizeLargeOutputChange = viewModel::setVirtualizeLargeOutput,
+                        onPreviewLinesChange = viewModel::setPreviewLines,
+                        onOpenKeys = { viewModel.setShowKeys(true) },
+                    )
+                }
                 SettingsScreen(
                     scrollState = settingsScroll,
                     onResetAll = viewModel::resetAllSettings,
@@ -357,34 +378,8 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                             onGlowPeriodChange = viewModel::setGlowPeriodMs,
                         )
                     },
-                    enterSends = state.workspace.settings.enterSends,
-                    autoScrollOnSend = state.workspace.settings.autoScrollOnSend,
-                    scrollHidesKeyboard = state.workspace.settings.scrollHidesKeyboard,
-                    rawStream = state.workspace.settings.rawStream,
-                    signalLongCommands = settings.signalLongCommands,
-                    longCommandSec = settings.longCommandSec,
-                    onSignalLongCommandsChange = viewModel::setSignalLongCommands,
-                    notificationsAsked = settings.notificationsAsked,
-                    onNotificationsAsked = viewModel::markNotificationsAsked,
-                    onWaitForNotificationSettings = viewModel::waitForNotificationSettings,
-                    onLongCommandSecChange = viewModel::setLongCommandSec,
-                    autocompleteEnabled = state.workspace.settings.autocompleteEnabled,
-                    downSetsDraftAside = settings.downSetsDraftAside,
-                    onDownSetsDraftAsideChange = viewModel::setDownSetsDraftAside,
-                    virtualizeLargeOutput = state.workspace.settings.virtualizeLargeOutput,
-                    previewLines = state.workspace.settings.previewLines,
-                    onEnterSendsChange = viewModel::setEnterSends,
-                    onAutoScrollOnSendChange = viewModel::setAutoScrollOnSend,
-                    onScrollHidesKeyboardChange = viewModel::setScrollHidesKeyboard,
-                    onRawStreamChange = viewModel::setRawStream,
-                    onAutocompleteEnabledChange = viewModel::setAutocompleteEnabled,
-                    onVirtualizeLargeOutputChange = viewModel::setVirtualizeLargeOutput,
-                    onPreviewLinesChange = viewModel::setPreviewLines,
-                    onOpenKeys = { viewModel.setShowKeys(true) },
-                    attachSendsNow = state.workspace.settings.attachSendsNow,
-                    onAttachSendsNowChange = viewModel::setAttachSendsNow,
-                    favoritesEnabled = state.workspace.settings.favoritesEnabled,
-                    onFavoritesEnabledChange = viewModel::setFavoritesEnabled,
+                    settings = settings,
+                    actions = settingsActions,
                     onBack = { closeSettings() },
                 )
             }
@@ -675,6 +670,7 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                 onSelectCommandText = viewModel::showSelectText,
                                 onAddToFavorites = if (state.workspace.settings.favoritesEnabled) viewModel::addFavorite else null,
                                 onAreaResized = viewModel::onTranscriptAreaResized,
+                                onLoadEarlier = viewModel::loadEarlier,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
@@ -748,6 +744,12 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                     onDelete = { current?.let { viewModel.requestDelete(it.id) } },
                 )
 
+                // A chat's history being read: everything dimmed under a circle until it is there.
+                HistoryLoading(
+                    visible = current != null && (!current.loaded || current.loadingWhole),
+                    modifier = Modifier.fillMaxSize().zIndex(3f),
+                )
+
                 // Context menus (a long-pressed message) open in the screen, above everything.
                 LocalContextMenu.current?.let { Box(Modifier.fillMaxSize().zIndex(2f)) { ContextMenuLayer(it) } }
 
@@ -795,6 +797,23 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
     }
 
     // ---- Dialogs ---------------------------------------------------------
+
+    // Back while the whole chat is read for the search asks first: stop, and search what is there?
+    var askStopLoading by remember { mutableStateOf(false) }
+    val loadingWhole = current?.loadingWhole == true
+    BackHandler(enabled = loadingWhole && inFront) { askStopLoading = true }
+    if (askStopLoading && loadingWhole) {
+        iatheiya.ayana.ui.common.AyanaConfirmDialog(
+            title = stringResource(R.string.history_stop_title),
+            text = stringResource(R.string.history_stop_text),
+            onConfirm = {
+                askStopLoading = false
+                viewModel.stopLoading()
+            },
+            onDismiss = { askStopLoading = false },
+            confirmLabel = stringResource(R.string.history_stop_confirm),
+        )
+    }
 
     // A command was refused on the shared storage: Ayana offers to ask for it right then, once a
     // run. Android 11 and later grant it on their own settings page; Android 10 in a dialog.
