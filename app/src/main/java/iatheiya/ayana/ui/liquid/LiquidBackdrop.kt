@@ -267,43 +267,42 @@ fun Modifier.edgeDim(edge: Edge): Modifier = drawWithCache {
 @Composable
 fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
     val blurred = rememberGraphicsLayer()
-    val masked = rememberGraphicsLayer()
     val placement = remember { GlassPlacement() }
     if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
         .drawWithCache {
-            val mask = edgeBrush(edge, 1f)
             val radius = Ui.edgeBlur.toPx()
             val margin = radius * 2
             val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
-            val own = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            // The mask lies over the recorded backdrop, in the margin's frame: whole past the edge,
+            // fading away from it. One layer, masked and then blurred: the mask is soft already, so
+            // blurring it with the picture changes nothing that shows.
+            val mask = edgeBrush(edge, 1f, from = margin, to = margin + size.height)
             if (blurred.renderEffect == null) blurred.renderEffect = steadyBlur(radius).asComposeRenderEffect()
-            masked.compositingStrategy = CompositingStrategy.Offscreen
+            // Its own buffer, so the mask cuts only the picture under it.
+            blurred.compositingStrategy = CompositingStrategy.Offscreen
             onDrawBehind {
-                if (own.width <= 0 || own.height <= 0) return@onDrawBehind
+                if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
                 val offset = placement.rootOrigin - backdrop.rootOrigin
                 blurred.record(this, layoutDirection, pixels) {
                     drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
-                }
-                masked.record(this, layoutDirection, own) {
-                    translate(-margin, -margin) { drawLayer(blurred) }
                     drawRect(mask, blendMode = BlendMode.DstIn)
                 }
-                drawLayer(masked)
+                clipRect { translate(-margin, -margin) { drawLayer(blurred) } }
             }
         }
 }
 
 /** Black, [peak] strong at [edge], easing to nothing away from it: flat at both ends of the curve. */
-private fun edgeBrush(edge: Edge, peak: Float): Brush {
+private fun edgeBrush(edge: Edge, peak: Float, from: Float = 0f, to: Float = Float.POSITIVE_INFINITY): Brush {
     val stops = Array(EDGE_STOPS + 1) { i ->
         val t = i / EDGE_STOPS.toFloat()
         val toward = if (edge == Edge.Top) 1f - t else t
         val eased = toward * toward * (3f - 2f * toward)
         t to Color.Black.copy(alpha = peak * eased)
     }
-    return Brush.verticalGradient(*stops)
+    return Brush.verticalGradient(*stops, startY = from, endY = to)
 }
 
 private const val EDGE_STOPS = 12
