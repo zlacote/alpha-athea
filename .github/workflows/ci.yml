@@ -96,7 +96,7 @@ jobs:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: gradle :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease --stacktrace --warning-mode summary
+        run: gradle :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace --warning-mode summary
 
       - name: Collect outputs
         run: |

@@ -51,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +63,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.RectangleShape
@@ -224,6 +228,17 @@ private fun DraftPanel(
     val fieldScroll = rememberScrollState()
     val follow = rememberTextFollow(fieldScroll)
     TextFollowEffect(follow)
+    // The caret placed from outside the field (back in another chat, Home and End on the keys)
+    // is brought into view; one the field itself moved is already followed.
+    val shownSelection = selection ?: TextRange(draft.length)
+    var reported by remember { mutableStateOf<TextRange?>(null) }
+    follow.onExtend = {
+        reported = it
+        onSelectionChange(it)
+    }
+    LaunchedEffect(shownSelection, draft) {
+        if (shownSelection != reported) follow.reveal(shownSelection.end)
+    }
     var grown by remember { mutableStateOf(false) }
     if (draft.isEmpty()) grown = false
     if (lineCount > 1) grown = true
@@ -280,6 +295,7 @@ private fun DraftPanel(
                         ),
                         onValueChange = { value ->
                             follow.changed(draft, selection ?: TextRange(draft.length), value.text, value.selection)
+                            reported = value.selection
                             if (value.text != draft) onDraftChange(value.text)
                             onSelectionChange(value.selection)
                         },
@@ -292,6 +308,20 @@ private fun DraftPanel(
                                 bottom = if (compact) 0.dp else Ui.composerButtonRowHeight,
                             )
                             .heightIn(max = sixLines)
+                            // Where a finger dragging a selection is, and how much screen there is
+                            // past the field each way: held past it, it carries the selection on.
+                            .onGloballyPositioned {
+                                val bounds = it.boundsInRoot()
+                                follow.room(bounds.top, it.findRootCoordinates().size.height - bounds.bottom)
+                            }
+                            .pointerInput(follow) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull()
+                                        follow.fingerAt(change?.takeIf { it.pressed }?.position)
+                                    }
+                                }
+                            }
                             .verticalScroll(fieldScroll)
                             .onSizeChanged { fieldWidthPx = it.width }
                             .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
@@ -631,6 +661,14 @@ private fun visibleGhost(
     val layout = measurer.measure(AnnotatedString(whole), style, constraints = Constraints(maxWidth = widthPx))
     // A step that opens with a line break starts on the line after it.
     val start = draft.length + if (step.startsWith("\n")) 1 else 0
+    // A draft that fills its line to the edge would have the suggestion wrap onto a line of its
+    // own. The end of that line would then no longer be the end of the text, and a tap or a drag
+    // to it could only reach the place before its last character. No suggestion is shown then.
+    if (draft.isNotEmpty() && !step.startsWith("\n") &&
+        layout.getLineForOffset(draft.length) > layout.getLineForOffset(draft.length - 1)
+    ) {
+        return null
+    }
     val line = layout.getLineForOffset(start.coerceAtMost(whole.length - 1))
     val end = layout.getLineEnd(line).coerceIn(draft.length + 1, whole.length)
     return Ghost(whole.substring(draft.length, end), moreLines || end < whole.length)

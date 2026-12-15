@@ -12,6 +12,7 @@ import iatheiya.ayana.ui.common.ContextMenuState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.statusBars
@@ -56,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -107,84 +109,85 @@ fun SessionsDrawerContent(
 
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
-    // The dark tint sits between the glass and the rows, so the panel darkens and the text does not.
     val listScroll = rememberScrollState()
-    // The top edge comes in as the list leaves its top: the first session, where nothing lies
-    // above it, is never shaded.
+    // The top edge comes in as the list leaves its top, growing down from the edge with the scroll:
+    // the first session, where nothing lies above it, is never shaded.
     val edgeIn = with(LocalDensity.current) { TOP_EDGE_IN.toPx() }
-    val topStrength = { listScroll.value / edgeIn }
+    val topReach = { listScroll.value / edgeIn }
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
+    // The list as it is, its glass under it: what the soft edges blur.
+    val listBackdrop = rememberLiquidBackdrop()
+    val edgeExtent = Ui.edgeFadeExtent * DRAWER_EDGE_SCALE
     Box(
         modifier
             .fillMaxHeight()
             .fillMaxWidth(Ui.drawerWidthFraction),
     ) {
         Surface(
-            color = Color.Black.copy(alpha = Ui.drawerDarkenAlpha),
+            color = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier
                 .fillMaxSize()
-                // Recorded with its glass, as it is seen: before the glass in the chain.
-                .liquidBackdrop(drawerBackdrop)
-                .liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, strong = true, flat = true),
+                // All of the drawer as it is seen, its edges too, for the pill's glass.
+                .liquidBackdrop(drawerBackdrop),
         ) {
             Box(Modifier.fillMaxSize()) {
-                // The list runs the whole height, under the title and the pill, which float over it
-                // on soft edges, so nothing is cut off by a band.
-                Column(
-                    Modifier
-                        .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
-                        .verticalScroll(listScroll)
-                        .padding(top = statusTop + DRAWER_TITLE_HEIGHT, bottom = navBottom + DRAWER_LIST_BOTTOM),
-                ) {
-                    ordered.forEach { session ->
-                        SessionRow(
-                            menuState = sessionMenu,
-                            session = session,
-                            selected = session.id == currentSessionId,
-                            onSelect = { onSelectSession(session.id) },
-                            onRename = { onRenameSession(session.id) },
-                            onTogglePin = { onTogglePin(session.id) },
-                            onDelete = { onDeleteSession(session.id) },
-                        )
+                Box(Modifier.fillMaxSize().liquidBackdrop(listBackdrop)) {
+                    // The glass and the dark tint over it, in a layer of their own: the list
+                    // scrolling over them does not draw them again, and their lens is not run
+                    // again each frame of a scroll.
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer()
+                            .liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, strong = true, flat = true)
+                            .background(Color.Black.copy(alpha = Ui.drawerDarkenAlpha)),
+                    )
+                    // The list runs the whole height, under the title and the pill, which float over
+                    // it on soft edges, so nothing is cut off by a band.
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                            .verticalScroll(listScroll)
+                            .padding(top = statusTop + DRAWER_TITLE_HEIGHT, bottom = navBottom + DRAWER_LIST_BOTTOM),
+                    ) {
+                        ordered.forEach { session ->
+                            SessionRow(
+                                menuState = sessionMenu,
+                                session = session,
+                                selected = session.id == currentSessionId,
+                                onSelect = { onSelectSession(session.id) },
+                                onRename = { onRenameSession(session.id) },
+                                onTogglePin = { onTogglePin(session.id) },
+                                onDelete = { onDeleteSession(session.id) },
+                            )
+                        }
                     }
                 }
-                // The darkening of the soft edges is part of the drawer as it is seen, so the pill's
-                // glass shows it; their blur lies over the drawer, outside it.
+                // The soft edges, blurring and darkening the list under them; part of the drawer as
+                // it is seen, so the pill's glass shows them.
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .height(statusTop + Ui.edgeFadeExtent)
-                        .edgeDim(Edge.Top, topStrength),
+                        .height(statusTop + edgeExtent)
+                        .edgeBlur(Edge.Top, listBackdrop, topReach)
+                        .edgeDim(Edge.Top, topReach),
                 )
                 Box(
                     Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .height(navBottom + Ui.edgeFadeExtent)
+                        .height(navBottom + edgeExtent)
+                        .edgeBlur(Edge.Bottom, listBackdrop)
                         .edgeDim(Edge.Bottom),
                 )
             }
         }
 
-        // The blur of the soft edges, of the drawer as it is seen, and the title over the top one.
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .fillMaxWidth()
-                .height(statusTop + Ui.edgeFadeExtent)
-                .edgeBlur(Edge.Top, drawerBackdrop, topStrength),
-        )
-        Box(
-            Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .height(navBottom + Ui.edgeFadeExtent)
-                .edgeBlur(Edge.Bottom, drawerBackdrop),
-        )
+        // The title, over the top edge.
         Box(
             Modifier
                 .align(Alignment.TopStart)
@@ -308,9 +311,10 @@ private fun ProcessDot(running: Boolean) {
             .clip(CircleShape)
             .then(
                 when {
-                    // The beat is read only as it is drawn: it costs no recomposition.
+                    // The beat is read only as it is drawn: it costs no recomposition. Black at the
+                    // bottom of each beat, full colour at its top, in step with the glow above.
                     running && pulse != null -> Modifier.drawBehind {
-                        drawRect(color.copy(alpha = DOT_DIM + (1 - DOT_DIM) * pulse.value))
+                        drawRect(lerp(Color.Black, color, pulse.value))
                     }
                     running -> Modifier.background(color.copy(alpha = Ui.dotAlpha))
                     else -> Modifier.border(DOT_RING, color.copy(alpha = Ui.dotAlpha), CircleShape)
@@ -319,8 +323,11 @@ private fun ProcessDot(running: Boolean) {
     )
 }
 
-/** How far the list scrolls for the top edge to come in fully. */
-private val TOP_EDGE_IN = 56.dp
+/** How far the list scrolls for the top edge to reach all the way down. */
+private val TOP_EDGE_IN = 160.dp
+
+/** The drawer's soft edges reach this much further than the main screen's: it is narrow and tall. */
+private const val DRAWER_EDGE_SCALE = 2f
 
 /** The ring of an idle session's dot. */
 private val DOT_RING = 1.5.dp
@@ -330,6 +337,3 @@ private val DRAWER_TITLE_HEIGHT = 52.dp
 
 /** Room at the end of the list, so its last row scrolls clear of the pill. */
 private val DRAWER_LIST_BOTTOM = 104.dp
-
-/** How faint a running session's dot gets between pulses. */
-private const val DOT_DIM = 0.25f

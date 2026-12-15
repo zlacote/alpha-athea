@@ -419,8 +419,11 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
     }
 }
 
-/** The screens [MainScreenRoutes] swaps between, by how deep each lies under the chat. */
-private enum class Screen(val depth: Int) { CHAT(0), FAVORITES(1), SETTINGS(1), KEYS(2), GLASS(2) }
+/**
+ * The screens [MainScreenRoutes] swaps between, by how deep each lies under the chat: each deeper
+ * than any it can be opened over (settings over favourites, the glass tuning over the keys).
+ */
+private enum class Screen(val depth: Int) { CHAT(0), FAVORITES(1), SETTINGS(2), KEYS(3), GLASS(4) }
 
 @Composable
 private fun MainScreenContent(viewModel: MainViewModel, state: UiState) {
@@ -451,6 +454,8 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
     val barHeightPx = remember { mutableIntStateOf(0) }
     // The bottom bar as drawn, which the + panel's glass bends along with the chat behind it.
     val barBackdrop = rememberLiquidBackdrop()
+    // The chat as it is, before its soft edges: what they blur.
+    val contentBackdrop = rememberLiquidBackdrop()
     // The transcript is scrolled up from its end: the composer offers a jump back down.
     var jumpAvailable by remember { mutableStateOf(false) }
     // Where the send circle is, and where this screen's box is, both in window coordinates.
@@ -559,6 +564,7 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
             val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
             // The soft edges at the top and the bottom: the same reach past each system bar.
             val topScrimHeight = statusBarTop + Ui.edgeFadeExtent
+            val keyRowDocked = state.workspace.settings.keyRowVisible && state.workspace.search == null
             val bottomEdgeHeight = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + Ui.edgeFadeExtent
             // Outer Box overlays TopBar/scrim above the Column so the menu
             // scrim covers the whole screen (transcript + composer + key row),
@@ -607,6 +613,14 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                         Modifier
                             .fillMaxSize()
                             .liquidBackdrop(composerBackdrop, MaterialTheme.colorScheme.background),
+                    ) {
+                    // The chat and its wallpaper, recorded on their own for the soft edges to blur;
+                    // the edges then lie over them inside what the glass sees, so the composer's
+                    // glass shows them blurred and dark as they are on screen.
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .liquidBackdrop(contentBackdrop, MaterialTheme.colorScheme.background),
                     ) {
                         // Inside the backdrop, so the glass refracts the wallpaper like any content.
                         Wallpaper(
@@ -661,24 +675,31 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                     .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
                             )
                         }
-                        // The top shade and the glow of a running command are part of what the glass
-                        // sees, so a panel over them (the drawer) shows them through it, dimmed as
-                        // it dims the rest; they stay under the top buttons.
+                    }
+                        // The soft edges and the glow of a running command are part of what the glass
+                        // sees, so a panel over them (the drawer, the composer) shows them through it;
+                        // they stay under the top buttons.
                         Box(
                             Modifier
                                 .fillMaxWidth()
                                 .height(topScrimHeight)
                                 .align(Alignment.TopStart)
+                                .edgeBlur(Edge.Top, contentBackdrop)
                                 .edgeDim(Edge.Top),
                         )
-                        // The same darkening at the bottom, from the very bottom, under the composer.
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(bottomEdgeHeight)
-                                .align(Alignment.BottomStart)
-                                .edgeDim(Edge.Bottom),
-                        )
+                        // The same at the bottom, from the very bottom, under the composer. Left out
+                        // where nothing of it could be seen: solid panels (glass off) docked on the key
+                        // row cover all of it.
+                        if (GlassTuning.enabled || !keyRowDocked) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(bottomEdgeHeight)
+                                    .align(Alignment.BottomStart)
+                                    .edgeBlur(Edge.Bottom, contentBackdrop)
+                                    .edgeDim(Edge.Bottom),
+                            )
+                        }
 
                         // The light of a running command comes down from the top edge, over the scrim and
                         // under the top buttons.
@@ -688,24 +709,6 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                     }
-                    // The blur of the soft edges: of what the glass sees, so it sits outside it,
-                    // over the chat and under the top buttons and the composer.
-                    Box(
-                        Modifier
-                            .align(Alignment.TopStart)
-                            .zIndex(0.5f)
-                            .fillMaxWidth()
-                            .height(topScrimHeight)
-                            .edgeBlur(Edge.Top, composerBackdrop),
-                    )
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomStart)
-                            .zIndex(0.5f)
-                            .fillMaxWidth()
-                            .height(bottomEdgeHeight)
-                            .edgeBlur(Edge.Bottom, composerBackdrop),
-                    )
                 }
 
                 // Back to the newest output: in the send button's column, centred on it and the

@@ -265,12 +265,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun newSession() {
         currentRecall()?.reset()
+        keepCaret()
         workspace.newSession()
+        _state.update { it.copy(composerSelection = null) }
     }
 
     fun selectSession(id: Long) {
         currentRecall()?.reset()
+        keepCaret()
         workspace.selectSession(id)
+        // Back where it was in this chat's draft (kept inside it, should the draft be shorter now).
+        _state.update { it.copy(composerSelection = caretBySession[id]) }
+    }
+
+    /** Where the caret was in each chat's draft, so coming back to a chat finds it there. */
+    private val caretBySession = HashMap<Long, TextRange>()
+
+    private fun keepCaret() {
+        val id = _state.value.workspace.currentSessionId ?: return
+        val selection = _state.value.composerSelection
+        if (selection == null) caretBySession.remove(id) else caretBySession[id] = selection
     }
 
     fun requestRename(id: Long) = _state.update { it.copy(renameTargetId = id) }

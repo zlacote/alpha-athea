@@ -14,14 +14,14 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.CompositingStrategy
@@ -246,71 +246,118 @@ private val GAP_BLUR = 24.dp
 enum class Edge { Top, Bottom }
 
 /*
- * The soft edge at the top and bottom of a scrolling place: what is behind it blurs ([edgeBlur],
- * outside what the backdrop records) and darkens ([edgeDim], inside it, so glass sees it), most at
- * the very edge, fading out on a curve with no line where it starts. One set of numbers
- * ([Ui.edgeFadeExtent], [Ui.edgeDimAlpha], [Ui.edgeBlur]) for every such edge.
+ * The soft edge at the top and bottom of a scrolling place: what is behind it blurs ([edgeBlur])
+ * and darkens ([edgeDim]), most at the very edge, fading out on a curve with no line where it
+ * starts. Both draw what lies under them, recorded into a backdrop of its own, and sit inside the
+ * backdrop that glass over them sees, so that glass shows the edge blurred and dark as it is on
+ * screen. One set of numbers ([Ui.edgeFadeExtent], [Ui.edgeDimAlpha], [Ui.edgeBlur]) for every
+ * such edge. Their gradients are dithered: on a dark panel a plain one showed in stripes.
+ *
+ * [reach] is how much of the edge's height it covers now, from the edge out: 1 is all of it. An
+ * edge that comes in as a list leaves its top grows down from the edge, rather than fading in.
  */
 
-/** The darkening of a soft edge, [strength] of the way; for a place recorded into a backdrop. */
-fun Modifier.edgeDim(edge: Edge, strength: () -> Float = { 1f }): Modifier = drawWithCache {
-    val brush = edgeBrush(edge, Ui.edgeDimAlpha)
+/** The darkening of a soft edge. */
+fun Modifier.edgeDim(edge: Edge, reach: () -> Float = { 1f }): Modifier = drawWithCache {
+    val shade = EdgeShade(edge, Ui.edgeDimAlpha, fullFrom = EDGE_FULL_FROM, smoother = false)
     onDrawBehind {
-        val now = strength().coerceIn(0f, 1f)
-        if (now > 0f) drawRect(brush, alpha = now)
+        val length = size.height * reach().coerceIn(0f, 1f)
+        if (length < 1f || size.width <= 0f) return@onDrawBehind
+        val start = if (edge == Edge.Top) 0f else size.height - length
+        drawIntoCanvas { shade.draw(it.nativeCanvas, 0f, size.width, start, length, size.height) }
     }
 }
 
 /**
- * The blur of a soft edge, [strength] of the way: [backdrop] blurred, shown through a mask that is whole at the edge
- * and fades out on the same curve as the darkening. Must sit outside what [backdrop] records.
+ * The blur of a soft edge: [backdrop] blurred, shown through a mask that is whole at the edge and
+ * fades out, over a shorter reach than the darkening and on a gentler curve, so it has no onset
+ * to be seen. It works with glass off too; only before Android 12, with no blur to draw, is it
+ * left out.
  */
 @Composable
-fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?, strength: () -> Float = { 1f }): Modifier {
+fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?, reach: () -> Float = { 1f }): Modifier {
     val blurred = rememberGraphicsLayer()
     val placement = remember { GlassPlacement() }
-    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
         .drawWithCache {
             val radius = Ui.edgeBlur.toPx()
             val margin = radius * 2
             val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
-            // The mask lies over the recorded backdrop, in the margin's frame: whole past the edge,
-            // fading away from it. One layer, masked and then blurred: the mask is soft already, so
-            // blurring it with the picture changes nothing that shows.
-            val mask = edgeBrush(edge, 1f, from = margin, to = margin + size.height)
+            val mask = EdgeShade(edge, 1f, fullFrom = 1f, smoother = true, cut = true)
             if (blurred.renderEffect == null) blurred.renderEffect = steadyBlur(radius).asComposeRenderEffect()
             // Its own buffer, so the mask cuts only the picture under it.
             blurred.compositingStrategy = CompositingStrategy.Offscreen
             onDrawBehind {
-                val now = strength().coerceIn(0f, 1f)
-                if (size.width <= 0f || size.height <= 0f || now <= 0f) return@onDrawBehind
-                blurred.alpha = now
+                val length = size.height * BLUR_REACH * reach().coerceIn(0f, 1f)
+                if (size.width <= 0f || length < 1f) return@onDrawBehind
                 val offset = placement.rootOrigin - backdrop.rootOrigin
+                // The mask lies over the recorded backdrop, in the margin's frame: whole past the
+                // edge, fading away from it, nothing beyond. One layer, masked and then blurred.
+                val start = margin + if (edge == Edge.Top) 0f else size.height - length
                 blurred.record(this, layoutDirection, pixels) {
                     drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
-                    drawRect(mask, blendMode = BlendMode.DstIn)
+                    drawIntoCanvas {
+                        mask.draw(it.nativeCanvas, 0f, pixels.width.toFloat(), start, length, pixels.height.toFloat())
+                    }
                 }
                 clipRect { translate(-margin, -margin) { drawLayer(blurred) } }
             }
         }
 }
 
-/** Black, [peak] strong at [edge], easing to nothing away from it: flat at both ends of the curve. */
-private fun edgeBrush(edge: Edge, peak: Float, from: Float = 0f, to: Float = Float.POSITIVE_INFINITY): Brush {
-    val stops = Array(EDGE_STOPS + 1) { i ->
-        val t = i / EDGE_STOPS.toFloat()
-        // Full in the part nearest the edge, then easing out over the rest: it is felt well away
-        // from the edge, with no line where it starts.
-        val toward = ((if (edge == Edge.Top) 1f - t else t) / EDGE_FULL_FROM).coerceAtMost(1f)
-        val eased = toward * toward * (3f - 2f * toward)
-        t to Color.Black.copy(alpha = peak * eased)
+/**
+ * A dithered black gradient, [peak] strong at [edge] and easing to nothing over the length it is
+ * drawn with: whole over the part nearest the edge, then easing out over the last [fullFrom] of
+ * it. [smoother] eases with a flatter start and end. As a [cut], it keeps what is under it where
+ * it is strong and removes it where it is not.
+ */
+private class EdgeShade(edge: Edge, peak: Float, fullFrom: Float, smoother: Boolean, cut: Boolean = false) {
+    private val matrix = android.graphics.Matrix()
+    private val shader: android.graphics.LinearGradient
+    private val paint = android.graphics.Paint()
+
+    init {
+        val colors = IntArray(EDGE_STOPS + 1)
+        val positions = FloatArray(EDGE_STOPS + 1)
+        for (i in 0..EDGE_STOPS) {
+            val t = i / EDGE_STOPS.toFloat()
+            val toward = ((if (edge == Edge.Top) 1f - t else t) / fullFrom).coerceIn(0f, 1f)
+            val eased = if (smoother) {
+                toward * toward * toward * (toward * (toward * 6f - 15f) + 10f)
+            } else {
+                toward * toward * (3f - 2f * toward)
+            }
+            colors[i] = android.graphics.Color.argb((peak * eased * 255f).roundToInt(), 0, 0, 0)
+            positions[i] = t
+        }
+        shader = android.graphics.LinearGradient(0f, 0f, 0f, 1f, colors, positions, android.graphics.Shader.TileMode.CLAMP)
+        paint.shader = shader
+        paint.isDither = true
+        if (cut) paint.blendMode = android.graphics.BlendMode.DST_IN
     }
-    return Brush.verticalGradient(*stops, startY = from, endY = to)
+
+    /**
+     * Draws it [length] long from [start], down the canvas; as a cut, over the whole of it to
+     * [bottom], so that nothing past the gradient is kept.
+     */
+    fun draw(canvas: android.graphics.Canvas, left: Float, right: Float, start: Float, length: Float, bottom: Float) {
+        matrix.setScale(1f, length)
+        matrix.postTranslate(0f, start)
+        shader.setLocalMatrix(matrix)
+        if (paint.blendMode == android.graphics.BlendMode.DST_IN) {
+            canvas.drawRect(left, 0f, right, bottom, paint)
+        } else {
+            canvas.drawRect(left, start, right, start + length, paint)
+        }
+    }
 }
 
-private const val EDGE_STOPS = 16
+private const val EDGE_STOPS = 32
 
-/** Over what share of its reach, from the far end, a soft edge grows to whole; nearer the edge it stays whole. */
+/** Over what share of its reach, from the far end, the darkening grows to whole; nearer the edge it stays whole. */
 private const val EDGE_FULL_FROM = 0.8f
+
+/** How much of an edge's height its blur covers: less than the darkening, which carries the fade on past it. */
+private const val BLUR_REACH = 0.7f

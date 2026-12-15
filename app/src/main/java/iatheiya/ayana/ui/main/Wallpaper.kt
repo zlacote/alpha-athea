@@ -63,14 +63,22 @@ fun Wallpaper(file: File, version: Long, dimPct: Int, blurDp: Int = 0, modifier:
     // stays up, so a slider dragged never flickers to sharp.
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     val blurPx = with(LocalDensity.current) { blurDp.dp.toPx() }
-    val blurred by produceState<ImageBitmap?>(null, bitmap, blurPx, boxSize) {
-        value = if (blurPx <= 0f || boxSize == IntSize.Zero) {
-            null
-        } else {
+    // The last blur made is kept too: the chat built again (back from settings) shows it blurred
+    // from its first frame, not sharp until the blur is made anew.
+    val blurred by produceState(BlurCache.find(bitmap, blurPx), bitmap, blurPx, boxSize) {
+        if (blurPx <= 0f) {
+            value = null
+        } else if (boxSize != IntSize.Zero) {
+            BlurCache.find(bitmap, blurPx, boxSize)?.let {
+                value = it
+                return@produceState
+            }
             // The picture is cropped to fill the box: its blur, in its own pixels, is the blur on
             // screen divided by how much it is enlarged.
             val enlarged = maxOf(boxSize.width / bitmap.width.toFloat(), boxSize.height / bitmap.height.toFloat())
-            withContext(Dispatchers.Default) { blurredWallpaper(bitmap, blurPx / enlarged, enlarged) }
+            val made = withContext(Dispatchers.Default) { blurredWallpaper(bitmap, blurPx / enlarged, enlarged) }
+            if (made != null) BlurCache.keep(bitmap, blurPx, boxSize, made)
+            value = made
         }
     }
     Box(
@@ -94,6 +102,21 @@ fun Wallpaper(file: File, version: Long, dimPct: Int, blurDp: Int = 0, modifier:
 }
 
 private const val WALLPAPER_FADE_MS = 260
+
+/** The last blurred wallpaper made, with what it was made from. */
+private object BlurCache {
+    private class Entry(val source: ImageBitmap, val blurPx: Float, val box: IntSize, val image: ImageBitmap)
+
+    @Volatile private var entry: Entry? = null
+
+    /** The kept blur of [source] at [blurPx]; for [box] only, when one is given. */
+    fun find(source: ImageBitmap, blurPx: Float, box: IntSize? = null): ImageBitmap? =
+        entry?.takeIf { it.source === source && it.blurPx == blurPx && (box == null || it.box == box) }?.image
+
+    fun keep(source: ImageBitmap, blurPx: Float, box: IntSize, image: ImageBitmap) {
+        entry = Entry(source, blurPx, box, image)
+    }
+}
 
 /**
  * The decoded wallpaper, kept for the life of the app: a screen opened again, or the app brought

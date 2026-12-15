@@ -39,10 +39,11 @@ import androidx.compose.ui.Modifier
 /**
  * Swaps whole screens (settings and their rooms, favourites, the chat) with a short move from the
  * right, as the arrows on the rows that open them point: the screen going deeper comes in a short
- * way from the right while the one it covers leaves a short way to the left, both fading; back runs
- * the other way. A short step, not a slide across the whole width.
+ * way from the right while the one it covers leaves a short way to the left, both fading. Back,
+ * by gesture or by a button, slides the screen away to the right, over the one it was opened over.
  *
- * [depth] orders the screens: a target deeper than the current one is a step in.
+ * [depth] orders the screens: a target deeper than the current one is a step in, a shallower one a
+ * step back. No two screens one can be opened over the other may share a depth.
  *
  * With [back], the screen that back leads to, the back gesture is followed as it is made: the
  * screen slides away under the finger and the one it was opened over comes in behind it from the
@@ -98,19 +99,28 @@ internal fun <T> ScreenSwap(
     }
     rememberTransition(state, label = "screen").AnimatedContent(
         modifier = modifier.fillMaxSize(),
+        // Which way a swap goes is decided by the two screens alone, never by whether a gesture
+        // happens to be under way as the swap is set up: decided that way, a gesture begun, taken
+        // back and begun again could find the screens set up for a step in, and the one behind
+        // came out from the wrong side under a screen gone dark.
         transitionSpec = {
-            if (gesture != null) backSlide() else sidewaysSwap(forward = depth(targetState) >= depth(initialState))
+            if (depth(targetState) < depth(initialState)) {
+                backSlide(followsFinger = gesture != null)
+            } else {
+                sidewaysSwap()
+            }
         },
     ) { shown ->
+        val moving = state.currentState != state.targetState
+        val stepBack = moving && depth(state.targetState) < depth(state.currentState)
         // The screen being left covers the one coming in behind it: a screen's own background is
         // see-through between its cards, and without this the screen behind showed through the
         // gaps while the one in front kept only its buttons.
-        val following = gesture != null
-        val leaving = following && shown != back
+        val leaving = stepBack && shown == state.currentState
         // The screen coming out from under is darkened by a shade drawn over it, not faded: a
         // whole screen of glass made see-through is drawn twice over every frame, and the chat
         // coming back stuttered for it.
-        val under = following && shown == back
+        val under = stepBack && shown == state.targetState
         Box(
             Modifier
                 .fillMaxSize()
@@ -153,12 +163,13 @@ private class BackGesture
 /**
  * The screen being left slides the whole width to the right, from whichever edge the gesture
  * starts, as a phone's own settings do; the screen back comes in behind it from the left, from a
- * quarter of the width away, so the two move as layers rather than as one strip. Linear, so the
- * screen follows the gesture's progress.
+ * quarter of the width away, so the two move as layers rather than as one strip. The same for
+ * back by a button; linear while a gesture is followed, so the screen keeps to the finger.
  */
-private fun backSlide(): ContentTransform {
-    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> width }
-    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = LinearEasing)) { width -> -width / UNDER_SHIFT_SHARE }
+private fun backSlide(followsFinger: Boolean): ContentTransform {
+    val easing = if (followsFinger) LinearEasing else FastOutSlowInEasing
+    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = easing)) { width -> width }
+    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = easing)) { width -> -width / UNDER_SHIFT_SHARE }
     // The screen being left stays above the one coming in behind it.
     return ContentTransform(enter, exit, targetContentZIndex = -1f, sizeTransform = SizeTransform(clip = false))
 }
@@ -168,8 +179,9 @@ private const val UNDER_SHIFT_SHARE = 4
 /** How dark the screen behind starts. */
 private const val UNDER_SHADE = 0.3f
 
-private fun sidewaysSwap(forward: Boolean): ContentTransform {
-    val side = if (forward) 1 else -1
+/** A step in: the screen going deeper comes a short way in from the right, over the one it covers. */
+private fun sidewaysSwap(): ContentTransform {
+    val side = 1
     val enter = fadeIn(tween(SWAP_IN_MS, delayMillis = SWAP_IN_DELAY_MS, easing = LinearOutSlowInEasing)) +
         slideInHorizontally(tween(SCREEN_SWAP_MS, easing = FastOutSlowInEasing)) { width -> side * width / SLIDE_SHARE }
     val exit = fadeOut(tween(SWAP_OUT_MS, easing = FastOutSlowInEasing)) +
