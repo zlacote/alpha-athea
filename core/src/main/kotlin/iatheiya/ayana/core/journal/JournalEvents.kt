@@ -47,6 +47,14 @@ sealed class JournalEvent {
      * The user cleared the screen. Replay drops everything shown before it; the earlier
      * events stay in the journal.
      */
+    /**
+     * The answer to the last command ended, as the shell reported. Shows nothing: it marks where the
+     * history can be cut into stretches without parting an answer from its command.
+     */
+    @Serializable
+    @SerialName("end")
+    object AnswerEnded : JournalEvent()
+
     @Serializable
     @SerialName("clr")
     data class ScreenCleared(

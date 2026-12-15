@@ -12,6 +12,7 @@ import iatheiya.ayana.data.FavoritesIndex
 import iatheiya.ayana.data.KeysIndex
 import iatheiya.ayana.data.SessionMeta
 import iatheiya.ayana.data.SessionsIndex
+import iatheiya.ayana.parse.StreamEvent
 import iatheiya.ayana.parse.StreamParser
 import iatheiya.ayana.parse.applyTo
 import iatheiya.ayana.screen.FullScreenRouter
@@ -400,7 +401,13 @@ class Workspace(
         if (wasFullScreen != isFullScreen) AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
         if (chat.isNotEmpty()) {
             pipe.journal.append(JournalEvent.OutputArrived(chat))
-            for (event in pipe.parser.feed(chat)) event.applyTo(pipe.builder)
+            var ended = false
+            for (event in pipe.parser.feed(chat)) {
+                event.applyTo(pipe.builder)
+                if (event is StreamEvent.CommandEnd) ended = true
+            }
+            // Where the history may be cut later, without parting an answer from its command.
+            if (ended) pipe.journal.append(JournalEvent.AnswerEnded)
         }
         if (shellExited) {
             pipe.builder.applyCommandEnd(null)
@@ -938,7 +945,7 @@ class Workspace(
         val pipe = pipes[id] ?: return
         val meta = metas[id] ?: return
         val rawStream = _state.value.settings.rawStream
-        val snapshot = pipe.builder.snapshot(displayRaw = rawStream)
+        val snapshot = pipe.builder.snapshot()
         val view = SessionView(
             id = meta.id,
             name = meta.name,
@@ -946,7 +953,6 @@ class Workspace(
             rawStream = rawStream,
             blocks = snapshot.blocks,
             running = snapshot.running,
-            rawText = snapshot.rawText,
             fullScreen = pipe.router?.screen?.takeIf { it.altActive }?.snapshot(),
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
             loaded = pipe.loaded,

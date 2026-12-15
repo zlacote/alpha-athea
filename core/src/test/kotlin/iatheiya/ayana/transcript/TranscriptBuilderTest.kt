@@ -31,7 +31,7 @@ class TranscriptBuilderTest {
             ),
         )
 
-        val blocks = builder.snapshot(displayRaw = false).blocks.map { it.block }
+        val blocks = builder.snapshot().blocks.map { it.block }
         assertEquals(3, blocks.size)
         assertEquals(1, (blocks[1] as OutputBlock).exitCode)
         assertTrue(blocks[2] is CommandBlock)
@@ -47,7 +47,7 @@ class TranscriptBuilderTest {
             ),
         )
 
-        val snapshot = builder.snapshot(displayRaw = false)
+        val snapshot = builder.snapshot()
         assertEquals(2, snapshot.blocks.size)
         assertFalse(snapshot.running)
 
@@ -74,7 +74,7 @@ class TranscriptBuilderTest {
             ),
         )
 
-        val snapshot = builder.snapshot(displayRaw = false)
+        val snapshot = builder.snapshot()
         val firstOutput = snapshot.blocks[1].block as OutputBlock
         // No OSC 133;D ever arrived, so the honest state is "still running":
         // force-closing it here is what used to drop the real exit code of
@@ -92,11 +92,11 @@ class TranscriptBuilderTest {
         builder.out("first\n")
         builder.applyCommandEnd(0)
 
-        var snapshot = builder.snapshot(false)
+        var snapshot = builder.snapshot()
         assertFalse(snapshot.blocks[1].collapsed) // newest → expanded
 
         builder.applyCommandSubmitted(2, "b")
-        snapshot = builder.snapshot(false)
+        snapshot = builder.snapshot()
         assertTrue(snapshot.blocks[1].collapsed) // older → auto-collapsed
     }
 
@@ -106,15 +106,15 @@ class TranscriptBuilderTest {
         val longCommand = (1..5).joinToString("\n") { "line$it" }
         builder.applyCommandSubmitted(1, longCommand)
 
-        var view = builder.snapshot(false).blocks.first()
+        var view = builder.snapshot().blocks.first()
         assertTrue(view.collapsed) // folded by default
 
         builder.toggleExpanded(view.block.id)
-        view = builder.snapshot(false).blocks.first()
+        view = builder.snapshot().blocks.first()
         assertFalse(view.collapsed)
 
         builder.toggleExpanded(view.block.id)
-        view = builder.snapshot(false).blocks.first()
+        view = builder.snapshot().blocks.first()
         assertTrue(view.collapsed)
     }
 
@@ -126,10 +126,10 @@ class TranscriptBuilderTest {
         builder.applyCommandEnd(0)
         builder.applyCommandSubmitted(2, "b")
 
-        assertTrue(builder.snapshot(false).blocks[1].collapsed)
+        assertTrue(builder.snapshot().blocks[1].collapsed)
 
         builder.reveal("out-1")
-        val view = builder.snapshot(false).blocks[1]
+        val view = builder.snapshot().blocks[1]
         assertFalse(view.collapsed)
     }
 
@@ -146,7 +146,7 @@ class TranscriptBuilderTest {
         builder.applyCommandEnd(0)
         builder.out("file-a\n")
 
-        val blocks = builder.snapshot(false).blocks.map { it.block }
+        val blocks = builder.snapshot().blocks.map { it.block }
         assertEquals(4, blocks.size)
         assertEquals("cmd-1", blocks[0].id)
         assertEquals("out-1", blocks[1].id)
@@ -174,7 +174,7 @@ class TranscriptBuilderTest {
         builder.applyOutput(chunk)
         builder.applyOutput(chunk) // 1.4M chars, over MAX_RUNNING_CHARS
 
-        val block = builder.snapshot(false).blocks.last().block as OutputBlock
+        val block = builder.snapshot().blocks.last().block as OutputBlock
         assertTrue(block.running)
         assertTrue(
             "trimming the running buffer must not drop colour spans",
@@ -184,24 +184,12 @@ class TranscriptBuilderTest {
     }
 
     @Test
-    fun `raw projection respects the render cap`() {
-        val builder = TranscriptBuilder()
-        builder.applyCommandSubmitted(1, "big")
-        repeat(15) { builder.out("A".repeat(100_000)) }
-
-        val rawText = builder.snapshot(displayRaw = true).rawText
-        assertTrue(rawText.length <= TranscriptBuilder.RAW_RENDER_CAP)
-        assertTrue(rawText.isNotEmpty())
-        assertEquals("", builder.snapshot(displayRaw = false).rawText)
-    }
-
-    @Test
     fun `blank stray output never creates a ghost block`() {
         val builder = TranscriptBuilder()
         builder.out("\n")
         builder.out("   \n")
 
-        val snapshot = builder.snapshot(false)
+        val snapshot = builder.snapshot()
         assertTrue(snapshot.blocks.isEmpty())
         assertFalse(snapshot.running)
     }
@@ -221,8 +209,8 @@ class TranscriptBuilderTest {
         val replayed = TranscriptBuilder.replay(events)
 
         assertEquals(
-            live.snapshot(true).copy(rawText = ""),
-            replayed.snapshot(true).copy(rawText = ""),
+            live.snapshot(),
+            replayed.snapshot(),
         )
     }
 }

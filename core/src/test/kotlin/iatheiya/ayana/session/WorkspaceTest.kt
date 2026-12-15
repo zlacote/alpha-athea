@@ -247,7 +247,7 @@ class WorkspaceTest {
     @Test
     fun `a long chat opens with its last stretch and reads the rest upward`() = runTest {
         val storage = AyanaStorage(tmp.root)
-        val first = workspace(storage)
+        val first = workspace(storage, markless = true)
         repeat(100) { n ->
             first.updateDraft("echo $n")
             first.sendDraft()
@@ -255,7 +255,7 @@ class WorkspaceTest {
         first.persistTransientState()
         first.close()
 
-        val ws = workspace(storage)
+        val ws = workspace(storage, markless = true)
         val opened = ws.state.value.sessions.single()
         assertEquals(40, opened.blocks.size)
         assertEquals("echo 60", (opened.blocks.first().block as CommandBlock).text)
@@ -281,7 +281,7 @@ class WorkspaceTest {
     @Test
     fun `the search can read the whole chat first`() = runTest {
         val storage = AyanaStorage(tmp.root)
-        val first = workspace(storage)
+        val first = workspace(storage, markless = true)
         first.updateDraft("needle")
         first.sendDraft()
         repeat(60) { n ->
@@ -292,7 +292,7 @@ class WorkspaceTest {
         first.persistTransientState()
         first.close()
 
-        val ws = workspace(storage)
+        val ws = workspace(storage, markless = true)
         assertTrue(ws.state.value.sessions.single().hasEarlier)
         ws.enterSearch()
         ws.setSearchQuery("needle")
@@ -303,9 +303,44 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `nothing above a clear is read back`() = runTest {
+    fun `a command typed while another runs stays below all of that answer after a restart`() = runTest {
         val storage = AyanaStorage(tmp.root)
         val first = workspace(storage)
+        val shell = started.single()
+        repeat(45) { n ->
+            first.updateDraft("echo $n")
+            first.sendDraft()
+            shell.printOutput("\u001B]133;D;0\u0007")
+            runCurrent()
+        }
+        // A long command, a second one typed while it runs, then the rest of the first answer.
+        first.updateDraft("slow")
+        first.sendDraft()
+        shell.printOutput("part one\n")
+        runCurrent()
+        repeat(45) { n ->
+            first.updateDraft("ahead $n")
+            first.sendDraft()
+        }
+        shell.printOutput("part two\n")
+        runCurrent()
+        advanceTimeBy(200)
+        first.persistTransientState()
+        first.close()
+
+        val ws = workspace(storage)
+        ws.loadEarlier()
+        runCurrent()
+        val blocks = ws.state.value.sessions.single().blocks.map { it.block }
+        val slow = blocks.indexOfFirst { it is CommandBlock && it.text == "slow" }
+        val answer = blocks[slow + 1] as OutputBlock
+        assertTrue(answer.text.contains("part one") && answer.text.contains("part two"))
+    }
+
+    @Test
+    fun `nothing above a clear is read back`() = runTest {
+        val storage = AyanaStorage(tmp.root)
+        val first = workspace(storage, markless = true)
         repeat(50) { n ->
             first.updateDraft("echo $n")
             first.sendDraft()
@@ -316,7 +351,7 @@ class WorkspaceTest {
         first.persistTransientState()
         first.close()
 
-        val ws = workspace(storage)
+        val ws = workspace(storage, markless = true)
         val session = ws.state.value.sessions.single()
         assertEquals(listOf("after"), session.blocks.map { (it.block as CommandBlock).text })
         assertTrue(!session.hasEarlier)

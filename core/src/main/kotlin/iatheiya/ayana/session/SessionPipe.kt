@@ -52,11 +52,23 @@ internal class SessionPipe(
         ): SessionPipe {
             var floor = 0L
             val starts = ArrayList<Long>()
+            // Whether the answer to the command before had ended. A command typed while the one
+            // before still ran is no place to cut: the rest of that answer comes after it, and
+            // belongs above it. Such a command stays in the stretch with the one before.
+            // Journals written before answers' ends were marked are cut at every command.
+            var settled = true
+            var marked = false
             journal.skim { mark ->
                 when (val event = mark.event) {
                     is JournalEvent.CommandSubmitted -> {
                         onCommand(event)
-                        starts += mark.start
+                        if (settled || !marked) starts += mark.start
+                        settled = false
+                    }
+                    is JournalEvent.CommandFinished -> settled = true
+                    is JournalEvent.AnswerEnded -> {
+                        settled = true
+                        marked = true
                     }
                     // Nothing before a clear is ever shown again.
                     is JournalEvent.ScreenCleared -> {

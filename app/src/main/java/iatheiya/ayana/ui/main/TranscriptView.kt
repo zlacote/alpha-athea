@@ -217,23 +217,14 @@ fun TranscriptView(
             if (!session.loaded) return@BoxWithConstraints
 
             // An empty chat greets the same way in either view.
-            if (session.blocks.isEmpty() && session.rawText.isBlank()) {
+            if (session.blocks.isEmpty()) {
                 EmptyGreeting(animated = greetingAnimated, modifier = Modifier.align(Alignment.Center))
                 return@BoxWithConstraints
             }
 
-            if (session.rawStream) {
-                // Cap raw view rendering: the full text lives in the journal.
-                val rawCapped = session.rawText.takeLast(10_000)
-                RawStreamView(
-                    text = rawCapped,
-                    query = search?.query,
-                    topPadding = contentTopPadding + Ui.contentPaddingV,
-                    bottomPadding = contentBottomPadding,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                return@BoxWithConstraints
-            }
+            // The raw stream is the same blocks as the chat, shown as one plain text: every answer
+            // open and in pieces, no bubbles, no footers. So it loads, scrolls and searches the same way.
+            val raw = session.rawStream
 
             val memory = LocalTranscriptMemory.current ?: remember { TranscriptMemory() }
             val listState = rememberLazyListState()
@@ -258,12 +249,12 @@ fun TranscriptView(
             // Each block's pieces, kept while the block is the same: a refresh while a command runs
             // cuts up only the block that grew, not every long block in the chat again.
             val pieceCache = remember { java.util.concurrent.ConcurrentHashMap<String, CutBlock>() }
-            LaunchedEffect(views, viewportChunkSize, virtualizeLargeOutput) {
+            LaunchedEffect(views, viewportChunkSize, virtualizeLargeOutput, raw) {
                 val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     val list = mutableListOf<DisplayItem>()
                     for (view in views) {
                         val block = view.block
-                        if (block is OutputBlock && !view.collapsed && !virtualizeLargeOutput) {
+                        if (block is OutputBlock && (raw || (!view.collapsed && !virtualizeLargeOutput))) {
                             val cut = pieceCache[block.id]
                                 ?.takeIf { it.styled === block.styled && it.exitCode == block.exitCode && it.size == viewportChunkSize }
                                 ?: CutBlock(block.styled, block.exitCode, viewportChunkSize, cutIntoPieces(block, viewportChunkSize))
@@ -476,7 +467,9 @@ fun TranscriptView(
                     items(listItems, key = ::listKeyOf) { item ->
                         Box(Modifier.flyingItem(flight, listKeyOf(item))) {
                             when (item) {
-                                is DisplayItem.Block -> {
+                                is DisplayItem.Block -> if (raw) {
+                                    RawText(item.view.block.searchText(), search?.query)
+                                } else {
                                     val view = item.view
                                     when (val block = view.block) {
                                         is CommandBlock -> CommandBubble(
@@ -524,7 +517,7 @@ fun TranscriptView(
                                             )
                                             .padding(horizontal = Ui.outputPaddingH, vertical = if (item.isFirst) Ui.headerPaddingV else 0.dp)
                                     ) {
-                                        if (item.isFirst && item.exitCode != null && item.exitCode != 0) {
+                                        if (!raw && item.isFirst && item.exitCode != null && item.exitCode != 0) {
                                             Text(
                                                 text = stringResource(R.string.exit_code, item.exitCode),
                                                 color = MaterialTheme.colorScheme.error,
@@ -548,7 +541,7 @@ fun TranscriptView(
                                                     .bringIntoViewRequester(reveal.requester),
                                             )
                                         }
-                                        if (item.isLast) {
+                                        if (!raw && item.isLast) {
                                             OutputFooter(
                                                 expandable = true,
                                                 collapsed = false,
@@ -597,33 +590,16 @@ internal fun ClearableSelection(content: @Composable () -> Unit) {
     key(LocalSelectionEpoch.current) { SelectionContainer(content = content) }
 }
 
+/** One block of the raw stream: its text as the shell put it, with nothing around it. */
 @Composable
-internal fun RawStreamView(
-    text: String,
-    query: String?,
-    topPadding: Dp,
-    bottomPadding: Dp,
-    modifier: Modifier = Modifier,
-) {
-    val scroll = rememberScrollState()
-    // Follows the end only while the reader is there: once they scroll up, neither new text nor
-    // the keyboard opening or closing pulls them back down.
-    var following by remember { mutableStateOf(true) }
-    val endSlop = with(LocalDensity.current) { RAW_END_SLOP.roundToPx() }
-    LaunchedEffect(scroll) {
-        snapshotFlow { scroll.isScrollInProgress }.collect { moving ->
-            if (!moving) following = scroll.value >= scroll.maxValue - endSlop
-        }
-    }
-    LaunchedEffect(text.length, scroll.maxValue) { if (following) scroll.scrollTo(scroll.maxValue) }
+private fun RawText(text: String, query: String?) {
+    if (text.isEmpty()) return
     ClearableSelection {
         Text(
-            text = AnnotatedString(text.ifEmpty { " " }).withSearchHighlights(query),
+            text = remember(text, query) { AnnotatedString(text).withSearchHighlights(query) },
             style = codeStyle(),
             color = MaterialTheme.colorScheme.onBackground,
-            modifier = modifier
-                .verticalScroll(scroll)
-                .padding(start = Ui.outputPaddingH, end = Ui.outputPaddingH, top = topPadding, bottom = bottomPadding),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Ui.outputPaddingH),
         )
     }
 }
@@ -665,8 +641,6 @@ internal fun Modifier.fadeOutBottom(height: Dp): Modifier =
             )
         }
 
-/** How close to the end of the raw stream still counts as being at the end. */
-internal val RAW_END_SLOP = 24.dp
 
 /** How strongly a held message is washed with its own ink. */
 internal const val BUBBLE_PRESS_ALPHA = 0.18f

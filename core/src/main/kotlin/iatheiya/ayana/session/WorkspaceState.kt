@@ -15,7 +15,6 @@ data class SessionView(
     val rawStream: Boolean,
     val blocks: List<BlockView>,
     val running: Boolean,
-    val rawText: String,
     /** The screen of a full-screen program while it runs; null otherwise. */
     val fullScreen: ScreenSnapshot? = null,
     /** The shell's working directory with the home folder shown as `~`; null until reported. */

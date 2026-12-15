@@ -113,7 +113,7 @@ class SessionJournal(private val file: File) {
     }
 
     /**
-     * Goes over the saved events without reading any output: each command and each clear is handed
+     * Goes over the saved events without reading any output: each command, end and clear is handed
      * to [consumer] with where its record starts and ends in the file. Output records, nearly all of
      * a long history, are skipped over unread, so this costs little even for a huge journal.
      * A journal still in the old text format reports everything at the start of the file, so it is
@@ -149,6 +149,19 @@ class SessionJournal(private val file: File) {
                                     val text = readBytes(p, p.readInt())
                                     consumer(JournalMark(at, end, JournalEvent.CommandSubmitted(seq, text.decodeToString(), timestampMs)))
                                 }
+                            }
+
+                            TAG_FIN -> {
+                                val payload = readBytes(input, len)
+                                DataInputStream(ByteArrayInputStream(payload)).use { p ->
+                                    val code = if (p.readBoolean()) p.readInt() else null
+                                    consumer(JournalMark(at, end, JournalEvent.CommandFinished(code)))
+                                }
+                            }
+
+                            TAG_ANSWER_END -> {
+                                skipBytes(input, len.toLong())
+                                consumer(JournalMark(at, end, JournalEvent.AnswerEnded))
                             }
 
                             TAG_CLEAR -> {
@@ -316,6 +329,11 @@ class SessionJournal(private val file: File) {
                 out.write(event.bytes)
             }
 
+            is JournalEvent.AnswerEnded -> {
+                out.writeByte(TAG_ANSWER_END)
+                out.writeInt(0)
+            }
+
             is JournalEvent.ScreenCleared -> {
                 out.writeByte(TAG_CLEAR)
                 out.writeInt(8)
@@ -370,6 +388,8 @@ class SessionJournal(private val file: File) {
                         events(JournalEvent.CommandFinished(code))
                     }
 
+                    TAG_ANSWER_END -> events(JournalEvent.AnswerEnded)
+
                     TAG_CLEAR -> DataInputStream(ByteArrayInputStream(payload)).use { p ->
                         events(JournalEvent.ScreenCleared(p.readLong()))
                     }
@@ -394,6 +414,7 @@ class SessionJournal(private val file: File) {
         const val TAG_OUT = 2
         const val TAG_FIN = 3
         const val TAG_CLEAR = 4
+        const val TAG_ANSWER_END = 5
     }
 }
 

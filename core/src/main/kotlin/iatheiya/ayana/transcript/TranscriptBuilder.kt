@@ -21,12 +21,11 @@ data class BlockView(
 data class TranscriptSnapshot(
     val blocks: List<BlockView>,
     val running: Boolean,
-    val rawText: String,
 )
 
 /**
- * Builds the block projection and the raw-stream projection from journal
- * events. Pure Kotlin and deterministic: replaying the same events always
+ * Builds the transcript's blocks from journal events. The raw stream is the same blocks shown
+ * as plain text, so both views share one representation (and one way of loading history). Pure Kotlin and deterministic: replaying the same events always
  * produces the same transcript, which is how sessions survive restarts.
  *
  * Collapse rules (the manual override always wins):
@@ -35,7 +34,6 @@ data class TranscriptSnapshot(
  *    older outputs auto-collapse when the next command is submitted.
  */
 class TranscriptBuilder(
-    private val rawCapChars: Int = DEFAULT_RAW_CAP,
     previewLines: Int = PREVIEW_LINES,
     /** Set apart the answers of an earlier piece of history, read later, from those already shown. */
     private val outputIdTag: String = "",
@@ -50,10 +48,6 @@ class TranscriptBuilder(
     private var runningDropped = 0L
     private var outputCounter = 0
 
-    // Raw projection kept as chunks: trimming drops whole head chunks in
-    // O(1) instead of copying the surviving megabyte on every overflow.
-    private val rawChunks = ArrayDeque<String>()
-    private var rawSize = 0
 
     /** Lines shown in a collapsed command bubble; live-tunable in settings. */
     var previewLines: Int = previewLines
@@ -82,7 +76,6 @@ class TranscriptBuilder(
             expandedOverrides.keys.removeIf { it.startsWith("out-") }
         }
         blocks.add(CommandBlock(id = cmdId(seq), text = text))
-        appendRaw("$text\n")
     }
 
     fun applyOutput(styled: StyledText) {
@@ -101,7 +94,6 @@ class TranscriptBuilder(
             runningText.append(styled)
             trimRunningText()
         }
-        appendRaw(text)
     }
 
     /** Takes back the last [count] characters of the running output, which is redrawing a line. */
@@ -109,23 +101,6 @@ class TranscriptBuilder(
         if (runningOutputId == null) return
         val taken = minOf(count, runningText.length)
         repeat(taken) { runningText.removeLast() }
-        dropRawTail(taken)
-    }
-
-    private fun dropRawTail(count: Int) {
-        var left = count
-        while (left > 0 && rawChunks.isNotEmpty()) {
-            val last = rawChunks.removeLast()
-            rawSize -= last.length
-            if (last.length > left) {
-                val kept = last.substring(0, last.length - left)
-                rawChunks.addLast(kept)
-                rawSize += kept.length
-                left = 0
-            } else {
-                left -= last.length
-            }
-        }
     }
 
     fun applyCommandEnd(exitCode: Int?) {
@@ -139,8 +114,6 @@ class TranscriptBuilder(
     fun applyScreenCleared() {
         blocks.clear()
         expandedOverrides.clear()
-        rawChunks.clear()
-        rawSize = 0
         runningOutputId = null
         runningOutputIndex = -1
         runningText.clear()
@@ -187,7 +160,7 @@ class TranscriptBuilder(
 
     // ------------------------------------------------------------- snapshot
 
-    fun snapshot(displayRaw: Boolean): TranscriptSnapshot {
+    fun snapshot(): TranscriptSnapshot {
         val expandedOutput = expandedOutputId()
         val views = ArrayList<BlockView>(blocks.size)
         for (block in blocks) {
@@ -201,7 +174,6 @@ class TranscriptBuilder(
         return TranscriptSnapshot(
             blocks = views,
             running = runningOutputId != null,
-            rawText = if (displayRaw) rawTail(RAW_RENDER_CAP) else "",
         )
     }
 
@@ -280,37 +252,7 @@ class TranscriptBuilder(
         return if (lastOutputIndex > lastCommandIndex) blocks[lastOutputIndex].id else null
     }
 
-    private fun appendRaw(text: String) {
-        rawChunks.addLast(text)
-        rawSize += text.length
-        if (rawSize > rawCapChars + RAW_TRIM_SLACK) {
-            // Drop head chunks only while the remainder still stays above
-            // the cap: the buffer lands in [cap, cap + chunk) after a trim.
-            while (rawChunks.size > 1 && rawSize - rawChunks.first().length >= rawCapChars) {
-                rawSize -= rawChunks.removeFirst().length
-            }
-        }
-    }
-
-    /** The last [maxChars] characters of the raw projection, read from the newest chunks backwards. */
-    private fun rawTail(maxChars: Int): String {
-        val picked = ArrayList<String>()
-        var budget = maxChars
-        for (i in rawChunks.indices.reversed()) {
-            val chunk = rawChunks[i]
-            if (chunk.length >= budget) {
-                picked.add(chunk.takeLast(budget))
-                break
-            }
-            picked.add(chunk)
-            budget -= chunk.length
-        }
-        return picked.asReversed().joinToString("")
-    }
-
     companion object {
-        const val DEFAULT_RAW_CAP = 1 shl 20
-        private const val RAW_TRIM_SLACK = 1 shl 16
         private const val RUNNING_TRIM_SLACK = 64 * 1024
 
         /** Chars shown in the UI while a command is streaming. */
@@ -318,9 +260,6 @@ class TranscriptBuilder(
 
         /** How far the start of a running output's window moves at once. */
         const val STREAM_RENDER_STEP = 50_000L
-
-        /** Max chars rendered in raw view / finished block UI. */
-        const val RAW_RENDER_CAP = 50_000
 
         /** Cap for the in-memory running buffer, to avoid OOM on huge streams. */
         const val MAX_RUNNING_CHARS = 1_200_000
@@ -334,10 +273,9 @@ class TranscriptBuilder(
          */
         fun replay(
             events: Iterable<JournalEvent>,
-            rawCapChars: Int = DEFAULT_RAW_CAP,
             previewLines: Int = PREVIEW_LINES,
         ): TranscriptBuilder {
-            val replay = Replay(rawCapChars, previewLines)
+            val replay = Replay(previewLines)
             events.forEach(replay::accept)
             return replay.builder
         }
@@ -345,11 +283,10 @@ class TranscriptBuilder(
 
     /** Rebuilds a transcript from saved events handed over one at a time, as they are read from disk. */
     class Replay(
-        rawCapChars: Int = DEFAULT_RAW_CAP,
         previewLines: Int = PREVIEW_LINES,
         outputIdTag: String = "",
     ) {
-        val builder = TranscriptBuilder(rawCapChars, previewLines, outputIdTag)
+        val builder = TranscriptBuilder(previewLines, outputIdTag)
         private val parser = StreamParser()
 
         fun accept(event: JournalEvent) {
@@ -371,6 +308,9 @@ class TranscriptBuilder(
                     builder.applyCommandEnd(event.exitCode)
 
                 is JournalEvent.ScreenCleared -> builder.applyScreenCleared()
+
+                // Only a place to cut the history at; the answer's end came with the output.
+                JournalEvent.AnswerEnded -> Unit
             }
         }
     }

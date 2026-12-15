@@ -22,7 +22,7 @@ class ScreenClearTest {
         builder.applyOutput(StyledText("/home\n"))
         builder.applyCommandEnd(0)
 
-        val blocks = builder.snapshot(displayRaw = false).blocks.map { it.block }
+        val blocks = builder.snapshot().blocks.map { it.block }
         assertEquals(2, blocks.size)
         assertEquals("pwd", (blocks[0] as CommandBlock).text)
         assertTrue((blocks[1] as OutputBlock).text.startsWith("/home"))
@@ -38,7 +38,7 @@ class ScreenClearTest {
             JournalEvent.CommandSubmitted(seq = 2, text = "pwd", timestampMs = 0),
         )
 
-        val blocks = TranscriptBuilder.replay(events).snapshot(displayRaw = false).blocks.map { it.block }
+        val blocks = TranscriptBuilder.replay(events).snapshot().blocks.map { it.block }
         assertEquals(1, blocks.size)
         assertEquals("pwd", (blocks[0] as CommandBlock).text)
     }
