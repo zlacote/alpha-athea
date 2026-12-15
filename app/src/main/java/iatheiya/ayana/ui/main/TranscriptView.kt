@@ -503,6 +503,7 @@ fun TranscriptView(
                 RevealCover(
                     top = { topCoverNow },
                     bottom = { bottomCoverNow?.let { with(density) { it().toPx() } } ?: bottomCoverFixed },
+                    viewport = { listState.layoutInfo.viewportSize.height.toFloat() },
                 )
             }
             CompositionLocalProvider(LocalFoldFollow provides foldFollow, LocalRevealCover provides revealCover) {
@@ -1405,17 +1406,30 @@ private fun rememberMatchReveal(at: Int, ticket: MatchTicket, insideBox: Boolean
             // The question is whether the match shows above the composer and below the top bar,
             // not whether it is inside the list: the area asked for reaches under both, so the list
             // moves until the match itself is clear of them, every time, not only on the first step.
-            val over = cover?.top?.invoke() ?: 0f
-            val under = cover?.bottom?.invoke() ?: 0f
-            reveal.requester.bringIntoView(Rect(0f, top - room - over, layout.size.width.toFloat(), bottom + room + under))
+            var over = cover?.top?.invoke() ?: 0f
+            var under = cover?.bottom?.invoke() ?: 0f
+            var around = room
+            // The area asked for never outgrows the list: an area taller than the list counts as
+            // already in view, and the list stays wherever it was (the end of a long message, say,
+            // with the match far above). The room around the match gives way first, then the cover.
+            val viewport = cover?.viewport?.invoke() ?: 0f
+            if (viewport > 0f) {
+                val spare = viewport - (bottom - top)
+                around = minOf(room, ((spare - over - under) / 2).coerceAtLeast(0f))
+                if (over + under > spare) {
+                    over = minOf(over, spare.coerceAtLeast(0f))
+                    under = (spare - over).coerceAtLeast(0f)
+                }
+            }
+            reveal.requester.bringIntoView(Rect(0f, top - around - over, layout.size.width.toFloat(), bottom + around + under))
             ticket.spend(pending)
         }
     }
     return reveal
 }
 
-/** How much of the chat's list the top bar ([top]) and the composer ([bottom]) cover, in pixels. */
-internal class RevealCover(val top: () -> Float, val bottom: () -> Float)
+/** How much of the chat's list the top bar ([top]) and the composer ([bottom]) cover, and its height ([viewport]), in pixels. */
+internal class RevealCover(val top: () -> Float, val bottom: () -> Float, val viewport: () -> Float)
 
 internal val LocalRevealCover = staticCompositionLocalOf<RevealCover?> { null }
 

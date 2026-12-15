@@ -37,6 +37,8 @@ import iatheiya.ayana.util.dropOldestSharedFlow
 import iatheiya.ayana.util.shellQuote
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -70,6 +72,8 @@ data class UiState(
     val selectTextPayload: String? = null,
     /** A command was refused on the shared storage, and Ayana may ask for access to it. */
     val askStorage: Boolean = false,
+    /** The search words as typed, ahead of the search itself, which waits until typing pauses; null when they are the same. */
+    val searchTyped: String? = null,
 )
 
 /**
@@ -77,6 +81,9 @@ data class UiState(
  * presentation-only flags (dialogs, overlays, sticky modifier) and mirrors
  * the workspace into [state] for Compose.
  */
+/** How long typing in search must pause before the search runs. */
+private const val SEARCH_SETTLE_MS = 300L
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = AyanaStorage(application.filesDir)
@@ -544,19 +551,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------------------------------------------------------------- search
 
-    fun enterSearch() = workspace.enterSearch()
+    fun enterSearch() {
+        settleSearch()
+        workspace.enterSearch()
+    }
 
-    fun exitSearch() = workspace.exitSearch()
+    fun exitSearch() {
+        settleSearch()
+        workspace.exitSearch()
+    }
 
+    /** The search waiting for typing to pause. */
+    private var searchJob: Job? = null
+
+    /**
+     * The words show in the field at once; the search, its highlights and the jump to the first
+     * match come once typing pauses, instead of the chat jumping about on every letter.
+     */
     fun updateSearchQuery(query: String) {
+        _state.update { it.copy(searchTyped = query) }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(SEARCH_SETTLE_MS)
+            runSearch(query)
+        }
+    }
+
+    private fun runSearch(query: String) {
+        searchJob = null
         workspace.setSearchQuery(query)?.let { _scrollRequests.tryEmit(it) }
+        _state.update { it.copy(searchTyped = null) }
+    }
+
+    /** Runs a search still waiting, now: stepping to a match always steps through what was typed. */
+    private fun settleSearch() {
+        val typed = _state.value.searchTyped ?: return
+        searchJob?.cancel()
+        if (_state.value.workspace.search != null) runSearch(typed) else _state.update { it.copy(searchTyped = null) }
     }
 
     fun nextSearchMatch() {
+        if (_state.value.searchTyped != null) return settleSearch()
         workspace.nextSearchMatch()?.let { _scrollRequests.tryEmit(it) }
     }
 
     fun previousSearchMatch() {
+        if (_state.value.searchTyped != null) return settleSearch()
         workspace.previousSearchMatch()?.let { _scrollRequests.tryEmit(it) }
     }
 

@@ -298,11 +298,16 @@ fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
 private fun edgeBrush(edge: Edge, peak: Float, from: Float = 0f, to: Float = Float.POSITIVE_INFINITY): Brush {
     val stops = Array(EDGE_STOPS + 1) { i ->
         val t = i / EDGE_STOPS.toFloat()
-        val toward = if (edge == Edge.Top) 1f - t else t
+        // Full in the part nearest the edge, then easing out over the rest: it is felt well away
+        // from the edge, with no line where it starts.
+        val toward = ((if (edge == Edge.Top) 1f - t else t) / EDGE_FULL_FROM).coerceAtMost(1f)
         val eased = toward * toward * (3f - 2f * toward)
         t to Color.Black.copy(alpha = peak * eased)
     }
     return Brush.verticalGradient(*stops, startY = from, endY = to)
 }
 
-private const val EDGE_STOPS = 12
+private const val EDGE_STOPS = 16
+
+/** Over what share of its reach, from the far end, a soft edge grows to whole; nearer the edge it stays whole. */
+private const val EDGE_FULL_FROM = 0.8f

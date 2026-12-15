@@ -58,11 +58,11 @@ object Ui {
     // ---- Soft edges -------------------------------------------------------
     // The blur and darkening at the top and bottom of the chat and of the drawer: one set for all.
     /** How far a soft edge reaches past the system bar it starts at. */
-    val edgeFadeExtent = topBarContentTop
+    val edgeFadeExtent = 120.dp
     /** How dark a soft edge is at the very edge. */
-    const val edgeDimAlpha = 0.6f
-    /** How much a soft edge blurs at the very edge: a light blur. */
-    val edgeBlur = 10.dp
+    const val edgeDimAlpha = 0.78f
+    /** How much a soft edge blurs at the very edge. */
+    val edgeBlur = 18.dp
 
 
     // ---- Composer ---------------------------------------------------------

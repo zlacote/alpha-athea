@@ -890,7 +890,8 @@ private fun BottomBar(
             },
             onExpandEditor = { viewModel.setEditorExpanded(true) },
             onAddClick = { onAttach() },
-            search = state.workspace.search,
+            // The field shows the words as typed; the search follows once typing pauses.
+            search = state.workspace.search?.let { s -> state.searchTyped?.let { s.copy(query = it) } ?: s },
             onSearchQueryChange = viewModel::updateSearchQuery,
             onSearchNext = viewModel::nextSearchMatch,
             onSearchPrevious = viewModel::previousSearchMatch,
@@ -977,10 +978,13 @@ private fun Modifier.hidesKeyboardOnScroll(enabled: Boolean): Modifier {
     val keyboard = LocalSoftwareKeyboardController.current
     val density = LocalDensity.current
     val ime = WindowInsets.ime
+    // Only a finger on the list hides it: the list moving by itself (a search bringing a match
+    // into view) is reported the same way as a drag, and must leave the keyboard where it is.
+    val touch = remember { BooleanArray(1) }
     val connection = remember(focusManager, keyboard, density, ime) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y != 0f && ime.getBottom(density) > 0) {
+                if (touch[0] && source == NestedScrollSource.UserInput && available.y != 0f && ime.getBottom(density) > 0) {
                     keyboard?.hide()
                     focusManager.clearFocus()
                 }
@@ -988,7 +992,14 @@ private fun Modifier.hidesKeyboardOnScroll(enabled: Boolean): Modifier {
             }
         }
     }
-    return nestedScroll(connection)
+    return pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                touch[0] = event.changes.any { it.pressed }
+            }
+        }
+    }.nestedScroll(connection)
 }
 
 /** The navigation bar's height not already taken by the keyboard's inset. */
