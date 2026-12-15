@@ -42,6 +42,36 @@ import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidBackdrop
 import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
 import iatheiya.ayana.ui.theme.Ui
+import iatheiya.ayana.ui.liquid.edgeDim
+import iatheiya.ayana.ui.liquid.edgeBlur
+import iatheiya.ayana.ui.liquid.Edge
+import iatheiya.ayana.ui.liquid.LiquidBackdrop
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+
+/**
+ * The title a page has pinned to the top, beside the back button. The scaffold draws it outside
+ * what the button's glass sees, so the glass never shows the title bent and mirrored in its rim.
+ */
+internal class PinnedTitleHost {
+    val entries = mutableStateListOf<PinnedTitleEntry>()
+}
+
+/** One page's pinned title, and how it moves while that page is swapped with another. */
+internal class PinnedTitleEntry {
+    var title by mutableStateOf<String?>(null)
+    var moves by mutableStateOf<Modifier>(Modifier)
+}
+
+internal val LocalPinnedTitle = compositionLocalOf<PinnedTitleHost?> { null }
 
 /**
  * A screen with a floating glass back button. The back button stays in its corner;
@@ -63,12 +93,18 @@ fun AyanaScaffold(
 ) {
     val backdrop = rememberLiquidBackdrop()
     val background = MaterialTheme.colorScheme.background
+    val pinnedTitle = remember { PinnedTitleHost() }
 
     // Swapped with another screen that has the same back button, this one's content moves while
     // the button stays put, drawn by one of the two.
     val motion = LocalPageMotion.current
     Surface(color = if (motion != null) Color.Transparent else background, modifier = modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalLiquidBackdrop provides backdrop, LocalPageMotion provides null) {
+        CompositionLocalProvider(
+            LocalLiquidBackdrop provides backdrop,
+            LocalPageMotion provides null,
+            LocalPinnedTitle provides pinnedTitle,
+            LocalPageMoves provides Modifier,
+        ) {
             Box(Modifier.fillMaxSize()) {
                 // The overlay is recorded together with the content, so whatever it draws (a key
                 // being dragged) is refracted by the back button when it passes beneath it.
@@ -90,6 +126,29 @@ fun AyanaScaffold(
                         content()
                     }
                     overlay()
+                }
+                // The pinned title moves with the page, the button does not.
+                for (entry in pinnedTitle.entries) {
+                    val title = entry.title ?: continue
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .then(motion?.floating ?: Modifier)
+                            .then(entry.moves)
+                            .statusBarsPadding()
+                            .padding(top = Ui.topBarTopPadding)
+                            .height(Ui.topButtonSize)
+                            .padding(horizontal = Ui.topButtonSize + Ui.topBarHorizontalPadding * 2),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (motion == null || motion.showsBack) {
                     Box(
@@ -169,37 +228,94 @@ fun AyanaPage(
         val titleLine = with(density) {
             (if (headline.lineHeight.isSp) headline.lineHeight else headline.fontSize * TITLE_LINE_FACTOR).toDp()
         }
-        val top = WindowInsets.statusBars.getTop(density).let { with(density) { it.toDp() } } +
-            Ui.topBarTopPadding + (Ui.topButtonSize - titleLine) / 2
+        val statusTop = WindowInsets.statusBars.getTop(density).let { with(density) { it.toDp() } }
+        val top = statusTop + Ui.topBarTopPadding + (Ui.topButtonSize - titleLine) / 2
+        // A room taller than the screen pins its title beside the back button, over a backing
+        // the cards slide softly under; one that fits keeps it standing over its cards.
+        val pinned = scrollState.maxValue > 0
+        val backdrop = rememberLiquidBackdrop()
+        PinTitle(if (pinned) title else null)
         Column(
             Modifier
                 .fillMaxSize()
+                .then(if (pinned) Modifier.liquidBackdrop(backdrop, MaterialTheme.colorScheme.background) else Modifier)
                 .verticalScroll(scrollState),
         ) {
             Column(
                 Modifier
                     .fillMaxWidth()
                     .heightIn(min = page)
-                    .padding(top = top, bottom = PAGE_BOTTOM_ROOM),
+                    .padding(top = if (pinned) 0.dp else top, bottom = PAGE_BOTTOM_ROOM),
                 verticalArrangement = Arrangement.Center,
             ) {
-                // The room's name, centred over its cards, as on every room.
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        // Clear of the back button, which it may stand level with.
-                        .padding(horizontal = Ui.topButtonSize + Ui.topBarHorizontalPadding * 2)
-                        .padding(bottom = Ui.spaceS),
-                )
+                if (pinned) {
+                    // Room for the backing and its soft edge, so the first card starts clear of both.
+                    Spacer(Modifier.height(pinnedTitleRoom(statusTop)))
+                } else {
+                    // The room's name, centred over its cards, as on every room.
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // Clear of the back button, which it may stand level with.
+                            .padding(horizontal = Ui.topButtonSize + Ui.topBarHorizontalPadding * 2)
+                            .padding(bottom = Ui.spaceS),
+                    )
+                }
                 content()
             }
         }
+        if (pinned) PinnedTitleBacking(statusTop, backdrop)
     }
 }
+
+/** Hands [title] to the scaffold to pin beside the back button; null takes it away. */
+@Composable
+fun PinTitle(title: String?) {
+    val host = LocalPinnedTitle.current ?: return
+    val moves = LocalPageMoves.current
+    val entry = remember(host) { PinnedTitleEntry() }
+    SideEffect {
+        entry.title = title
+        entry.moves = moves
+    }
+    DisposableEffect(host, entry) {
+        host.entries.add(entry)
+        onDispose { host.entries.remove(entry) }
+    }
+}
+
+/** Where the backing under a pinned title ends. */
+private fun pinnedTitleBottom(statusTop: Dp): Dp = statusTop + Ui.topBarTopPadding + Ui.topButtonSize + Ui.spaceS
+
+/** The room a page leaves at its top for a pinned title, its backing and its soft edge. */
+fun pinnedTitleRoom(statusTop: Dp): Dp = pinnedTitleBottom(statusTop) + PINNED_TITLE_FADE
+
+/**
+ * The backing under a pinned title, as under the drawer's: solid down to just below the title,
+ * then a short soft edge where what scrolls under it dims and blurs away. [backdrop] records what
+ * scrolls, for the blur.
+ */
+@Composable
+fun PinnedTitleBacking(statusTop: Dp, backdrop: LiquidBackdrop) {
+    val bottom = pinnedTitleBottom(statusTop)
+    Box(Modifier.fillMaxWidth().height(bottom).background(MaterialTheme.colorScheme.background))
+    Box(
+        Modifier
+            .padding(top = bottom)
+            .fillMaxWidth()
+            .height(PINNED_TITLE_FADE)
+            .edgeBlur(Edge.Top, backdrop, blur = PINNED_TITLE_BLUR)
+            .edgeDim(Edge.Top, peak = 1f),
+    )
+}
+
+/** The soft edge under a pinned title: as long and as blurred as the drawer's. */
+private val PINNED_TITLE_FADE = 30.dp
+private val PINNED_TITLE_BLUR = 8.dp
 
 /** A title's line height for its font size, when its style does not give one. */
 private const val TITLE_LINE_FACTOR = 1.33f

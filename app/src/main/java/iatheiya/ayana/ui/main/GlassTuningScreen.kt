@@ -1,5 +1,11 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.ui.platform.LocalDensity
+import iatheiya.ayana.ui.common.pinnedTitleRoom
+import iatheiya.ayana.ui.common.PinnedTitleBacking
+import iatheiya.ayana.ui.common.PinTitle
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -41,7 +47,6 @@ import kotlin.math.sin
 import iatheiya.ayana.R
 import iatheiya.ayana.ui.common.AyanaScaffold
 import iatheiya.ayana.ui.theme.Ui
-import iatheiya.ayana.ui.common.AyanaScrollHeader
 import iatheiya.ayana.ui.liquid.GlassTuning
 import iatheiya.ayana.ui.liquid.liquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
@@ -73,14 +78,21 @@ fun GlassTuningScreen(
     var aboveHeightPx by remember { mutableStateOf(0f) }
 
     AyanaScaffold(onBack = onBack, modifier = modifier) {
+      // The title is pinned beside the back button, over a backing the rest slides softly under.
+      val pageBackdrop = rememberLiquidBackdrop()
+      val statusTop = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
+      val pinRoomPx = with(LocalDensity.current) { pinnedTitleRoom(statusTop).toPx() }
+      PinTitle(stringResource(R.string.glass_title))
+      Box(Modifier.fillMaxSize()) {
         Column(
             Modifier
                 .fillMaxSize()
+                .liquidBackdrop(pageBackdrop, background)
                 .verticalScroll(scroll),
         ) {
-            // Title and master switch scroll away; their height is the photo's resting anchor.
+            // The master switch scrolls away; the height above the photo is its resting anchor.
             Column(Modifier.onSizeChanged { aboveHeightPx = it.height.toFloat() }) {
-                AyanaScrollHeader(stringResource(R.string.glass_title))
+                Spacer(Modifier.height(pinnedTitleRoom(statusTop)))
                 SettingsCard {
                     SwitchRow(
                         title = stringResource(R.string.glass_toggle),
@@ -97,7 +109,8 @@ fun GlassTuningScreen(
                 Modifier
                     .zIndex(1f)
                     .graphicsLayer {
-                        translationY = (scroll.value.toFloat() - aboveHeightPx).coerceAtLeast(0f)
+                        // Pinned just under the title's backing and its soft edge.
+                        translationY = (scroll.value.toFloat() - (aboveHeightPx - pinRoomPx)).coerceAtLeast(0f)
                     }
                     .fillMaxWidth()
                     .height(SAMPLE_HEIGHT)
@@ -218,6 +231,8 @@ fun GlassTuningScreen(
 
             Spacer(Modifier.height(24.dp))
         }
+        PinnedTitleBacking(statusTop, pageBackdrop)
+      }
     }
 }
 

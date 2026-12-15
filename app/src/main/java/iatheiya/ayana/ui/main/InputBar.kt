@@ -247,26 +247,8 @@ private fun DraftPanel(
     }
     LaunchedEffect(shownSelection, draft) {
         if (shownSelection != reported) follow.reveal(shownSelection.end)
-        follow.caretAtLineEnd?.let { if (shownSelection != TextRange(it)) follow.caretAtLineEnd = null }
     }
     val caretColor = MaterialTheme.colorScheme.primary
-    val composerFocus = LocalComposerFocus.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    // The caret drawn at a line's end blinks as the field's own does; only while it is shown.
-    val caretBlink = if (follow.caretAtLineEnd == null) null else rememberInfiniteTransition(label = "caret").animateFloat(
-        initialValue = 1f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = keyframes {
-                durationMillis = CARET_BLINK_MS * 2
-                1f at 0
-                1f at CARET_BLINK_MS - 1
-                0f at CARET_BLINK_MS
-                0f at CARET_BLINK_MS * 2 - 1
-            },
-        ),
-        label = "caretBlink",
-    )
     var grown by remember { mutableStateOf(false) }
     if (draft.isEmpty()) grown = false
     if (lineCount > 1) grown = true
@@ -337,16 +319,6 @@ private fun DraftPanel(
                                 return@BasicTextField
                             }
                             val value = raw
-                            // Anything else moving the caret, or the text changing, ends the caret
-                            // shown at a line's end.
-                            follow.caretAtLineEnd?.let { at ->
-                                // The field's own answer to the same tap, just before the character:
-                                // not taken.
-                                val sameTap = value.text == draft && value.selection == TextRange(at - 1) &&
-                                    android.os.SystemClock.uptimeMillis() - follow.caretAtLineEndSince < SAME_TAP_MS
-                                if (sameTap) return@BasicTextField
-                                if (value.text != draft || value.selection != TextRange(at)) follow.caretAtLineEnd = null
-                            }
                             follow.changed(draft, selection ?: TextRange(draft.length), value.text, value.selection)
                             reported = value.selection
                             if (value.text != draft) onDraftChange(value.text)
@@ -368,70 +340,19 @@ private fun DraftPanel(
                                 follow.room(bounds.top, it.findRootCoordinates().size.height - bounds.bottom)
                             }
                             .pointerInput(follow) {
-                                val slop = viewConfiguration.touchSlop
-                                val longPress = viewConfiguration.longPressTimeoutMillis
                                 awaitPointerEventScope {
-                                    var down: Offset? = null
-                                    var downAt = 0L
-                                    var moved = false
                                     while (true) {
                                         val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull()
                                             ?: continue
                                         follow.fingerAt(change.position.takeIf { change.pressed })
-                                        if (change.pressed && !change.previousPressed) {
-                                            down = change.position
-                                            downAt = change.uptimeMillis
-                                            moved = false
-                                        } else if (change.pressed) {
-                                            val from = down
-                                            if (from != null && (change.position - from).getDistance() > slop) moved = true
-                                        } else if (change.previousPressed) {
-                                            // A tap past the middle of the last character of a line the text
-                                            // runs on past: the caret goes after it, and is shown there. The
-                                            // field would put it before that character.
-                                            val at = down
-                                            down = null
-                                            if (at != null && !moved && change.uptimeMillis - downAt < longPress) {
-                                                follow.lineEndTappedAt(at)?.let { end ->
-                                                    change.consume()
-                                                    follow.caretAtLineEnd = end
-                                                    follow.caretAtLineEndSince = change.uptimeMillis
-                                                    reported = TextRange(end)
-                                                    onSelectionChange(TextRange(end))
-                                                    composerFocus?.requestFocus()
-                                                    keyboard?.show()
-                                                }
-                                            }
-                                        }
                                     }
                                 }
-                            }
-                            // The caret at a line's end, drawn here: the field would draw it at the
-                            // start of the next line.
-                            .drawWithContent {
-                                drawContent()
-                                val at = follow.caretAtLineEnd ?: return@drawWithContent
-                                val result = follow.layout ?: return@drawWithContent
-                                if (caretHidden || at < 1 || at > result.layoutInput.text.length || (caretBlink?.value ?: 0f) < 0.5f) {
-                                    return@drawWithContent
-                                }
-                                val line = result.getLineForOffset(at - 1)
-                                val width = CARET_WIDTH.toPx()
-                                val x = result.getLineRight(line).coerceAtMost(size.width - width)
-                                val top = result.getLineTop(line) - fieldScroll.value + follow.textTop
-                                drawRect(
-                                    caretColor,
-                                    topLeft = Offset(x, top),
-                                    size = Size(width, result.getLineBottom(line) - result.getLineTop(line)),
-                                )
                             }
                             .verticalScroll(fieldScroll)
                             .onSizeChanged { fieldWidthPx = it.width }
                             .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
                         textStyle = fieldStyle,
-                        cursorBrush = SolidColor(
-                            if (caretHidden || follow.caretAtLineEnd != null) Color.Transparent else caretColor,
-                        ),
+                        cursorBrush = SolidColor(if (caretHidden) Color.Transparent else caretColor),
                         // The ghost suggestion is part of the text as it is laid out, after its end: it
                         // wraps with it and stays at the end wherever the cursor goes.
                         visualTransformation = remember(ghost, ghostColor) { ghostTail(ghost, ghostColor) },
@@ -802,12 +723,6 @@ private fun ghostTail(ghost: Ghost?, colour: Color): VisualTransformation {
         )
     }
 }
-
-/** The caret drawn at a line's end: as wide as the field's own, blinking at its pace. */
-private val CARET_WIDTH = 2.dp
-private const val CARET_BLINK_MS = 500
-/** How soon after a tap the field's own answer to it may still come. */
-private const val SAME_TAP_MS = 400L
 
 /** Marks a suggestion that goes on past the line shown. */
 private const val GHOST_MORE = "\u2026"

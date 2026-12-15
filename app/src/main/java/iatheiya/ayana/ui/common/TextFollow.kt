@@ -102,32 +102,6 @@ class TextFollow(val scroll: ScrollState) {
         roomBelow = below
     }
 
-    /**
-     * The caret stands after the last character of a line the text runs on past (a long word
-     * broken at the field's edge), and is shown there, at the end of that line. The same place in
-     * the text is also the start of the next line, where the field itself would show it.
-     */
-    var caretAtLineEnd by mutableStateOf<Int?>(null)
-    /** When (uptime, ms) the caret was put at a line's end. */
-    var caretAtLineEndSince = 0L
-
-    /**
-     * Where a tap at [position] (the field's own place) means the caret to go, when it is the end
-     * of a line the text runs on past: past the middle of that line's last character. The field
-     * itself cannot put the caret there; null for every other tap, which the field handles.
-     */
-    fun lineEndTappedAt(position: Offset): Int? {
-        val result = layout ?: return null
-        val text = result.layoutInput.text
-        if (text.isEmpty()) return null
-        val line = result.getLineForVerticalPosition(position.y + scroll.value - textTop)
-        val end = result.getLineEnd(line)
-        if (end >= text.length || end < 1) return null
-        if (text[end - 1].isWhitespace()) return null
-        val charLeft = result.getHorizontalPosition(end - 1, usePrimaryDirection = true)
-        return if (position.x >= (charLeft + result.getLineRight(line)) / 2f) end else null
-    }
-
     fun laidOut(result: TextLayoutResult) {
         layout = result
     }

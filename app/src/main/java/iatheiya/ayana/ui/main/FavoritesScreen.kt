@@ -1,5 +1,11 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.foundation.layout.height
+import iatheiya.ayana.ui.liquid.Edge
+import iatheiya.ayana.ui.liquid.edgeDim
+import iatheiya.ayana.ui.liquid.edgeBlur
+import iatheiya.ayana.ui.liquid.liquidBackdrop
+import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
 import iatheiya.ayana.ui.common.foldGlide
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -178,8 +184,11 @@ fun FavoritesScreen(
             ContextMenuLayer(contextMenu)
         },
     ) {
+      // Under the bar, as under the composer in the chat: what scrolls there dims and blurs away.
+      val listBackdrop = rememberLiquidBackdrop()
+      Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().liquidBackdrop(listBackdrop, MaterialTheme.colorScheme.background),
             // The last bubble can always be scrolled clear of the bar over it.
             contentPadding = PaddingValues(bottom = barHeight + Ui.spaceM),
         ) {
@@ -225,6 +234,15 @@ fun FavoritesScreen(
                 )
             }
         }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(Ui.edgeFadeExtent)
+                .align(Alignment.BottomStart)
+                .edgeBlur(Edge.Bottom, listBackdrop)
+                .edgeDim(Edge.Bottom),
+        )
+      }
     }
 
     editTarget?.let { target ->

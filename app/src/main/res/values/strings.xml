@@ -56,7 +56,7 @@
     <string name="exit_code">exit %1$d</string>
 
     <!-- Settings screen -->
-    <string name="settings_key_row">Key row</string>
+    <string name="settings_key_row">Show keys</string>
     <string name="settings_key_row_desc">Extra keys under the composer</string>
     <string name="settings_enter_sends">Enter sends command</string>
     <string name="settings_enter_sends_desc">Off keeps Enter for a new line</string>
@@ -177,7 +177,7 @@
     <string name="glass_tint">Tint the panels</string>
     <string name="glass_tint_desc">The panels and buttons take on the color too, with glass on or off</string>
     <string name="reset_all_title">Reset all settings?</string>
-    <string name="reset_all_text">Every setting, the key row and the glass go back to how Ayana ships. Sessions, favorites and history stay.</string>
+    <string name="reset_all_text">Every setting, the keys and the glass go back to how Ayana ships. Sessions, favorites and history stay.</string>
     <string name="reset_all_confirm">Reset</string>
     <string name="glass_needs_glass">needs glass on</string>
     <string name="glass_needs_bezel">needs a bezel above 0</string>

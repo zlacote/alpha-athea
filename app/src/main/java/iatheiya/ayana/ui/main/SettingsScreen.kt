@@ -186,7 +186,7 @@ internal fun SettingsScreen(
                         SettingsDivider()
                         SettingsEntryRow(
                             icon = Icons.Default.KeyboardCommandKey,
-                            title = stringResource(R.string.settings_key_row),
+                            title = stringResource(R.string.keys_title),
                             onClick = actions.onOpenKeys,
                         )
                     }
