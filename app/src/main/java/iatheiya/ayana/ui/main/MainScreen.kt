@@ -38,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.delay
 import iatheiya.ayana.ui.common.SCREEN_SWAP_MS
+import iatheiya.ayana.ui.common.LocalScreenInFront
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -248,6 +249,8 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
         target = screen,
         depth = Screen::depth,
         back = back,
+        // The chat stays built under every other screen: back to it is only a slide.
+        keep = { it == Screen.CHAT },
         onBack = {
             when (screen) {
                 Screen.GLASS -> viewModel.setShowGlassTuning(false)
@@ -508,6 +511,11 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
     val focusManager = LocalFocusManager.current
     LaunchedEffect(drawerState) {
         snapshotFlow { drawerState.isVisible }.collect { opening -> if (opening) focusManager.clearFocus() }
+    }
+    // Kept built under another screen, the chat lets go of the keyboard and the caret.
+    val inFront = LocalScreenInFront.current
+    LaunchedEffect(inFront) {
+        if (!inFront) focusManager.clearFocus()
     }
 
     // A screen opened from the drawer covers the chat; the drawer is put away behind it once it is

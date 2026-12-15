@@ -1,6 +1,9 @@
 package iatheiya.ayana.ui.common
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
@@ -44,7 +47,8 @@ fun AyanaDialogContainer(
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = Ui.dialogShape,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        // Pure black, as the sessions drawer is; a faint rim keeps it apart from a black screen.
+        containerColor = Color.Black,
         title = {
             Text(
                 text = title,
@@ -59,9 +63,12 @@ fun AyanaDialogContainer(
         },
         confirmButton = confirm,
         dismissButton = dismiss,
-        modifier = modifier,
+        modifier = modifier.border(DIALOG_RIM, Color.White.copy(alpha = DIALOG_RIM_ALPHA), Ui.dialogShape),
     )
 }
+
+private val DIALOG_RIM = 1.dp
+private const val DIALOG_RIM_ALPHA = 0.12f
 
 /**
  * One text-input dialog: a labeled [OutlinedTextField] backed by local state

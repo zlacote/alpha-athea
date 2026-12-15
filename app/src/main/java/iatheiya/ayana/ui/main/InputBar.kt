@@ -2,6 +2,7 @@ package iatheiya.ayana.ui.main
 
 import iatheiya.ayana.ui.common.rememberTextFollow
 import iatheiya.ayana.ui.common.TextFollowEffect
+import iatheiya.ayana.ui.common.LocalScreenInFront
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.focus.focusRequester
@@ -293,7 +294,16 @@ private fun DraftPanel(
                                 )
                             } ?: TextRange(draft.length),
                         ),
-                        onValueChange = { value ->
+                        onValueChange = { raw ->
+                            // Held past the field, the selection is carried on from outside; the
+                            // field's own end for it, worked out as if the text had not moved, is
+                            // left out.
+                            if (follow.carrying && raw.text == draft) return@BasicTextField
+                            val value = if (raw.text == draft) {
+                                raw.copy(selection = follow.meantByTap(raw.selection, android.os.SystemClock.uptimeMillis()))
+                            } else {
+                                raw
+                            }
                             follow.changed(draft, selection ?: TextRange(draft.length), value.text, value.selection)
                             reported = value.selection
                             if (value.text != draft) onDraftChange(value.text)
@@ -318,7 +328,8 @@ private fun DraftPanel(
                                 awaitPointerEventScope {
                                     while (true) {
                                         val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull()
-                                        follow.fingerAt(change?.takeIf { it.pressed }?.position)
+                                            ?: continue
+                                        follow.fingerAt(change.position.takeIf { change.pressed }, change.uptimeMillis)
                                     }
                                 }
                             }
@@ -458,7 +469,8 @@ private fun SearchPanel(
     backdrop: LiquidBackdrop?,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onExit)
+    // Only while the chat is the screen in front: kept under settings, back is theirs.
+    BackHandler(enabled = LocalScreenInFront.current, onBack = onExit)
     // Words and buttons in white, or black on a panel a bright accent has lit, so they read on
     // the glass whatever its colour.
     val ink = glassInk()

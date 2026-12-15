@@ -10,9 +10,15 @@ import iatheiya.ayana.ui.common.ContextMenuLayer
 import iatheiya.ayana.ui.common.ContextMenuRequest
 import iatheiya.ayana.ui.common.ContextMenuState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.statusBars
@@ -35,9 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -57,9 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,7 +74,6 @@ import iatheiya.ayana.ui.liquid.Edge
 import iatheiya.ayana.ui.liquid.edgeBlur
 import iatheiya.ayana.ui.liquid.edgeDim
 import iatheiya.ayana.ui.liquid.liquidBackdrop
-import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
 import iatheiya.ayana.ui.theme.Glass
 import iatheiya.ayana.ui.theme.Ui
@@ -109,51 +110,41 @@ fun SessionsDrawerContent(
 
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
-    val listScroll = rememberScrollState()
-    // The top edge comes in as the list leaves its top, growing down from the edge with the scroll:
-    // the first session, where nothing lies above it, is never shaded.
-    val edgeIn = with(LocalDensity.current) { TOP_EDGE_IN.toPx() }
-    val topReach = { listScroll.value / edgeIn }
+    val listState = rememberLazyListState()
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
-    // The list as it is, its glass under it: what the soft edges blur.
+    // The list as it is: what the soft edges blur.
     val listBackdrop = rememberLiquidBackdrop()
-    val edgeExtent = Ui.edgeFadeExtent * DRAWER_EDGE_SCALE
+    val titleBottom = statusTop + DRAWER_TITLE_HEIGHT
     Box(
         modifier
             .fillMaxHeight()
             .fillMaxWidth(Ui.drawerWidthFraction),
     ) {
         Surface(
-            color = Color.Transparent,
+            color = Color.Black,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier
                 .fillMaxSize()
                 // All of the drawer as it is seen, its edges too, for the pill's glass.
-                .liquidBackdrop(drawerBackdrop),
+                .liquidBackdrop(drawerBackdrop, Color.Black),
         ) {
             Box(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxSize().liquidBackdrop(listBackdrop)) {
-                    // The glass and the dark tint over it, in a layer of their own: the list
-                    // scrolling over them does not draw them again, and their lens is not run
-                    // again each frame of a scroll.
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .graphicsLayer()
-                            .liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, strong = true, flat = true)
-                            .background(Color.Black.copy(alpha = Ui.drawerDarkenAlpha)),
-                    )
+                Box(Modifier.fillMaxSize().liquidBackdrop(listBackdrop, Color.Black)) {
                     // The list runs the whole height, under the title and the pill, which float over
-                    // it on soft edges, so nothing is cut off by a band.
-                    Column(
-                        Modifier
+                    // it, so nothing is cut off by a band. At rest the first session sits clear
+                    // under the title's soft edge.
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(
+                            top = titleBottom + DRAWER_TITLE_FADE + DRAWER_FIRST_GAP,
+                            bottom = navBottom + DRAWER_LIST_BOTTOM,
+                        ),
+                        modifier = Modifier
                             .fillMaxSize()
-                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
-                            .verticalScroll(listScroll)
-                            .padding(top = statusTop + DRAWER_TITLE_HEIGHT, bottom = navBottom + DRAWER_LIST_BOTTOM),
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)),
                     ) {
-                        ordered.forEach { session ->
+                        items(ordered, key = { it.id }) { session ->
                             SessionRow(
                                 menuState = sessionMenu,
                                 session = session,
@@ -162,25 +153,41 @@ fun SessionsDrawerContent(
                                 onRename = { onRenameSession(session.id) },
                                 onTogglePin = { onTogglePin(session.id) },
                                 onDelete = { onDeleteSession(session.id) },
+                                // A session deleted fades away and the rest close up after it.
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = tween(ROW_FADE_MS),
+                                    placementSpec = tween(ROW_MOVE_MS, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(ROW_FADE_MS),
+                                ),
                             )
                         }
                     }
                 }
-                // The soft edges, blurring and darkening the list under them; part of the drawer as
-                // it is seen, so the pill's glass shows them.
+                // Under the title, a black band the list goes under as it is scrolled up, and a
+                // short soft edge below it, so a session going there blurs and darkens away instead
+                // of being cut. It is fixed: the first session, at rest, sits clear of it.
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(top = titleBottom)
+                        .fillMaxWidth()
+                        .height(DRAWER_TITLE_FADE)
+                        .edgeBlur(Edge.Top, listBackdrop, blur = DRAWER_TITLE_BLUR)
+                        .edgeDim(Edge.Top, peak = 1f),
+                )
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .height(statusTop + edgeExtent)
-                        .edgeBlur(Edge.Top, listBackdrop, topReach)
-                        .edgeDim(Edge.Top, topReach),
+                        .height(titleBottom)
+                        .background(Color.Black),
                 )
+                // The soft edge at the bottom, under the pill.
                 Box(
                     Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .height(navBottom + edgeExtent)
+                        .height(navBottom + Ui.edgeFadeExtent)
                         .edgeBlur(Edge.Bottom, listBackdrop)
                         .edgeDim(Edge.Bottom),
                 )
@@ -244,6 +251,7 @@ private fun SessionRow(
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     // Read here: the menu's items are composed in the drawer's menu layer, not in this row.
     val renameLabel = stringResource(R.string.menu_rename)
@@ -252,7 +260,7 @@ private fun SessionRow(
     var rowBounds by remember { mutableStateOf(Rect.Zero) }
 
     Box(
-        Modifier
+        modifier
             .fillMaxWidth()
             .onGloballyPositioned { rowBounds = it.boundsInRoot() }
             // Full-bleed selection, like before — edge to edge, no pill.
@@ -300,34 +308,54 @@ private fun SessionRow(
     }
 }
 
-/** A session's dot: hollow while it is idle, filled and breathing with the glow while a command runs. */
+/**
+ * A session's dot: a hollow ring while it is idle, filled and pulsing with the glow while a command
+ * runs, see-through at the bottom of each beat. Between the two it fills in and empties out
+ * smoothly rather than switching.
+ */
 @Composable
 private fun ProcessDot(running: Boolean) {
     val color = MaterialTheme.colorScheme.primary
     val pulse = LocalCommandPulse.current
+    val fill by animateFloatAsState(
+        targetValue = if (running) 1f else 0f,
+        animationSpec = tween(DOT_CHANGE_MS, easing = FastOutSlowInEasing),
+        label = "dotFill",
+    )
     Box(
         Modifier
             .size(9.dp)
-            .clip(CircleShape)
-            .then(
-                when {
-                    // The beat is read only as it is drawn: it costs no recomposition. Black at the
-                    // bottom of each beat, full colour at its top, in step with the glow above.
-                    running && pulse != null -> Modifier.drawBehind {
-                        drawRect(lerp(Color.Black, color, pulse.value))
-                    }
-                    running -> Modifier.background(color.copy(alpha = Ui.dotAlpha))
-                    else -> Modifier.border(DOT_RING, color.copy(alpha = Ui.dotAlpha), CircleShape)
-                },
-            ),
+            // The beat is read only as it is drawn: it costs no recomposition.
+            .drawBehind {
+                val ring = DOT_RING.toPx()
+                val radius = size.minDimension / 2f
+                if (fill < 1f) {
+                    drawCircle(
+                        color.copy(alpha = Ui.dotAlpha * (1f - fill)),
+                        radius = radius - ring / 2f,
+                        style = Stroke(width = ring),
+                    )
+                }
+                if (fill > 0f) {
+                    val beat = pulse?.value ?: Ui.dotAlpha
+                    drawCircle(color.copy(alpha = (fill * beat).coerceIn(0f, 1f)), radius = radius)
+                }
+            },
     )
 }
 
-/** How far the list scrolls for the top edge to reach all the way down. */
-private val TOP_EDGE_IN = 160.dp
+/** How long a dot takes to fill in as a command starts, or to empty out as it ends. */
+private const val DOT_CHANGE_MS = 420
 
-/** The drawer's soft edges reach this much further than the main screen's: it is narrow and tall. */
-private const val DRAWER_EDGE_SCALE = 2f
+/** The soft edge under the title, between its black band and the first session. */
+private val DRAWER_TITLE_FADE = 20.dp
+/** Its blur: light, the edge being short. */
+private val DRAWER_TITLE_BLUR = 6.dp
+/** Room between that edge and the first session at rest. */
+private val DRAWER_FIRST_GAP = 4.dp
+/** How long a session takes to fade in or out of the list, and the rest to close up. */
+private const val ROW_FADE_MS = 220
+private const val ROW_MOVE_MS = 260
 
 /** The ring of an idle session's dot. */
 private val DOT_RING = 1.5.dp

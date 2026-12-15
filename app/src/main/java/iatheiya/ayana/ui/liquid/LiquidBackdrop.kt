@@ -257,9 +257,9 @@ enum class Edge { Top, Bottom }
  * edge that comes in as a list leaves its top grows down from the edge, rather than fading in.
  */
 
-/** The darkening of a soft edge. */
-fun Modifier.edgeDim(edge: Edge, reach: () -> Float = { 1f }): Modifier = drawWithCache {
-    val shade = EdgeShade(edge, Ui.edgeDimAlpha, fullFrom = EDGE_FULL_FROM, smoother = false)
+/** The darkening of a soft edge, [peak] dark at the edge itself. */
+fun Modifier.edgeDim(edge: Edge, reach: () -> Float = { 1f }, peak: Float = Ui.edgeDimAlpha): Modifier = drawWithCache {
+    val shade = EdgeShade(edge, peak, fullFrom = EDGE_FULL_FROM, smoother = false)
     onDrawBehind {
         val length = size.height * reach().coerceIn(0f, 1f)
         if (length < 1f || size.width <= 0f) return@onDrawBehind
@@ -275,14 +275,19 @@ fun Modifier.edgeDim(edge: Edge, reach: () -> Float = { 1f }): Modifier = drawWi
  * left out.
  */
 @Composable
-fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?, reach: () -> Float = { 1f }): Modifier {
+fun Modifier.edgeBlur(
+    edge: Edge,
+    backdrop: LiquidBackdrop?,
+    reach: () -> Float = { 1f },
+    blur: Dp = Ui.edgeBlur,
+): Modifier {
     val blurred = rememberGraphicsLayer()
     val placement = remember { GlassPlacement() }
     if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
         .drawWithCache {
-            val radius = Ui.edgeBlur.toPx()
+            val radius = blur.toPx()
             val margin = radius * 2
             val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
             val mask = EdgeShade(edge, 1f, fullFrom = 1f, smoother = true, cut = true)

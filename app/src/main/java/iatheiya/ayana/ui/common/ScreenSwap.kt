@@ -1,73 +1,103 @@
 package iatheiya.ayana.ui.common
 
 import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.ExperimentalAnimationApi
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.SeekableTransitionState
-import androidx.compose.animation.core.rememberTransition
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Color
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.Layout
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
- * Swaps whole screens (settings and their rooms, favourites, the chat) with a short move from the
- * right, as the arrows on the rows that open them point: the screen going deeper comes in a short
- * way from the right while the one it covers leaves a short way to the left, both fading. Back,
- * by gesture or by a button, slides the screen away to the right, over the one it was opened over.
+ * Swaps whole screens (settings and their rooms, favourites, the chat). A step in: the screen
+ * going deeper comes a short way in from the right, over the one it covers, which leaves a short
+ * way to the left, both fading. A step back, by gesture or by a button: the screen slides away to
+ * the right, and the one it was opened over comes out from under it, from a quarter of the width
+ * to the left, darkened at first, as a phone's own settings do.
  *
  * [depth] orders the screens: a target deeper than the current one is a step in, a shallower one a
  * step back. No two screens one can be opened over the other may share a depth.
  *
- * With [back], the screen that back leads to, the back gesture is followed as it is made: the
- * screen slides away under the finger and the one it was opened over comes in behind it from the
- * other side, a shorter way, as a phone's own settings do. Let go, the slide finishes and [onBack]
- * makes the step; taken back, the screen slides home.
+ * With [back], the screen that back leads to, the back gesture is followed as it is made. Let go,
+ * the slide finishes and [onBack] makes the step; taken back, the screen slides home.
+ *
+ * Every move, whatever starts it, is one number ([MoveState.amount]) run by one job at a time: a
+ * gesture begun while a slide is still running takes the screens up where they are, so quick
+ * gestures, taken back and begun again, never make the screens jump or swap places.
+ *
+ * Screens for which [keep] is true stay built while others are in front, out of sight: coming
+ * back to them is only a slide, with nothing to build again.
  */
-@OptIn(ExperimentalAnimationApi::class)
 @Composable
-internal fun <T> ScreenSwap(
+internal fun <T : Any> ScreenSwap(
     target: T,
     depth: (T) -> Int,
     modifier: Modifier = Modifier,
     back: T? = null,
     onBack: () -> Unit = {},
+    keep: (T) -> Boolean = { false },
     content: @Composable (T) -> Unit,
 ) {
-    val state = remember { SeekableTransitionState(target) }
+    val move = remember { MoveState(target) }
     val scope = rememberCoroutineScope()
-    // Set while the screen follows a back gesture.
-    var gesture by remember { mutableStateOf<BackGesture?>(null) }
-    LaunchedEffect(target) {
-        if (state.currentState != target || state.targetState != target) state.animateTo(target)
-        gesture = null
+    // The one job moving the screens; a new move stops it first.
+    val running = remember { arrayOfNulls<Job>(1) }
+    fun launchMove(block: suspend () -> Unit) {
+        running[0]?.cancel()
+        running[0] = scope.launch { block() }
     }
+
+    LaunchedEffect(target) {
+        val other = move.other
+        when {
+            move.front == target && other == null -> Unit
+            // Already on its way there (a gesture let go): finish the slide.
+            other == target -> launchMove {
+                move.slide(to = 1f, easing = if (move.followed) LinearOutSlowInEasing else FastOutSlowInEasing)
+                move.settle(target)
+            }
+            // Back to the screen in front, while a move away from it was under way.
+            move.front == target -> launchMove {
+                move.slide(to = 0f, easing = FastOutSlowInEasing)
+                move.other = null
+            }
+            else -> launchMove {
+                // A move somewhere else still running ends where it was going, at once.
+                if (other != null) move.settle(other)
+                move.backward = depth(target) < depth(move.front)
+                move.followed = false
+                move.other = target
+                move.slide(to = 1f, easing = FastOutSlowInEasing)
+                move.settle(target)
+            }
+        }
+    }
+
     val latestOnBack by rememberUpdatedState(onBack)
     // Back belongs to the innermost screen that has somewhere to go back to: a settings room steps
     // back to the settings, never past them to the chat, however a gesture before it ended.
@@ -80,66 +110,146 @@ internal fun <T> ScreenSwap(
     }
     PredictiveBackHandler(enabled = canGoBack && !inner.innerCanGoBack) { events ->
         val to = back ?: return@PredictiveBackHandler
-        val mine = BackGesture()
+        // Take the screens where they are: a slide home or away still running stops here.
+        running[0]?.cancel()
+        // A target the screens have not caught up with yet is put in front first.
+        if (move.other == null && move.front != target) move.settle(target)
+        val other = move.other
+        if (other != to || !move.backward) {
+            if (other != null) move.settle(move.front.takeIf { it == target } ?: other)
+            move.backward = true
+            move.other = to
+            move.amount = 0f
+        }
+        move.followed = true
+        val start = move.amount
         try {
             events.collect { event ->
-                gesture = mine
-                state.seekTo(event.progress.coerceIn(0f, 1f), to)
+                move.amount = start + (1f - start) * event.progress.coerceIn(0f, 1f)
             }
+            // Let go: the step is made, and the slide finishes as the target changes to it.
             latestOnBack()
         } catch (cancelled: CancellationException) {
-            // Taken back: the screen grows whole again where it was. A new gesture begun meanwhile
-            // keeps its own state: only this one's is cleared.
-            scope.launch {
-                state.animateTo(state.currentState)
-                if (gesture === mine) gesture = null
+            // Taken back: the screen slides home from where the finger left it.
+            launchMove {
+                move.slide(to = 0f, easing = LinearOutSlowInEasing)
+                move.other = null
             }
             throw cancelled
         }
     }
-    rememberTransition(state, label = "screen").AnimatedContent(
-        modifier = modifier.fillMaxSize(),
-        // Which way a swap goes is decided by the two screens alone, never by whether a gesture
-        // happens to be under way as the swap is set up: decided that way, a gesture begun, taken
-        // back and begun again could find the screens set up for a step in, and the one behind
-        // came out from the wrong side under a screen gone dark.
-        transitionSpec = {
-            if (depth(targetState) < depth(initialState)) {
-                backSlide(followsFinger = gesture != null)
-            } else {
-                sidewaysSwap()
-            }
-        },
-    ) { shown ->
-        val moving = state.currentState != state.targetState
-        val stepBack = moving && depth(state.targetState) < depth(state.currentState)
-        // The screen being left covers the one coming in behind it: a screen's own background is
-        // see-through between its cards, and without this the screen behind showed through the
-        // gaps while the one in front kept only its buttons.
-        val leaving = stepBack && shown == state.currentState
-        // The screen coming out from under is darkened by a shade drawn over it, not faded: a
-        // whole screen of glass made see-through is drawn twice over every frame, and the chat
-        // coming back stuttered for it.
-        val under = stepBack && shown == state.targetState
-        Box(
-            Modifier
-                .fillMaxSize()
-                .then(if (leaving) Modifier.background(MaterialTheme.colorScheme.background) else Modifier)
-                .then(
-                    if (under) {
-                        Modifier.drawWithContent {
-                            drawContent()
-                            drawRect(Color.Black.copy(alpha = UNDER_SHADE * (1f - state.fraction)))
-                        }
-                    } else {
+
+    val background = MaterialTheme.colorScheme.background
+    Box(modifier.fillMaxSize()) {
+        val other = move.other
+        // Drawn bottom to top: a step back has the screen coming back under the one leaving.
+        val shown = when {
+            other == null -> listOf(move.front)
+            move.backward -> listOf(other, move.front)
+            else -> listOf(move.front, other)
+        }
+        // Kept screens out of sight first, under everything.
+        val pages = move.kept.filter { it !in shown } + shown
+        pages.forEach { page ->
+            key(page) {
+                val visible = page in shown
+                val role = when {
+                    other == null -> Role.Alone
+                    move.backward && page == other -> Role.Under
+                    move.backward -> Role.Leaving
+                    page == other -> Role.Arriving
+                    else -> Role.Covered
+                }
+                HideWhenAway(visible) {
+                    Box(
                         Modifier
-                    },
-                ),
-        ) {
-            CompositionLocalProvider(
-                LocalBackNesting provides inner,
-                LocalScreenInFront provides (shown == target),
-            ) { content(shown) }
+                            .fillMaxSize()
+                            .pageMotion(role, move)
+                            // The screen being left covers the one coming out under it: a screen's
+                            // own background is see-through between its cards.
+                            .then(if (role == Role.Leaving) Modifier.background(background) else Modifier),
+                    ) {
+                        CompositionLocalProvider(
+                            LocalBackNesting provides inner,
+                            LocalScreenInFront provides (page == target),
+                        ) {
+                            content(page)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Screens to keep built are remembered once they have been shown.
+    SideEffect {
+        if (keep(target) && target !in move.kept) move.kept = move.kept + target
+    }
+}
+
+/** Where the screens are: the one in front, the one moving in or out with it, and how far. */
+private class MoveState<T : Any>(initial: T) {
+    var front by mutableStateOf(initial)
+    var other by mutableStateOf<T?>(null)
+    /** The move is a step back: [other] comes out from under [front]. */
+    var backward by mutableStateOf(false)
+    /** The move follows (or followed) a finger: it finishes from where the finger left it. */
+    var followed = false
+    /** 0: [front] alone in place; 1: [other] has taken its place. */
+    var amount by mutableFloatStateOf(0f)
+    var kept by mutableStateOf(emptyList<T>())
+
+    suspend fun slide(to: Float, easing: androidx.compose.animation.core.Easing) {
+        val from = amount
+        val ms = (SCREEN_SWAP_MS * kotlin.math.abs(to - from)).roundToInt().coerceAtLeast(1)
+        animate(from, to, animationSpec = tween(ms, easing = easing)) { value, _ -> amount = value }
+    }
+
+    /** Ends any move with [page] alone in front, all in one frame. */
+    fun settle(page: T) {
+        front = page
+        other = null
+        amount = 0f
+        backward = false
+    }
+}
+
+private enum class Role { Alone, Under, Leaving, Covered, Arriving }
+
+/** Each screen's place and look for how far the move has gone, read only as it is drawn. */
+private fun <T : Any> Modifier.pageMotion(role: Role, move: MoveState<T>): Modifier = when (role) {
+    Role.Alone -> this
+    Role.Under -> graphicsLayer {
+        translationX = -size.width / UNDER_SHIFT_SHARE * (1f - move.amount)
+    }.drawWithContent {
+        drawContent()
+        // Darkened by a shade drawn over it, not faded: a whole screen of glass made see-through
+        // is drawn twice over every frame.
+        drawRect(Color.Black.copy(alpha = UNDER_SHADE * (1f - move.amount)))
+    }
+    Role.Leaving -> graphicsLayer { translationX = size.width * move.amount }
+    Role.Covered -> graphicsLayer {
+        translationX = -size.width / SLIDE_SHARE * move.amount
+        alpha = 1f - (move.amount / OUT_SHARE).coerceIn(0f, 1f)
+    }
+    Role.Arriving -> graphicsLayer {
+        translationX = size.width / SLIDE_SHARE * (1f - move.amount)
+        alpha = ((move.amount - IN_DELAY_SHARE) / (1f - IN_DELAY_SHARE)).coerceIn(0f, 1f)
+    }
+}
+
+/**
+ * Lays out [content] always, but places it (so draws it, and lets it be touched) only while
+ * [visible]: a kept screen out of sight costs no drawing and takes no touches.
+ */
+@Composable
+private fun HideWhenAway(visible: Boolean, content: @Composable () -> Unit) {
+    val shown by rememberUpdatedState(visible)
+    Layout(content = content) { measurables, constraints ->
+        val placeables = measurables.map { it.measure(constraints) }
+        val width = placeables.maxOfOrNull { it.width } ?: constraints.minWidth
+        val height = placeables.maxOfOrNull { it.height } ?: constraints.minHeight
+        layout(width, height) {
+            if (shown) placeables.forEach { it.place(0, 0) }
         }
     }
 }
@@ -152,48 +262,23 @@ internal class BackNesting {
 internal val LocalBackNesting = compositionLocalOf<BackNesting?> { null }
 
 /**
- * Whether the screen around this content is the one in front, not one on its way out or shown
- * only under a back gesture: what is in it (an open drawer) takes back only while it is.
+ * Whether the screen around this content is the one in front, not one on its way out, shown only
+ * under a back gesture, or kept out of sight: what is in it (an open drawer, a search) takes back
+ * only while it is.
  */
 val LocalScreenInFront = compositionLocalOf { true }
-
-/** A back gesture in progress. Which edge it came from does not matter: back always goes the same way. */
-private class BackGesture
-
-/**
- * The screen being left slides the whole width to the right, from whichever edge the gesture
- * starts, as a phone's own settings do; the screen back comes in behind it from the left, from a
- * quarter of the width away, so the two move as layers rather than as one strip. The same for
- * back by a button; linear while a gesture is followed, so the screen keeps to the finger.
- */
-private fun backSlide(followsFinger: Boolean): ContentTransform {
-    val easing = if (followsFinger) LinearEasing else FastOutSlowInEasing
-    val exit = slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = easing)) { width -> width }
-    val enter = slideInHorizontally(tween(SCREEN_SWAP_MS, easing = easing)) { width -> -width / UNDER_SHIFT_SHARE }
-    // The screen being left stays above the one coming in behind it.
-    return ContentTransform(enter, exit, targetContentZIndex = -1f, sizeTransform = SizeTransform(clip = false))
-}
 
 /** The screen behind starts this share of the width away. */
 private const val UNDER_SHIFT_SHARE = 4
 /** How dark the screen behind starts. */
 private const val UNDER_SHADE = 0.3f
 
-/** A step in: the screen going deeper comes a short way in from the right, over the one it covers. */
-private fun sidewaysSwap(): ContentTransform {
-    val side = 1
-    val enter = fadeIn(tween(SWAP_IN_MS, delayMillis = SWAP_IN_DELAY_MS, easing = LinearOutSlowInEasing)) +
-        slideInHorizontally(tween(SCREEN_SWAP_MS, easing = FastOutSlowInEasing)) { width -> side * width / SLIDE_SHARE }
-    val exit = fadeOut(tween(SWAP_OUT_MS, easing = FastOutSlowInEasing)) +
-        slideOutHorizontally(tween(SCREEN_SWAP_MS, easing = FastOutSlowInEasing)) { width -> -side * width / SLIDE_SHARE }
-    // The screen coming in is drawn above the one leaving, either way.
-    return ContentTransform(enter, exit, targetContentZIndex = 1f, sizeTransform = SizeTransform(clip = false))
-}
+/** A step in moves each screen by this share of the width: a short step, not a full slide. */
+private const val SLIDE_SHARE = 5
+/** The covered screen has faded out by this share of the move. */
+private const val OUT_SHARE = 0.55f
+/** The arriving screen starts to show after this share of the move. */
+private const val IN_DELAY_SHARE = 0.15f
 
 /** How long a swap takes, for whatever must wait until the leaving screen is gone. */
 internal const val SCREEN_SWAP_MS = 260
-private const val SWAP_IN_MS = 200
-private const val SWAP_IN_DELAY_MS = 40
-private const val SWAP_OUT_MS = 140
-/** Each screen moves by this share of the width: a short step, not a full slide. */
-private const val SLIDE_SHARE = 5
