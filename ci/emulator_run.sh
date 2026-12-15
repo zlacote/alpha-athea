@@ -44,6 +44,11 @@ printf 'PKG=%s\nMAINACT=%s\n' "$PKG" "$MAINACT" > "$LOG_DIR/pkg.txt"
 
 timeout 5 adb logcat -c || true
 
+# Warnings and errors from the device, and the app's memory every few seconds, straight into this
+# job's output: if the emulator goes down, what led up to it is still here.
+( adb logcat -v time '*:W' 2>/dev/null | grep -v -E 'chatty|Finsky|GoogleApiManager' | sed 's/^/[device] /' ) &
+( for i in $(seq 1 40); do sleep 4; timeout 5 adb shell dumpsys meminfo iatheiya.ayana 2>/dev/null | grep -E 'TOTAL PSS|Graphics|GL mtrack|EGL mtrack' | sed "s/^/[mem $i] /"; done ) &
+
 if timeout 15 adb shell am start -W -n "${PKG}/${MAINACT}" > "$LOG_DIR/launch_log.txt" 2>&1; then
   :
 else

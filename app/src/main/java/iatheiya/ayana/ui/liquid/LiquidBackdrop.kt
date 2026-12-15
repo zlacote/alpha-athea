@@ -268,7 +268,6 @@ fun Modifier.edgeDim(edge: Edge): Modifier = drawWithCache {
 fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
     val blurred = rememberGraphicsLayer()
     val placement = remember { GlassPlacement() }
-    if (BISECT_OFF) return this
     if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
@@ -307,5 +306,3 @@ private fun edgeBrush(edge: Edge, peak: Float, from: Float = 0f, to: Float = Flo
 }
 
 private const val EDGE_STOPS = 12
-
-private const val BISECT_OFF = true
