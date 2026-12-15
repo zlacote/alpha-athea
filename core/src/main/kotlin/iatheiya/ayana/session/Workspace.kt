@@ -164,34 +164,9 @@ class Workspace(
 
         val allCommands = ArrayList<JournalEvent.CommandSubmitted>()
         val restored = index.items.map { meta ->
-            val journal = storage.journalFor(meta.id)
-            // Only the commands are read now, the output skipped over unread: what a chat shows is
-            // read when it is opened, and then only its last stretch.
             val commands = ArrayList<JournalEvent.CommandSubmitted>()
-            var floor = 0L
-            val starts = ArrayList<Long>()
-            journal.skim { mark ->
-                when (val event = mark.event) {
-                    is JournalEvent.CommandSubmitted -> {
-                        commands += event
-                        starts += mark.start
-                    }
-                    // Nothing before a clear is ever shown again.
-                    is JournalEvent.ScreenCleared -> {
-                        floor = mark.end
-                        starts.clear()
-                    }
-                    else -> Unit
-                }
-            }
+            val pipe = SessionPipe.unread(storage.journalFor(meta.id), settings.previewLines) { commands += it }
             allCommands += commands
-            val pipe = SessionPipe(
-                journal = journal,
-                parser = StreamParser(),
-                builder = TranscriptBuilder(previewLines = settings.previewLines),
-            )
-            pipe.pieces = (listOf(floor) + starts).distinct().toLongArray()
-            pipe.loaded = false
             RestoredSession(
                 meta = meta,
                 pipe = pipe,
@@ -375,14 +350,12 @@ class Workspace(
                             pipe.loadingWhole = false
                         }
                         refreshSession(id)
+                        // An open search covers what was just read too.
+                        val query = _state.value.search?.query
+                        if (query != null && _state.value.currentSessionId == id) rerunSearchLocked(id, query)
                         from == 0 || !whole
                     }
                     if (done) break
-                }
-                // Everything is there now: the search runs again over all of it.
-                synchronized(lock) {
-                    val query = _state.value.search?.query
-                    if (whole && query != null && _state.value.currentSessionId == id) rerunSearchLocked(id, query)
                 }
             } finally {
                 synchronized(lock) {
@@ -810,7 +783,12 @@ class Workspace(
     private fun rerunSearchLocked(id: Long, query: String) {
         val blocks = _state.value.sessions.firstOrNull { it.id == id }?.blocks.orEmpty()
         val hits = TranscriptSearch.hits(blocks, query)
-        _state.update { st -> st.copy(search = st.search?.copy(hits = hits, index = 0)) }
+        // The match being looked at stays the one looked at, now further down the list.
+        _state.update { st ->
+            val shown = st.search?.current
+            val index = shown?.let { hits.indexOf(it) }?.takeIf { it >= 0 } ?: 0
+            st.copy(search = st.search?.copy(hits = hits, index = index))
+        }
     }
 
     /** Advances to the next match, the next one inside the same block first, wrapping around. */
@@ -1002,33 +980,6 @@ class Workspace(
     private fun rebuildAllSessions() {
         for (id in pipes.keys.toList()) refreshSession(id)
         _state.update { st -> st.copy(sessions = st.sessions.filter { it.id in pipes }) }
-    }
-
-    private class SessionPipe(
-        val journal: SessionJournal,
-        val parser: StreamParser,
-        var builder: TranscriptBuilder,
-    ) {
-        /** Sends a full-screen program's output to its screen; null while the session has no shell. */
-        var router: FullScreenRouter? = null
-
-        /**
-         * Where the stretches of the chat's history start in its journal, oldest first: one at the
-         * last clear (or the start), then one at every command after it.
-         */
-        var pieces: LongArray = longArrayOf(0L)
-
-        /** How many of [pieces], from the oldest, are not shown yet. */
-        var hidden: Int = 0
-
-        /** Whether the last stretch of the history has been read; a new chat has nothing to read. */
-        var loaded: Boolean = true
-
-        /** The history being read in the background, if any. */
-        var loading: Job? = null
-
-        /** Whether that reading goes on to the very start, for the search. */
-        var loadingWhole: Boolean = false
     }
 
     private class RestoredSession(

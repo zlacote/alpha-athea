@@ -213,6 +213,9 @@ fun TranscriptView(
                 onAreaResized(rows, cols)
             }
 
+            // Nothing yet while its history is read: the circle over the screen says so.
+            if (!session.loaded) return@BoxWithConstraints
+
             // An empty chat greets the same way in either view.
             if (session.blocks.isEmpty() && session.rawText.isBlank()) {
                 EmptyGreeting(animated = greetingAnimated, modifier = Modifier.align(Alignment.Center))
