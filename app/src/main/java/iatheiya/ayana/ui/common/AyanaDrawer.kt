@@ -59,6 +59,11 @@ class AyanaDrawerState internal constructor(private val scope: CoroutineScope) {
     fun open() = slideTo(1f)
     fun close() = slideTo(0f)
 
+    /** Shut at once, with no glide: for when it is out of sight anyway. */
+    fun shut() {
+        scope.launch { progress.snapTo(0f) }
+    }
+
     /**
      * Glides to an end, carrying on at the speed the finger left it with ([velocity], in drawer
      * widths per second) and easing out with no overshoot, so letting go never jerks it.

@@ -302,27 +302,27 @@ fun TranscriptView(
             // Offload chunking from main thread to avoid jank when scrolling tools.
             // Null until built for this session; a session shown before starts from what it showed.
             var builtItems by remember { mutableStateOf(memory.itemsFor(session.id)) }
+            // Each block's pieces, kept while the block is the same: a refresh while a command runs
+            // cuts up only the block that grew, not every long block in the chat again.
+            val pieceCache = remember { java.util.concurrent.ConcurrentHashMap<String, CutBlock>() }
             LaunchedEffect(views, viewportChunkSize, virtualizeLargeOutput) {
                 val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     val list = mutableListOf<DisplayItem>()
                     for (view in views) {
                         val block = view.block
                         if (block is OutputBlock && !view.collapsed && !virtualizeLargeOutput) {
-                            val plain = block.text.trimCommand()
-                            val lineCount = plain.count { it == '\n' } + 1
-                            val isHuge = lineCount > Ui.hugeLinesThreshold || plain.length > Ui.hugeCharsThreshold
-                            if (isHuge) {
-                                val annotated = block.styled.trimTrailingNewlines().toAnnotated()
-                                val starts = ArrayList<Int>()
-                                val chunks = chunkAnnotated(annotated, viewportChunkSize, starts)
-                                chunks.forEachIndexed { idx, chunk ->
-                                    list.add(DisplayItem.Chunk(block.id, chunk, starts[idx], idx, idx == 0, idx == chunks.lastIndex, block.exitCode, block.text))
-                                }
+                            val cut = pieceCache[block.id]
+                                ?.takeIf { it.styled === block.styled && it.exitCode == block.exitCode && it.size == viewportChunkSize }
+                                ?: CutBlock(block.styled, block.exitCode, viewportChunkSize, cutIntoPieces(block, viewportChunkSize))
+                                    .also { pieceCache[block.id] = it }
+                            if (cut.pieces.isNotEmpty()) {
+                                list.addAll(cut.pieces)
                                 continue
                             }
                         }
                         list.add(DisplayItem.Block(view))
                     }
+                    pieceCache.keys.retainAll(views.mapTo(HashSet()) { it.block.id })
                     list
                 }
                 builtItems = out
@@ -494,7 +494,19 @@ fun TranscriptView(
             // The height each piece of a large open output last had, so the output, folded into one
             // piece, glides down from that height instead of snapping to its folded size.
             val pieceHeights = remember(session.id) { HashMap<String, HashMap<Int, Int>>() }
-            CompositionLocalProvider(LocalFoldFollow provides foldFollow) {
+            // What the composer and the top bar cover of the list: a search match is brought above
+            // them, not merely somewhere inside the list, part of which lies under them.
+            val density = LocalDensity.current
+            val topCoverNow by rememberUpdatedState(with(density) { (contentTopPadding + Ui.contentPaddingV).toPx() })
+            val bottomCoverNow by rememberUpdatedState(contentBottomPaddingNow)
+            val bottomCoverFixed by rememberUpdatedState(with(density) { contentBottomPadding.toPx() })
+            val revealCover = remember(density) {
+                RevealCover(
+                    top = { topCoverNow },
+                    bottom = { bottomCoverNow?.let { with(density) { it().toPx() } } ?: bottomCoverFixed },
+                )
+            }
+            CompositionLocalProvider(LocalFoldFollow provides foldFollow, LocalRevealCover provides revealCover) {
                 LazyColumn(
                     state = listState,
                     reverseLayout = true,
@@ -1193,7 +1205,9 @@ private fun VirtualizedOutput(
                     val chunk = chunks[idx]
                     val start = starts.getOrElse(idx) { 0 }
                     val at = (currentAt - start).takeIf { currentAt >= 0 && it in 0 until chunk.length } ?: -1
-                    val reveal = rememberMatchReveal(at, matchTicket)
+                    // Inside a box with its own scroll: the box shows the match; the chat then
+                    // shows the box, so the covered parts are left to it.
+                    val reveal = rememberMatchReveal(at, matchTicket, insideBox = true)
                     ClearableSelection {
                         Text(
                             text = remember(chunk, ranges, currentAt) { chunk.withMatchRanges(ranges, start, currentAt) },
@@ -1378,8 +1392,9 @@ private class MatchReveal {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun rememberMatchReveal(at: Int, ticket: MatchTicket): MatchReveal {
+private fun rememberMatchReveal(at: Int, ticket: MatchTicket, insideBox: Boolean = false): MatchReveal {
     val reveal = remember { MatchReveal() }
+    val cover = if (insideBox) null else LocalRevealCover.current
     val pending = ticket.pending
     if (at >= 0 && pending != 0L) {
         LaunchedEffect(at, pending) {
@@ -1388,12 +1403,22 @@ private fun rememberMatchReveal(at: Int, ticket: MatchTicket): MatchReveal {
             val top = layout.getLineTop(line)
             val bottom = layout.getLineBottom(line)
             val room = (bottom - top) * MATCH_ROOM_LINES
-            reveal.requester.bringIntoView(Rect(0f, top - room, layout.size.width.toFloat(), bottom + room))
+            // The question is whether the match shows above the composer and below the top bar,
+            // not whether it is inside the list: the area asked for reaches under both, so the list
+            // moves until the match itself is clear of them, every time, not only on the first step.
+            val over = cover?.top?.invoke() ?: 0f
+            val under = cover?.bottom?.invoke() ?: 0f
+            reveal.requester.bringIntoView(Rect(0f, top - room - over, layout.size.width.toFloat(), bottom + room + under))
             ticket.spend(pending)
         }
     }
     return reveal
 }
+
+/** How much of the chat's list the top bar ([top]) and the composer ([bottom]) cover, in pixels. */
+internal class RevealCover(val top: () -> Float, val bottom: () -> Float)
+
+internal val LocalRevealCover = staticCompositionLocalOf<RevealCover?> { null }
 
 /** Lines kept in view above and below a match scrolled to. */
 private const val MATCH_ROOM_LINES = 2f
@@ -1565,5 +1590,22 @@ internal class TranscriptMemory {
     fun keepItems(sessionId: Long, built: List<DisplayItem>) {
         itemsSession = sessionId
         items = built
+    }
+}
+
+/** A block's pieces as last cut, with what they were cut from, to tell when they still hold. */
+internal class CutBlock(val styled: Any, val exitCode: Int?, val size: Int, val pieces: List<DisplayItem.Chunk>)
+
+/** A long output cut into screen-sized pieces, each its own list item; none for a short one. */
+private fun cutIntoPieces(block: OutputBlock, size: Int): List<DisplayItem.Chunk> {
+    val plain = block.text.trimCommand()
+    val lineCount = plain.count { it == '\n' } + 1
+    val isHuge = lineCount > Ui.hugeLinesThreshold || plain.length > Ui.hugeCharsThreshold
+    if (!isHuge) return emptyList()
+    val annotated = block.styled.trimTrailingNewlines().toAnnotated()
+    val starts = ArrayList<Int>()
+    val chunks = chunkAnnotated(annotated, size, starts)
+    return chunks.mapIndexed { idx, chunk ->
+        DisplayItem.Chunk(block.id, chunk, starts[idx], idx, idx == 0, idx == chunks.lastIndex, block.exitCode, block.text)
     }
 }

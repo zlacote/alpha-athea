@@ -16,7 +16,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -54,17 +54,17 @@ private fun GlowPulse(presence: Float, settings: AyanaSettings, modifier: Modifi
                 alpha = presence * pulse * peak
             }
             // Fades the ends out sideways, so the light has no hard edges.
-            .drawWithContent {
-                drawContent()
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        0f to Color.Transparent,
-                        0.25f to Color.Black,
-                        0.75f to Color.Black,
-                        1f to Color.Transparent,
-                    ),
-                    blendMode = BlendMode.DstIn,
+            .drawWithCache {
+                val ends = Brush.horizontalGradient(
+                    0f to Color.Transparent,
+                    0.25f to Color.Black,
+                    0.75f to Color.Black,
+                    1f to Color.Transparent,
                 )
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(brush = ends, blendMode = BlendMode.DstIn)
+                }
             }
             .background(Brush.verticalGradient(0f to glow, 1f to Color.Transparent)),
     )

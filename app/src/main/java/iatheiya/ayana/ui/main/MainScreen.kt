@@ -123,6 +123,9 @@ import iatheiya.ayana.ui.common.setStatusBarHidden
 import iatheiya.ayana.ui.liquid.LiquidBackdrop
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidBackdrop
+import iatheiya.ayana.ui.liquid.Edge
+import iatheiya.ayana.ui.liquid.edgeBlur
+import iatheiya.ayana.ui.liquid.edgeDim
 import iatheiya.ayana.ui.liquid.backdropGap
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
@@ -502,6 +505,17 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
         snapshotFlow { drawerState.isVisible }.collect { opening -> if (opening) focusManager.clearFocus() }
     }
 
+    // A screen opened from the drawer covers the chat; the drawer is put away behind it once it is
+    // covered, as messengers do, so going back shows the chat itself. Left open, it showed, cut and
+    // shifted, behind the screen being swiped away, and looked like a stray copy of the menu.
+    val drawerScope = rememberCoroutineScope()
+    fun shutDrawerBehind() {
+        drawerScope.launch {
+            delay(SCREEN_SWAP_MS.toLong())
+            drawerState.shut()
+        }
+    }
+
     AyanaDrawer(
         state = drawerState,
         // Drawer swipes must not fight with fullscreen overlays.
@@ -518,12 +532,19 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                 onTogglePin = viewModel::togglePin,
                 onDeleteSession = viewModel::requestDelete,
                 onOpenFavorites = if (state.workspace.settings.favoritesEnabled) {
-                    { viewModel.setShowFavorites(true) }
+                    {
+                        viewModel.setShowFavorites(true)
+                        shutDrawerBehind()
+                    }
                 } else {
                     null
                 },
-                onSettings = { viewModel.setShowSettings(true) },
+                onSettings = {
+                    viewModel.setShowSettings(true)
+                    shutDrawerBehind()
+                },
                 pulsePeriodMs = state.workspace.settings.glowPeriodMs,
+                pulseShown = { drawerState.isVisible },
             )
         },
     ) {
@@ -534,7 +555,9 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
         ) { padding ->
             val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-            val topScrimHeight = statusBarTop + Ui.topBarScrimHeight
+            // The soft edges at the top and the bottom: the same reach past each system bar.
+            val topScrimHeight = statusBarTop + Ui.edgeFadeExtent
+            val bottomEdgeHeight = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + Ui.edgeFadeExtent
             // Outer Box overlays TopBar/scrim above the Column so the menu
             // scrim covers the whole screen (transcript + composer + key row),
             // not just the transcript area — dismiss works from any tap.
@@ -644,12 +667,15 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                                 .fillMaxWidth()
                                 .height(topScrimHeight)
                                 .align(Alignment.TopStart)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color.Black,
-                                        1f to Color.Transparent,
-                                    )
-                                ),
+                                .edgeDim(Edge.Top),
+                        )
+                        // The same darkening at the bottom, from the very bottom, under the composer.
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(bottomEdgeHeight)
+                                .align(Alignment.BottomStart)
+                                .edgeDim(Edge.Bottom),
                         )
 
                         // The light of a running command comes down from the top edge, over the scrim and
@@ -660,6 +686,24 @@ private fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBac
                             modifier = Modifier.align(Alignment.TopCenter),
                         )
                     }
+                    // The blur of the soft edges: of what the glass sees, so it sits outside it,
+                    // over the chat and under the top buttons and the composer.
+                    Box(
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .zIndex(0.5f)
+                            .fillMaxWidth()
+                            .height(topScrimHeight)
+                            .edgeBlur(Edge.Top, composerBackdrop),
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomStart)
+                            .zIndex(0.5f)
+                            .fillMaxWidth()
+                            .height(bottomEdgeHeight)
+                            .edgeBlur(Edge.Bottom, composerBackdrop),
+                    )
                 }
 
                 // Back to the newest output: in the send button's column, centred on it and the

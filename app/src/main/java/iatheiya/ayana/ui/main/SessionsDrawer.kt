@@ -12,6 +12,11 @@ import iatheiya.ayana.ui.common.ContextMenuState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +66,9 @@ import iatheiya.ayana.session.SessionView
 import iatheiya.ayana.ui.common.AyanaPill
 import iatheiya.ayana.ui.common.AyanaPillIcon
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
+import iatheiya.ayana.ui.liquid.Edge
+import iatheiya.ayana.ui.liquid.edgeBlur
+import iatheiya.ayana.ui.liquid.edgeDim
 import iatheiya.ayana.ui.liquid.liquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
@@ -84,6 +92,8 @@ fun SessionsDrawerContent(
     onSettings: () -> Unit,
     /** The glow's period, which the dot of a running session pulses with. */
     pulsePeriodMs: Int,
+    /** Whether the drawer is out at all: a hidden drawer's dots stand still, costing no frames. */
+    pulseShown: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     // Stable sort: pinned rise to the top, original order preserved otherwise.
@@ -102,6 +112,8 @@ fun SessionsDrawerContent(
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
     // The dark tint sits between the glass and the rows, so the panel darkens and the text does not.
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
     Box(
         modifier
             .fillMaxHeight()
@@ -116,67 +128,78 @@ fun SessionsDrawerContent(
                 .liquidBackdrop(drawerBackdrop)
                 .liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, strong = true, flat = true),
         ) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(
-                            WindowInsetsSides.Start + WindowInsetsSides.Bottom
-                        )
-                    ),
-            ) {
-                Text(
-                    text = stringResource(R.string.drawer_sessions),
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                )
-
-                // Sessions area: scrollable list fills the space.
-                // Two tiers at the bottom: (1) full-width translucent panel
-                // to the screen edge, (2) compact pill on top — same pill as
-                // the top-right in MainScreen.
-                Box(Modifier.weight(1f)) {
-                    Box(Modifier.fillMaxSize()) {
-                        Column(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(bottom = 104.dp),
-                        ) {
-                            ordered.forEach { session ->
-                                SessionRow(
-                                    menuState = sessionMenu,
-                                    session = session,
-                                    selected = session.id == currentSessionId,
-                                    onSelect = { onSelectSession(session.id) },
-                                    onRename = { onRenameSession(session.id) },
-                                    onTogglePin = { onTogglePin(session.id) },
-                                    onDelete = { onDeleteSession(session.id) },
-                                    pulsePeriodMs = pulsePeriodMs,
-                                )
-                            }
-                        }
-
-                        // Tier 1: translucent full-width panel behind the pill,
-                        // starts a bit higher above the pill and gets darker at the bottom.
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(116.dp)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        0.30f to Color.Black.copy(alpha = Ui.drawerScrimA),
-                                        0.62f to Color.Black.copy(alpha = Ui.drawerScrimB),
-                                        1f to Color.Black.copy(alpha = Ui.drawerScrimC),
-                                    )
-                                ),
+            Box(Modifier.fillMaxSize()) {
+                // The list runs the whole height, under the title and the pill, which float over it
+                // on soft edges, so nothing is cut off by a band.
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = statusTop + DRAWER_TITLE_HEIGHT, bottom = navBottom + DRAWER_LIST_BOTTOM),
+                ) {
+                    ordered.forEach { session ->
+                        SessionRow(
+                            menuState = sessionMenu,
+                            session = session,
+                            selected = session.id == currentSessionId,
+                            onSelect = { onSelectSession(session.id) },
+                            onRename = { onRenameSession(session.id) },
+                            onTogglePin = { onTogglePin(session.id) },
+                            onDelete = { onDeleteSession(session.id) },
+                            pulsePeriodMs = pulsePeriodMs,
+                            pulseShown = pulseShown,
                         )
                     }
                 }
+                // The darkening of the soft edges is part of the drawer as it is seen, so the pill's
+                // glass shows it; their blur lies over the drawer, outside it.
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .height(statusTop + Ui.edgeFadeExtent)
+                        .edgeDim(Edge.Top),
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(navBottom + Ui.edgeFadeExtent)
+                        .edgeDim(Edge.Bottom),
+                )
             }
+        }
+
+        // The blur of the soft edges, of the drawer as it is seen, and the title over the top one.
+        Box(
+            Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .height(statusTop + Ui.edgeFadeExtent)
+                .edgeBlur(Edge.Top, drawerBackdrop),
+        )
+        Box(
+            Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .height(navBottom + Ui.edgeFadeExtent)
+                .edgeBlur(Edge.Bottom, drawerBackdrop),
+        )
+        Box(
+            Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))
+                .height(DRAWER_TITLE_HEIGHT)
+                .padding(horizontal = 20.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                text = stringResource(R.string.drawer_sessions),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
         }
 
         CompositionLocalProvider(LocalLiquidBackdrop provides drawerBackdrop) {
@@ -220,6 +243,7 @@ private fun SessionRow(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     pulsePeriodMs: Int,
+    pulseShown: () -> Boolean,
 ) {
     // Read here: the menu's items are composed in the drawer's menu layer, not in this row.
     val renameLabel = stringResource(R.string.menu_rename)
@@ -253,7 +277,7 @@ private fun SessionRow(
             Modifier.padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ProcessDot(running = session.running, periodMs = pulsePeriodMs)
+            ProcessDot(running = session.running, periodMs = pulsePeriodMs, shown = pulseShown)
             Text(
                 text = session.name,
                 style = MaterialTheme.typography.bodyLarge,
@@ -276,23 +300,37 @@ private fun SessionRow(
     }
 }
 
+/** A session's dot: hollow while it is idle, filled and pulsing while a command runs in it. */
 @Composable
-private fun ProcessDot(running: Boolean, periodMs: Int) {
+private fun ProcessDot(running: Boolean, periodMs: Int, shown: () -> Boolean) {
+    val color = MaterialTheme.colorScheme.primary
+    val visible by remember(shown) { derivedStateOf(shown) }
     Box(
         Modifier
             .size(9.dp)
             .clip(CircleShape)
             .then(
-                if (running) {
-                    // In step with the glow at the top: the same pulse, from the same clock.
-                    val pulse by rememberCommandPulse(periodMs)
-                    Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = DOT_DIM + (1 - DOT_DIM) * pulse))
-                } else {
-                    Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = Ui.dotAlpha))
+                when {
+                    running && visible -> {
+                        // In step with the glow at the top: the same pulse, from the same clock.
+                        val pulse by rememberCommandPulse(periodMs)
+                        Modifier.drawBehind { drawRect(color.copy(alpha = DOT_DIM + (1 - DOT_DIM) * pulse)) }
+                    }
+                    running -> Modifier.background(color.copy(alpha = Ui.dotAlpha))
+                    else -> Modifier.border(DOT_RING, color.copy(alpha = Ui.dotAlpha), CircleShape)
                 },
             ),
     )
 }
+
+/** The ring of an idle session's dot. */
+private val DOT_RING = 1.5.dp
+
+/** The drawer's title row, over the top soft edge; the list starts under it. */
+private val DRAWER_TITLE_HEIGHT = 52.dp
+
+/** Room at the end of the list, so its last row scrolls clear of the pill. */
+private val DRAWER_LIST_BOTTOM = 104.dp
 
 /** How faint a running session's dot gets between pulses. */
 private const val DOT_DIM = 0.25f

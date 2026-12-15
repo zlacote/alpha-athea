@@ -206,6 +206,7 @@ class WorkspaceTest {
         ws.addFavorite("ls -la")
         ws.addFavorite("pwd")
         assertEquals(listOf("ls -la", "pwd"), ws.state.value.favorites.map { it.text })
+        ws.persistTransientState()
 
         val reopened = workspace(storage)
         assertEquals(listOf("ls -la", "pwd"), reopened.state.value.favorites.map { it.text })
@@ -290,6 +291,8 @@ class WorkspaceTest {
         assertEquals(22, settings.outputFontSizeSp)
         assertTrue(settings.rawStream)
 
+        // Written a moment later, off the caller's thread; at once when the app pauses.
+        ws.persistTransientState()
         val reloaded = storage.loadSettings()
         assertEquals("/bin/custom", reloaded.shellPath)
         assertEquals(10, reloaded.previewLines)

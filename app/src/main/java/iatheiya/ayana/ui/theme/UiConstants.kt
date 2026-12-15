@@ -53,8 +53,16 @@ object Ui {
     val topBarHorizontalPadding = 10.dp
     val topBarTopPadding = 14.dp
     val topBarBottomPadding = 6.dp
-    val topBarScrimHeight = 30.dp
     val topBarContentTop = 62.dp
+
+    // ---- Soft edges -------------------------------------------------------
+    // The blur and darkening at the top and bottom of the chat and of the drawer: one set for all.
+    /** How far a soft edge reaches past the system bar it starts at. */
+    val edgeFadeExtent = topBarContentTop
+    /** How dark a soft edge is at the very edge. */
+    const val edgeDimAlpha = 0.6f
+    /** How much a soft edge blurs at the very edge: a light blur. */
+    val edgeBlur = 10.dp
 
 
     // ---- Composer ---------------------------------------------------------
@@ -127,9 +135,6 @@ object Ui {
     /** A bar that floats over the bottom edge: its margin from the sides, and its inner padding. */
     val floatingMarginH = 16.dp
     val floatingPaddingH = 4.dp
-    const val drawerScrimA = 0.28f
-    const val drawerScrimB = 0.62f
-    const val drawerScrimC = 0.92f
     const val dotAlpha = 0.85f
 
     // ---- Virtualization ---------------------------------------------------

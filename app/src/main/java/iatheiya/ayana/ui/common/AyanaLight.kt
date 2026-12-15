@@ -144,6 +144,10 @@ private class SpotLight {
     private val swellPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
     private val hue = ColorMatrix()
     private val dst = android.graphics.RectF()
+    /** The bright pass's band, made once for a size and moved each frame, not made anew. */
+    private var swell: LinearGradient? = null
+    private val swellFor = FloatArray(3) { -1f }
+    private val swellShift = android.graphics.Matrix()
 
     fun draw(canvas: android.graphics.Canvas, w: Int, h: Int, cycle: Float?) {
         // The picture is a square in the middle of the box, the emblem in its middle; it reaches a
@@ -177,10 +181,19 @@ private class SpotLight {
         val side = dst.width()
         val band = side / SWELL_WAVES
         val shift = band * cycle
-        swellPaint.shader = LinearGradient(
-            dst.left + shift, h - shift, dst.left + shift + band, h - shift - band,
+        val same = swellFor[0] == dst.left && swellFor[1] == h.toFloat() && swellFor[2] == band
+        val gradient = swell?.takeIf { same } ?: LinearGradient(
+            dst.left, h.toFloat(), dst.left + band, h - band,
             SWELL_COLOURS, SWELL_AT, Shader.TileMode.REPEAT,
-        )
+        ).also {
+            swell = it
+            swellFor[0] = dst.left
+            swellFor[1] = h.toFloat()
+            swellFor[2] = band
+        }
+        swellShift.setTranslate(shift, -shift)
+        gradient.setLocalMatrix(swellShift)
+        swellPaint.shader = gradient
         val layer = canvas.saveLayer(0f, 0f, w.toFloat(), h.toFloat(), layerPaint)
         layPaint.alpha = (255 * (1 - SWELL_FLOOR)).toInt()
         canvas.drawBitmap(image, null, dst, layPaint)

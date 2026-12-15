@@ -14,6 +14,8 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
@@ -37,6 +39,7 @@ import iatheiya.ayana.ui.theme.glass
 import iatheiya.ayana.ui.theme.glassFill
 import iatheiya.ayana.ui.theme.solidChrome
 import iatheiya.ayana.ui.theme.toPath
+import iatheiya.ayana.ui.theme.Ui
 import kotlin.math.roundToInt
 
 /**
@@ -238,3 +241,69 @@ fun Modifier.backdropGap(backdrop: LiquidBackdrop?, blur: Dp = GAP_BLUR): Modifi
 }
 
 private val GAP_BLUR = 24.dp
+
+/** Which edge of the screen a soft edge leans against. */
+enum class Edge { Top, Bottom }
+
+/**
+ * The soft edge at the top and bottom of a scrolling place: what is behind it blurs and darkens,
+ * most at the very edge, fading out on a curve with no line where it starts. One set of numbers
+ * ([Ui.edgeFadeExtent], [Ui.edgeDimAlpha], [Ui.edgeBlur]) for every such edge.
+ */
+@Composable
+fun Modifier.softEdge(edge: Edge, backdrop: LiquidBackdrop?): Modifier =
+    edgeBlur(edge, backdrop).edgeDim(edge)
+
+/** Only the darkening of [softEdge], for a place that is itself recorded into a backdrop. */
+fun Modifier.edgeDim(edge: Edge): Modifier = drawWithCache {
+    val brush = edgeBrush(edge, Ui.edgeDimAlpha)
+    onDrawBehind { drawRect(brush) }
+}
+
+/**
+ * Only the blur of [softEdge]: [backdrop] blurred, shown through a mask that is whole at the edge
+ * and fades out on the same curve as the darkening. Must sit outside what [backdrop] records.
+ */
+@Composable
+fun Modifier.edgeBlur(edge: Edge, backdrop: LiquidBackdrop?): Modifier {
+    val blurred = rememberGraphicsLayer()
+    val masked = rememberGraphicsLayer()
+    val placement = remember { GlassPlacement() }
+    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    return this
+        .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
+        .drawWithCache {
+            val mask = edgeBrush(edge, 1f)
+            val radius = Ui.edgeBlur.toPx()
+            val margin = radius * 2
+            val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
+            val own = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            if (blurred.renderEffect == null) blurred.renderEffect = steadyBlur(radius).asComposeRenderEffect()
+            masked.compositingStrategy = CompositingStrategy.Offscreen
+            onDrawBehind {
+                if (own.width <= 0 || own.height <= 0) return@onDrawBehind
+                val offset = placement.rootOrigin - backdrop.rootOrigin
+                blurred.record(this, layoutDirection, pixels) {
+                    drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
+                }
+                masked.record(this, layoutDirection, own) {
+                    translate(-margin, -margin) { drawLayer(blurred) }
+                    drawRect(mask, blendMode = BlendMode.DstIn)
+                }
+                drawLayer(masked)
+            }
+        }
+}
+
+/** Black, [peak] strong at [edge], easing to nothing away from it: flat at both ends of the curve. */
+private fun edgeBrush(edge: Edge, peak: Float): Brush {
+    val stops = Array(EDGE_STOPS + 1) { i ->
+        val t = i / EDGE_STOPS.toFloat()
+        val toward = if (edge == Edge.Top) 1f - t else t
+        val eased = toward * toward * (3f - 2f * toward)
+        t to Color.Black.copy(alpha = peak * eased)
+    }
+    return Brush.verticalGradient(*stops)
+}
+
+private const val EDGE_STOPS = 12

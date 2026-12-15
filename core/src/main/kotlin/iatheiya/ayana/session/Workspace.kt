@@ -109,8 +109,23 @@ class Workspace(
     /** Resolving a path touches the disk, and the projection is rebuilt often: each path is resolved once. */
     private val shownDirectories = ConcurrentHashMap<String, String>()
 
+    /**
+     * Files waiting to be written, the newest of each kind: written a moment later, off the
+     * caller's thread and outside [lock], so a slider dragged or a favourite added never waits for
+     * the disk, and output is never held up behind a write.
+     */
+    private val pendingWrites = ConcurrentHashMap<String, () -> Unit>()
+    private val writeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val writeGate = Any()
+
     init {
         restore()
+        scope.launch(dispatcher) {
+            for (signal in writeSignal) {
+                delay(WRITE_COALESCE_MS)
+                flushWrites()
+            }
+        }
         // Throttled refresh: heavy output produces many batches per second;
         // without throttling each one would trigger a full recomposition.
         scope.launch(dispatcher) {
@@ -560,15 +575,18 @@ class Workspace(
     }
 
     private fun saveFavorites(items: List<FavoriteCommand>) {
-        storage.saveFavorites(FavoritesIndex(items = items, nextFavoriteId = favoriteCounter + 1))
+        val index = FavoritesIndex(items = items, nextFavoriteId = favoriteCounter + 1)
+        writeLater("favorites") { storage.saveFavorites(index) }
         _state.update { it.copy(favorites = items) }
     }
 
     // -------------------------------------------------------------- key row
 
     fun setCustomKeys(keys: List<CustomKey>) {
-        storage.saveKeys(KeysIndex(items = keys))
-        _state.update { it.copy(customKeys = keys) }
+        synchronized(lock) {
+            writeLater("keys") { storage.saveKeys(KeysIndex(items = keys)) }
+            _state.update { it.copy(customKeys = keys) }
+        }
     }
 
     // ------------------------------------------------------------- placement
@@ -677,7 +695,7 @@ class Workspace(
             if (after.previewLines != before.previewLines || after.rawStream != before.rawStream) {
                 for (id in pipes.keys.toList()) refreshSession(id)
             }
-            storage.saveSettings(after)
+            writeLater("settings") { storage.saveSettings(after) }
         }
     }
 
@@ -694,14 +712,33 @@ class Workspace(
 
     /** Persists metadata (names, drafts, pins). Call on pause and before shutdown. */
     fun persistTransientState() {
-        synchronized(lock) {
+        val journals = synchronized(lock) {
             persistIndexLocked()
-            pipes.values.forEach { it.journal.flush() }
+            pipes.values.map { it.journal }
+        }
+        flushWrites()
+        journals.forEach { it.flush() }
+    }
+
+    /** Puts [write] in line as the newest of its [kind]; an older one still waiting is dropped. */
+    private fun writeLater(kind: String, write: () -> Unit) {
+        pendingWrites[kind] = write
+        writeSignal.trySend(Unit)
+    }
+
+    /** Writes whatever is waiting, now, on the caller's thread. One writer at a time, in order. */
+    private fun flushWrites() {
+        synchronized(writeGate) {
+            for (kind in pendingWrites.keys.toList()) {
+                val write = pendingWrites.remove(kind) ?: continue
+                runCatching(write).onFailure { AyanaLog.error("store", "could not save $kind", it) }
+            }
         }
     }
 
     /** Stops every shell and closes every journal. */
     fun close() {
+        flushWrites()
         synchronized(lock) {
             backends.values.forEach { it.terminate() }
             rawQueues.values.forEach { it.cancel() }
@@ -742,9 +779,8 @@ class Workspace(
         val items = metas.values.sortedBy { it.id }
         val nextId = maxOf(nextSessionIdValue, (items.maxOfOrNull { it.id } ?: 0L) + 1)
         nextSessionIdValue = nextId
-        storage.saveIndex(
-            SessionsIndex(items = items, nextSessionId = nextId, currentSessionId = _state.value.currentSessionId),
-        )
+        val index = SessionsIndex(items = items, nextSessionId = nextId, currentSessionId = _state.value.currentSessionId)
+        writeLater("index") { storage.saveIndex(index) }
     }
 
     private fun refreshSession(id: Long) {
@@ -817,6 +853,8 @@ class Workspace(
         const val HISTORY_CAP = 500
         const val SHARED_HISTORY_CAP = 2000
         const val REFRESH_INTERVAL_MS = 100L
+        /** How long a file write waits for newer changes of its kind, so a slider drag writes once. */
+        const val WRITE_COALESCE_MS = 250L
         const val EVENT_QUEUE_CAPACITY = 16
     }
 }

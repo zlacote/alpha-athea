@@ -7,6 +7,7 @@ import iatheiya.ayana.util.toast
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -678,13 +679,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun customFontFile(): File = storage.customFontFile()
 
     /** Copies a picked image in as the wallpaper; the new version makes every screen reload it. */
-    fun importWallpaper(uri: Uri, context: Context) = importAppearanceFile(
-        uri,
-        context,
-        storage.wallpaperFile(),
-        prepare = ::shrinkWallpaper,
-    ) {
-        workspace.updateSettings { it.copy(wallpaperVersion = System.currentTimeMillis()) }
+    fun importWallpaper(uri: Uri, context: Context) {
+        val version = System.currentTimeMillis()
+        importAppearanceFile(
+            uri,
+            context,
+            storage.wallpaperFile(),
+            // The picture made here is the one shown: kept, not decoded from the file again.
+            prepare = { file ->
+                val picture = shrinkWallpaper(file) ?: throw IllegalStateException("the wallpaper could not be prepared")
+                WallpaperCache.put(file, version, picture.asImageBitmap())
+            },
+        ) {
+            workspace.updateSettings { it.copy(wallpaperVersion = version) }
+        }
     }
 
     fun removeWallpaper() {
