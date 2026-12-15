@@ -158,7 +158,7 @@ class SessionJournal(private val file: File) {
                                 }
                             }
 
-                            else -> skipBytes(input, len)
+                            else -> skipBytes(input, len.toLong())
                         }
                         at = end
                     }
