@@ -496,7 +496,6 @@ fun TranscriptView(
             val pieceHeights = remember(session.id) { HashMap<String, HashMap<Int, Int>>() }
             // What the composer and the top bar cover of the list: a search match is brought above
             // them, not merely somewhere inside the list, part of which lies under them.
-            val density = LocalDensity.current
             val topCoverNow by rememberUpdatedState(with(density) { (contentTopPadding + Ui.contentPaddingV).toPx() })
             val bottomCoverNow by rememberUpdatedState(contentBottomPaddingNow)
             val bottomCoverFixed by rememberUpdatedState(with(density) { contentBottomPadding.toPx() })
