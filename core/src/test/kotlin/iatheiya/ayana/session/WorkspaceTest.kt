@@ -53,7 +53,7 @@ class WorkspaceTest {
 
         assertEquals(listOf("ls -la\n"), started.single().written)
         val session = ws.state.value.sessions.single()
-        assertEquals("", session.draft)
+        assertEquals("", ws.composer.value.draft)
         assertEquals("ls -la", (session.blocks.single().block as CommandBlock).text)
     }
 
@@ -66,9 +66,9 @@ class WorkspaceTest {
         ws.sendDraft()
 
         ws.updateDraft("git")
-        assertEquals("git log", ws.state.value.suggestion)
+        assertEquals("git log", ws.composer.value.suggestion)
         ws.acceptSuggestion()
-        assertEquals("git log", ws.state.value.sessions.single().draft)
+        assertEquals("git log", ws.composer.value.draft)
     }
 
     @Test
@@ -77,7 +77,7 @@ class WorkspaceTest {
         ws.updateDraft("Something")
         ws.placeCommand("cp '/x/a.txt' ./")
 
-        assertEquals("Something\ncp '/x/a.txt' ./", ws.state.value.sessions.single().draft)
+        assertEquals("Something\ncp '/x/a.txt' ./", ws.composer.value.draft)
         assertTrue(started.single().written.isEmpty())
     }
 
@@ -89,7 +89,7 @@ class WorkspaceTest {
         ws.placeCommand("cp '/x/a.txt' ./")
 
         assertEquals(listOf("cp '/x/a.txt' ./\n"), started.single().written)
-        assertEquals("Something", ws.state.value.sessions.single().draft)
+        assertEquals("Something", ws.composer.value.draft)
     }
 
     @Test
@@ -98,7 +98,7 @@ class WorkspaceTest {
         ws.updateDraft("ls")
         ws.placePath("'/data/a b.txt'")
 
-        assertEquals("ls '/data/a b.txt'", ws.state.value.sessions.single().draft)
+        assertEquals("ls '/data/a b.txt'", ws.composer.value.draft)
     }
 
     @Test
@@ -380,12 +380,12 @@ class WorkspaceTest {
     fun `a favourite goes on a line of its own`() = runTest {
         val ws = workspace()
         ws.insertOnNewLine("ls")
-        assertEquals("ls", ws.state.value.sessions.single().draft)
+        assertEquals("ls", ws.composer.value.draft)
         ws.insertOnNewLine("pwd")
-        assertEquals("ls\npwd", ws.state.value.sessions.single().draft)
+        assertEquals("ls\npwd", ws.composer.value.draft)
         ws.updateDraft("echo\n")
         ws.insertOnNewLine("date")
-        assertEquals("echo\ndate", ws.state.value.sessions.single().draft)
+        assertEquals("echo\ndate", ws.composer.value.draft)
     }
 
     @Test
@@ -395,10 +395,13 @@ class WorkspaceTest {
         ws.sendDraft()
         val before = ws.state.value.sessions.single().blocks
 
+        val whole = ws.state.value
         ws.updateDraft("ls -la /tmp")
 
         assertSame(before, ws.state.value.sessions.single().blocks)
-        assertEquals("ls -la /tmp", ws.state.value.sessions.single().draft)
+        // Nothing but the composer's own text changes as a letter is typed.
+        assertSame(whole, ws.state.value)
+        assertEquals("ls -la /tmp", ws.composer.value.draft)
     }
 
     @Test

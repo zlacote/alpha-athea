@@ -50,6 +50,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
@@ -281,8 +282,6 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                 BottomBar(
                     viewModel = viewModel,
                     state = state,
-                    draft = if (current != null) current.draft.orEmpty() else "",
-                    suggestion = if (state.workspace.search == null) state.workspace.suggestion else null,
                     composerBackdrop = composerBackdrop,
                     onSendBounds = { sendBounds = it },
                     onPanelBounds = { panelBounds = it },
@@ -473,22 +472,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
 
     // ---- Fullscreen overlays -------------------------------------------
 
-    if (state.editorExpanded && current != null) {
-        val composerFocus = LocalComposerFocus.current
-        EditorOverlay(
-            draft = current.draft,
-            onDraftChange = viewModel::onComposerTextChange,
-            selection = state.composerSelection,
-            onSelectionChange = viewModel::setComposerSelection,
-            onSend = viewModel::sendFromExpandedEditor,
-            onClose = {
-                // Writing goes on in the composer: it takes the focus before the editor goes, so the
-                // keyboard stays up instead of dropping and coming back.
-                runCatching { composerFocus?.requestFocus() }
-                viewModel.setEditorExpanded(false)
-            },
-        )
-    }
+    if (state.editorExpanded && current != null) ExpandedEditor(viewModel)
 
     state.selectTextPayload?.let { payload ->
         SelectTextScreen(text = payload, onClose = viewModel::dismissSelectText)
@@ -565,3 +549,24 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     }
 }
 
+
+/** The editor opened over the screen: it reads the words itself, so typing in it is its own affair. */
+@Composable
+private fun ExpandedEditor(viewModel: MainViewModel) {
+    val composer by viewModel.composer.collectAsState()
+    val selection by viewModel.composerSelection.collectAsState()
+    val composerFocus = LocalComposerFocus.current
+    EditorOverlay(
+        draft = composer.draft,
+        onDraftChange = viewModel::onComposerTextChange,
+        selection = selection,
+        onSelectionChange = viewModel::setComposerSelection,
+        onSend = viewModel::sendFromExpandedEditor,
+        onClose = {
+            // Writing goes on in the composer: it takes the focus before the editor goes, so the
+            // keyboard stays up instead of dropping and coming back.
+            runCatching { composerFocus?.requestFocus() }
+            viewModel.setEditorExpanded(false)
+        },
+    )
+}

@@ -61,6 +61,11 @@ class Workspace(
     private val _state = MutableStateFlow(WorkspaceState())
     val state: StateFlow<WorkspaceState> = _state.asStateFlow()
 
+    // The open chat's draft and its suggestion, apart from [state]: a typed letter changes only
+    // this, so nothing but the composer has to look again.
+    private val _composer = MutableStateFlow(ComposerText())
+    val composer: StateFlow<ComposerText> = _composer.asStateFlow()
+
     /**
      * One-shot notifications. Each event is delivered to exactly one collector
      * and waits in the queue until someone collects it, so a rotation does not
@@ -215,6 +220,7 @@ class Workspace(
                 // Only the open chat is read and gets a shell now; every other one when it is
                 // first opened, instead of all of them at once on every start.
                 openLocked(open)
+                publishComposerLocked()
             }
         }
     }
@@ -459,6 +465,7 @@ class Workspace(
         synchronized(lock) {
             _state.update { it.copy(currentSessionId = id, search = null) }
             openLocked(id)
+            publishComposerLocked()
             // Its shell may have been sized for another screen (the keyboard was up, the window
             // was split): it learns the size the chat has now.
             backends[id]?.resize(lastRows, lastCols)
@@ -496,6 +503,7 @@ class Workspace(
                 createSessionLocked()
             } else {
                 _state.update { it.copy(currentSessionId = successor, search = null) }
+                publishComposerLocked()
                 persistIndexLocked()
             }
             rebuildAllSessions()
@@ -520,11 +528,8 @@ class Workspace(
             // Only the draft changes: the transcript keeps its block list, so the
             // transcript view does not redo its layout work on every key press.
             metas[id] = current.copy(draft = text)
-            _state.update { st ->
-                st.copy(sessions = st.sessions.map { if (it.id == id) it.copy(draft = text) else it })
-            }
+            publishComposerLocked()
         }
-        updateSuggestion(id, text)
     }
 
     /** Submits the draft. Returns false when there was nothing to send. */
@@ -537,8 +542,10 @@ class Workspace(
             // The draft is cleared before the command goes in, so the screen gets both in one
             // update: the words leave the composer in the very frame the message appears.
             metas[id]?.let { metas[id] = it.copy(draft = "") }
-            // Shown by the submit's own refresh; without a submit, by its own.
+            // Shown by the submit's own refresh; without a submit, by its own. The composer is
+            // cleared after, so the words never leave it before the message is there.
             if (!submit(id, draft)) refreshSession(id)
+            publishComposerLocked()
         }
         // Kept on disk away from the caller's thread: a file write in the moment of sending
         // showed as a stall in the message's flight.
@@ -586,15 +593,18 @@ class Workspace(
     /** Tab with a visible suggestion: take the whole command. */
     fun acceptSuggestion() {
         val id = _state.value.currentSessionId ?: return
-        val suggestion = _state.value.suggestion ?: return
-        // A suggestion left over from an earlier draft is not shown on an empty field, so it is not taken.
-        val draft = _state.value.sessions.firstOrNull { it.id == id }?.draft.orEmpty()
-        if (draft.isEmpty()) return
-        // All of it, the lines not yet shown included: it is shown a line at a time only so that
-        // it never covers what is being written.
-        if (suggestionStep(draft, suggestion) == null) return
-        mutateMeta(id) { it.copy(draft = suggestion) }
-        _state.update { it.copy(suggestion = null) }
+        synchronized(lock) {
+            val suggestion = _composer.value.suggestion ?: return
+            // A suggestion left over from an earlier draft is not shown on an empty field, so it is not taken.
+            val draft = metas[id]?.draft.orEmpty()
+            if (draft.isEmpty()) return
+            // All of it, the lines not yet shown included: it is shown a line at a time only so that
+            // it never covers what is being written.
+            if (suggestionStep(draft, suggestion) == null) return
+            metas[id]?.let { metas[id] = it.copy(draft = suggestion) }
+            persistIndexLocked()
+            publishComposerLocked(suggest = false)
+        }
     }
 
     /**
@@ -643,18 +653,18 @@ class Workspace(
     }
 
     /**
-     * Ghost-text suggestion: the newest history command that extends the
-     * current draft, zsh-autosuggestions style.
+     * Shows the open chat's draft in the composer, with its ghost-text suggestion: the newest
+     * command sent in it that extends the draft, zsh-autosuggestions style.
      */
-    private fun updateSuggestion(id: Long, draft: String) {
-        val suggestion = if (!_state.value.settings.autocompleteEnabled || draft.isEmpty()) {
+    private fun publishComposerLocked(suggest: Boolean = true) {
+        val id = _state.value.currentSessionId
+        val draft = id?.let { metas[it]?.draft }.orEmpty()
+        val suggestion = if (!suggest || id == null || !_state.value.settings.autocompleteEnabled || draft.isEmpty()) {
             null
         } else {
-            synchronized(lock) {
-                histories[id]?.lastOrNull { it != draft && it.startsWith(draft) }
-            }
+            histories[id]?.lastOrNull { it != draft && it.startsWith(draft) }
         }
-        _state.update { it.copy(suggestion = suggestion) }
+        _composer.value = ComposerText(sessionId = id, draft = draft, suggestion = suggestion)
     }
 
     /** Sends [text] to the session's shell and shows it in the transcript; false when it could not. */
@@ -766,7 +776,7 @@ class Workspace(
 
     private fun currentDraft(): String {
         val state = _state.value
-        return state.sessions.firstOrNull { it.id == state.currentSessionId }?.draft.orEmpty()
+        return synchronized(lock) { state.currentSessionId?.let { metas[it]?.draft }.orEmpty() }
     }
 
     // ----------------------------------------------------------------- search
@@ -848,12 +858,8 @@ class Workspace(
             val before = _state.value.settings
             val after = transform(before).withinBounds()
             if (after == before) return
-            _state.update {
-                it.copy(
-                    settings = after,
-                    suggestion = if (after.autocompleteEnabled) it.suggestion else null,
-                )
-            }
+            _state.update { it.copy(settings = after) }
+            if (after.autocompleteEnabled != before.autocompleteEnabled) publishComposerLocked()
             if (after.previewLines != before.previewLines) {
                 pipes.values.forEach { it.builder.applyPreviewLines(after.previewLines) }
             }
@@ -928,6 +934,7 @@ class Workspace(
         attachEngine(id, settings.shellPath)
         refreshSession(id)
         _state.update { it.copy(currentSessionId = id, search = null) }
+        publishComposerLocked()
         persistIndexLocked()
     }
 
@@ -937,6 +944,7 @@ class Workspace(
             metas[id] = transform(current)
             if (persist) persistIndexLocked()
             refreshSession(id)
+            publishComposerLocked()
         }
     }
 
@@ -958,7 +966,6 @@ class Workspace(
             name = meta.name,
             pinned = meta.pinned,
             rawStream = rawStream,
-            draft = meta.draft,
             blocks = snapshot.blocks,
             running = snapshot.running,
             rawText = snapshot.rawText,

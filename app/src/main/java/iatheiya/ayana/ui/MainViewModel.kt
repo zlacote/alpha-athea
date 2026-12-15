@@ -23,6 +23,7 @@ import iatheiya.ayana.data.INTRO_UNSET
 import iatheiya.ayana.engine.NativeShellEngine
 import iatheiya.ayana.session.Attachments
 import iatheiya.ayana.session.CommandRecall
+import iatheiya.ayana.session.ComposerText
 import iatheiya.ayana.session.EngineFactory
 import iatheiya.ayana.session.Workspace
 import iatheiya.ayana.session.WorkspaceEvent
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -64,8 +66,6 @@ data class UiState(
     val stickyPrefix: String? = null,
     /** True when the armed [stickyPrefix] came from a locked key, so it survives each key until pressed again. */
     val stickyLock: Boolean = false,
-    /** Selection in the composer; null means a caret at the end of the draft. */
-    val composerSelection: TextRange? = null,
     val showSettings: Boolean = false,
     val showFavorites: Boolean = false,
     val showKeys: Boolean = false,
@@ -96,6 +96,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private val _state = MutableStateFlow(UiState())
+
+    /**
+     * The composer's text and the suggestion for it, and its selection: apart from [state], so a
+     * typed letter or a moved caret changes only what the composer looks at.
+     */
+    val composer: StateFlow<ComposerText> get() = workspace.composer
+    private val _selection = MutableStateFlow<TextRange?>(null)
+
+    /** Selection in the composer; null means a caret at the end of the draft. */
+    val composerSelection: StateFlow<TextRange?> = _selection.asStateFlow()
     val state: StateFlow<UiState> = _state
 
 
@@ -267,7 +277,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentRecall()?.reset()
         keepCaret()
         workspace.newSession()
-        _state.update { it.copy(composerSelection = null) }
+        _selection.value = null
     }
 
     fun selectSession(id: Long) {
@@ -275,7 +285,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keepCaret()
         workspace.selectSession(id)
         // Back where it was in this chat's draft (kept inside it, should the draft be shorter now).
-        _state.update { it.copy(composerSelection = caretBySession[id]) }
+        _selection.value = caretBySession[id]
     }
 
     /** Where the caret was in each chat's draft, so coming back to a chat finds it there. */
@@ -283,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun keepCaret() {
         val id = _state.value.workspace.currentSessionId ?: return
-        val selection = _state.value.composerSelection
+        val selection = _selection.value
         if (selection == null) caretBySession.remove(id) else caretBySession[id] = selection
     }
 
@@ -352,17 +362,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** A favourite into the composer, on a line of its own. */
     fun insertFavorite(text: String) {
         workspace.insertOnNewLine(text)
-        _state.update { it.copy(composerSelection = null) }
+        _selection.value = null
     }
 
     fun insertIntoDraft(text: String) {
         workspace.insertIntoDraft(text)
-        _state.update { it.copy(composerSelection = null) }
+        _selection.value = null
     }
 
     fun acceptSuggestion() {
         workspace.acceptSuggestion()
-        _state.update { it.copy(composerSelection = null) }
+        _selection.value = null
     }
 
     /**
@@ -396,20 +406,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sendDirectText(key.sequence)
             return
         }
-        val draftLength = session.draft.orEmpty().length
+        val draftLength = workspace.composer.value.draft.length
         when (key) {
             CursorKey.UP -> recallCommand(older = true)
             CursorKey.DOWN -> recallCommand(older = false)
             CursorKey.LEFT -> moveCaret(-1)
             CursorKey.RIGHT -> moveCaret(1)
-            CursorKey.HOME -> _state.update { it.copy(composerSelection = TextRange(0)) }
-            CursorKey.END -> _state.update { it.copy(composerSelection = TextRange(draftLength)) }
+            CursorKey.HOME -> _selection.value = TextRange(0)
+            CursorKey.END -> _selection.value = TextRange(draftLength)
             CursorKey.PAGE_UP -> _pageScroll.tryEmit(-1)
             CursorKey.PAGE_DOWN -> _pageScroll.tryEmit(1)
         }
     }
 
-    fun setComposerSelection(selection: TextRange) = _state.update { it.copy(composerSelection = selection) }
+    fun setComposerSelection(selection: TextRange) {
+        _selection.value = selection
+    }
 
     /** Each session walks its own drafts (and the shared history) with its own recall. */
     private val recalls = HashMap<Long, CommandRecall>()
@@ -425,18 +437,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val session = state.sessions.firstOrNull { it.id == state.currentSessionId } ?: return
         val recall = currentRecall() ?: return
         recall.setsAside = state.settings.downSetsDraftAside
-        val draft = session.draft.orEmpty()
+        val draft = workspace.composer.value.draft
         val history = workspace.commandHistory()
         val text = (if (older) recall.up(history, draft) else recall.down(history, draft)) ?: return
         workspace.updateDraft(text)
-        _state.update { it.copy(composerSelection = null) }
+        _selection.value = null
     }
 
     private fun moveCaret(delta: Int) {
-        val state = _state.value.workspace
-        val draft = state.sessions.firstOrNull { it.id == state.currentSessionId }?.draft.orEmpty()
-        val caret = _state.value.composerSelection?.end ?: draft.length
-        _state.update { it.copy(composerSelection = TextRange((caret + delta).coerceIn(0, draft.length))) }
+        val draft = workspace.composer.value.draft
+        val caret = _selection.value?.end ?: draft.length
+        _selection.value = TextRange((caret + delta).coerceIn(0, draft.length))
     }
 
     fun onTranscriptAreaResized(rows: Int, cols: Int) = workspace.onAreaResized(rows, cols)
@@ -497,8 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun currentDraft(): String {
-        val ws = _state.value.workspace
-        return ws.sessions.firstOrNull { it.id == ws.currentSessionId }?.draft.orEmpty()
+        return workspace.composer.value.draft
     }
 
     // ------------------------------------------------------------ attachments

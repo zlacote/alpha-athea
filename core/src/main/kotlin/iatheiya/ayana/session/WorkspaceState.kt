@@ -7,13 +7,12 @@ import iatheiya.ayana.data.CustomKey
 import iatheiya.ayana.screen.ScreenSnapshot
 import iatheiya.ayana.transcript.BlockView
 
-/** Everything one session shows. The draft lives in the session's metadata, not in the transcript. */
+/** Everything one session shows. Its draft is apart, in [ComposerText], so typing changes nothing here. */
 data class SessionView(
     val id: Long,
     val name: String,
     val pinned: Boolean,
     val rawStream: Boolean,
-    val draft: String,
     val blocks: List<BlockView>,
     val running: Boolean,
     val rawText: String,
@@ -53,6 +52,12 @@ data class WorkspaceState(
     val customKeys: List<CustomKey> = emptyList(),
     val settings: AyanaSettings = AyanaSettings(),
     val search: SearchState? = null,
+)
+
+/** What the composer shows: the open chat's draft and the command suggested to complete it. */
+data class ComposerText(
+    val sessionId: Long? = null,
+    val draft: String = "",
     val suggestion: String? = null,
 )
 

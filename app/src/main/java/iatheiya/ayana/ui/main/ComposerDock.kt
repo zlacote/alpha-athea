@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -68,8 +69,6 @@ import iatheiya.ayana.ui.theme.Ui
 internal fun BottomBar(
     viewModel: MainViewModel,
     state: UiState,
-    draft: String,
-    suggestion: String?,
     composerBackdrop: LiquidBackdrop?,
     onSendBounds: (Rect) -> Unit,
     onPanelBounds: (Rect) -> Unit,
@@ -81,6 +80,11 @@ internal fun BottomBar(
     // the key row. Without this modifier both children fell to the top-start
     // corner of the screen.
     val keyRowShown = state.workspace.settings.keyRowVisible && state.workspace.search == null
+    // The words, read here and not by the screen around: a typed letter is the composer's alone.
+    val composer by viewModel.composer.collectAsState()
+    val selection by viewModel.composerSelection.collectAsState()
+    val draft = if (composer.sessionId == state.workspace.currentSessionId) composer.draft else ""
+    val suggestion = if (state.workspace.search == null) composer.suggestion else null
     val current = state.workspace.sessions.firstOrNull { it.id == state.workspace.currentSessionId }
     // With the key row shown, the panel and the keys are one glass container:
     // rounded on top, flat at the bottom, one lens over both, so they refract as one surface.
@@ -118,7 +122,7 @@ internal fun BottomBar(
             onSearchPrevious = viewModel::previousSearchMatch,
             onExitSearch = viewModel::exitSearch,
             enterSends = state.workspace.settings.enterSends,
-            selection = state.composerSelection,
+            selection = selection,
             onSelectionChange = viewModel::setComposerSelection,
             composerBackdrop = composerBackdrop,
             directory = current?.directory,
