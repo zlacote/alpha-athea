@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -76,12 +76,12 @@ fun TopBar(
 
             // The pill fades out while the menu is open, so its buttons do not sit uselessly
             // behind the panel; it fades back once the menu closes, so neither is abrupt.
-            val pillAlpha by animateFloatAsState(
+            val pillAlpha = animateFloatAsState(
                 targetValue = if (menu.expanded) 0f else 1f,
                 animationSpec = tween(durationMillis = 140),
                 label = "pillAlpha",
             )
-            AyanaPill(modifier = Modifier.alpha(pillAlpha)) {
+            AyanaPill(modifier = Modifier.graphicsLayer { alpha = pillAlpha.value }) {
                 if (hasMessages) {
                     AyanaPillIcon(
                         icon = Icons.Default.Add,

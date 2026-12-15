@@ -1,13 +1,5 @@
 package iatheiya.ayana.ui.main
 
-import androidx.compose.animation.core.keyframes
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.Offset
 import iatheiya.ayana.ui.common.rememberTextFollow
 import iatheiya.ayana.ui.common.TextFollowEffect
 import iatheiya.ayana.ui.common.LocalScreenInFront

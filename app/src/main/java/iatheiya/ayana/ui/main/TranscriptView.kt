@@ -54,7 +54,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.onSizeChanged
@@ -607,7 +606,7 @@ private fun RawText(text: String, query: String?) {
 @Composable
 internal fun BlinkingCursor() {
     val transition = rememberInfiniteTransition(label = "cursor")
-    val alpha by transition.animateFloat(
+    val alpha = transition.animateFloat(
         initialValue = 1f,
         targetValue = 0.1f,
         animationSpec = infiniteRepeatable(
@@ -621,7 +620,8 @@ internal fun BlinkingCursor() {
         style = codeStyle(),
         color = MaterialTheme.colorScheme.primary,
         modifier = Modifier
-            .alpha(alpha)
+            // Read while drawing, so the blink repaints without recomposing.
+            .graphicsLayer { this.alpha = alpha.value }
             .padding(top = Ui.keyRowPaddingV),
     )
 }
