@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.theme.AccentColor
 import androidx.compose.ui.draw.alpha
 import iatheiya.ayana.ui.common.AyanaPage
 import android.net.Uri
@@ -322,6 +323,15 @@ private fun TintChooser(state: AppearanceState, actions: AppearanceActions) {
         title = stringResource(R.string.appearance_tint_soft),
         checked = state.tintSoft,
         onChange = actions.onTintSoftChange,
+        enabled = on,
+    )
+    SettingsDivider()
+    // The panels take the colour too, glass or solid (with glass off).
+    SwitchRow(
+        title = stringResource(R.string.glass_tint),
+        subtitle = stringResource(R.string.glass_tint_desc),
+        checked = on && AccentColor.tintsGlass,
+        onChange = { AccentColor.tintsGlass = it },
         enabled = on,
     )
     if (picking) {

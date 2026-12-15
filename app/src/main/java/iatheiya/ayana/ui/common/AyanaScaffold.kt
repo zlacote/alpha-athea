@@ -1,5 +1,7 @@
 package iatheiya.ayana.ui.common
 
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.statusBars
@@ -62,14 +64,18 @@ fun AyanaScaffold(
     val backdrop = rememberLiquidBackdrop()
     val background = MaterialTheme.colorScheme.background
 
-    Surface(color = background, modifier = modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalLiquidBackdrop provides backdrop) {
+    // Swapped with another screen that has the same back button, this one's content moves while
+    // the button stays put, drawn by one of the two.
+    val motion = LocalPageMotion.current
+    Surface(color = if (motion != null) Color.Transparent else background, modifier = modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalLiquidBackdrop provides backdrop, LocalPageMotion provides null) {
             Box(Modifier.fillMaxSize()) {
                 // The overlay is recorded together with the content, so whatever it draws (a key
                 // being dragged) is refracted by the back button when it passes beneath it.
                 Box(
                     Modifier
                         .fillMaxSize()
+                        .then(motion?.content?.background(background) ?: Modifier)
                         .liquidBackdrop(backdrop, background),
                 ) {
                     Column(
@@ -85,21 +91,27 @@ fun AyanaScaffold(
                     }
                     overlay()
                 }
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(start = Ui.topBarHorizontalPadding, top = Ui.topBarTopPadding),
-                ) {
-                    AyanaRoundButton(onClick = onBack) {
-                        Icon(
-                            backIcon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
+                if (motion == null || motion.showsBack) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(start = Ui.topBarHorizontalPadding, top = Ui.topBarTopPadding),
+                    ) {
+                        AyanaRoundButton(onClick = onBack) {
+                            Icon(
+                                backIcon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
-                floating()
+                if (motion == null) {
+                    floating()
+                } else {
+                    Box(Modifier.matchParentSize().then(motion.floating)) { floating() }
+                }
             }
         }
     }

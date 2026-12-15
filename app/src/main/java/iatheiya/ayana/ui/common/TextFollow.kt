@@ -1,7 +1,6 @@
 package iatheiya.ayana.ui.common
 
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,9 +46,8 @@ class TextFollow(val scroll: ScrollState) {
     internal var finger by mutableStateOf<Offset?>(null)
     /** This press is stretching a selection: held past the field, it carries it on. */
     internal var selectingPress by mutableStateOf(false)
-    /** Where the last touch on the field was, and when (uptime, ms): for where a tap meant to go. */
-    private var lastTouch: Offset? = null
-    private var lastTouchAt = 0L
+    /** The word the press first selected: the selection always keeps it, and grows from it. */
+    private var pressWord: TextRange? = null
     /** Room on screen above and below the field: how far a finger can go past each edge. */
     internal var roomAbove = 0f
     internal var roomBelow = 0f
@@ -70,14 +68,33 @@ class TextFollow(val scroll: ScrollState) {
                 (at.y > scroll.viewportSize && scroll.canScrollForward)
         }
 
-    fun fingerAt(position: Offset?, uptimeMillis: Long) {
+    fun fingerAt(position: Offset?) {
         finger = position
-        if (position != null) {
-            lastTouch = position
-            lastTouchAt = uptimeMillis
-        } else {
+        if (position == null) {
             selectingPress = false
+            pressWord = null
         }
+    }
+
+    /** The place in the text under the finger, as the text is now scrolled. */
+    fun offsetUnderFinger(): Int? {
+        val at = finger ?: return null
+        val result = layout ?: return null
+        return result.getOffsetForPosition(Offset(at.x, at.y + scroll.value - textTop))
+    }
+
+    /**
+     * A finger stretching a selection decides it alone, by where it is: the field's own idea is
+     * taken from where the drag began, and goes wrong once the text has scrolled under the finger.
+     */
+    val fingerSelects: Boolean get() = selectingPress && finger != null && pressWord != null
+
+    /** The selection reaching [offset]: from the first word's far side, so the word stays in it. */
+    fun selectionTo(offset: Int): TextRange {
+        val word = pressWord ?: return TextRange(offset)
+        val start = minOf(word.start, word.end)
+        val end = maxOf(word.start, word.end)
+        return if (offset >= start) TextRange(start, maxOf(offset, end)) else TextRange(end, offset)
     }
 
     fun room(above: Float, below: Float) {
@@ -86,24 +103,29 @@ class TextFollow(val scroll: ScrollState) {
     }
 
     /**
-     * A caret a tap put just before the last character of a line the text runs on past (a long
-     * word broken at the field's edge), where the tap was past the middle of that character: the
-     * tap meant after it. After it is the same place in the text as the start of the next line,
-     * and is shown there; without this, the end of such a line could not be reached at all.
+     * The caret stands after the last character of a line the text runs on past (a long word
+     * broken at the field's edge), and is shown there, at the end of that line. The same place in
+     * the text is also the start of the next line, where the field itself would show it.
      */
-    fun meantByTap(selection: TextRange, nowMillis: Long): TextRange {
-        if (!selection.collapsed) return selection
-        val touch = lastTouch ?: return selection
-        if (nowMillis - lastTouchAt > TAP_FRESH_MS) return selection
-        val result = layout ?: return selection
+    var caretAtLineEnd by mutableStateOf<Int?>(null)
+    /** When (uptime, ms) the caret was put at a line's end. */
+    var caretAtLineEndSince = 0L
+
+    /**
+     * Where a tap at [position] (the field's own place) means the caret to go, when it is the end
+     * of a line the text runs on past: past the middle of that line's last character. The field
+     * itself cannot put the caret there; null for every other tap, which the field handles.
+     */
+    fun lineEndTappedAt(position: Offset): Int? {
+        val result = layout ?: return null
         val text = result.layoutInput.text
-        val line = result.getLineForVerticalPosition(touch.y + scroll.value - textTop)
+        if (text.isEmpty()) return null
+        val line = result.getLineForVerticalPosition(position.y + scroll.value - textTop)
         val end = result.getLineEnd(line)
-        if (end >= text.length || end < 1 || selection.start != end - 1) return selection
-        if (text[end - 1].isWhitespace()) return selection
+        if (end >= text.length || end < 1) return null
+        if (text[end - 1].isWhitespace()) return null
         val charLeft = result.getHorizontalPosition(end - 1, usePrimaryDirection = true)
-        if (touch.x < (charLeft + result.getLineRight(line)) / 2f) return selection
-        return TextRange(end)
+        return if (position.x >= (charLeft + result.getLineRight(line)) / 2f) end else null
     }
 
     fun laidOut(result: TextLayoutResult) {
@@ -131,7 +153,10 @@ class TextFollow(val scroll: ScrollState) {
         active = moved
         anchor = if (moved == new.start && new.start != old.start) new.end else new.start
         dragging = !new.collapsed && newText == oldText
-        if (dragging && finger != null) selectingPress = true
+        if (dragging && finger != null && !selectingPress) {
+            selectingPress = true
+            pressWord = new
+        }
         ticket++
     }
 }
@@ -162,16 +187,16 @@ fun TextFollowEffect(follow: TextFollow) {
                 }
                 val lineHeight = layout.multiParagraph.height / layout.lineCount.coerceAtLeast(1)
                 val step = lineHeight * fingerStepFor(kotlin.math.abs(depth))
-                scroll.scrollBy(if (depth < 0f) -step else step)
+                scroll.dispatchRawDelta(if (depth < 0f) -step else step)
                 val edgeY = if (depth < 0f) {
                     scroll.value - follow.textTop + 1f
                 } else {
                     scroll.value + view - follow.textTop - 1f
                 }
                 val reached = layout.getOffsetForPosition(Offset(finger.x, edgeY))
-                if (reached != reachedLast && follow.anchor >= 0) {
+                if (reached != reachedLast) {
                     reachedLast = reached
-                    follow.onExtend?.invoke(TextRange(follow.anchor, reached))
+                    follow.onExtend?.invoke(follow.selectionTo(reached))
                 }
                 withFrameNanos { }
             }
@@ -192,15 +217,12 @@ fun TextFollowEffect(follow: TextFollow) {
         ) > JUMP_LINES
         val dragging = follow.dragging && !jumped
         val offset = moved
-        // A drag begun with a finger on the field stops scrolling the moment the finger lifts.
-        var fingerSeen = false
+        // A finger stretching the selection inside the field has it exactly where the finger is:
+        // the text is not moved under it. Past the field, the effect above carries it on.
+        if (dragging && follow.finger != null) return@LaunchedEffect
         while (true) {
-            // Held past the field, the selection is carried on by the effect below, not here.
             if (follow.carrying) return@LaunchedEffect
             val now = follow.layout ?: layout
-            val finger = follow.finger
-            if (dragging && finger != null) fingerSeen = true
-            if (fingerSeen && finger == null) return@LaunchedEffect
             val line = now.getLineForOffset(offset.coerceIn(0, now.layoutInput.text.length))
             val top = follow.textTop + now.getLineTop(line)
             val bottom = follow.textTop + now.getLineBottom(line)
@@ -215,7 +237,7 @@ fun TextFollowEffect(follow: TextFollow) {
                     bottom > viewBottom -> bottom - viewBottom
                     else -> 0f
                 }
-                if (by != 0f) scroll.scrollBy(by)
+                if (by != 0f) scroll.dispatchRawDelta(by)
                 return@LaunchedEffect
             }
             // A dragged end at an edge (or past it) keeps the text moving that way each frame, the
@@ -228,7 +250,7 @@ fun TextFollowEffect(follow: TextFollow) {
                     lineHeight * stepFor((bottom - (viewBottom - edge)) / edge)
                 else -> return@LaunchedEffect
             }
-            scroll.scrollBy(by)
+            scroll.dispatchRawDelta(by)
             withFrameNanos { }
         }
     }
@@ -246,9 +268,6 @@ private const val JUMP_LINES = 2
 /** The same, for a finger held past the field: from barely moving just past it to fast at the screen's edge. */
 private const val FINGER_STEP_MIN_LINES = 0.08f
 private const val FINGER_STEP_MAX_LINES = 1.6f
-
-/** A touch this recent is the tap that moved the caret. */
-private const val TAP_FRESH_MS = 600L
 
 private fun fingerStepFor(depth: Float): Float {
     val d = depth.coerceIn(0f, 1f)

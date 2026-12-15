@@ -1,5 +1,7 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.common.DoneFlashIcon
+import iatheiya.ayana.ui.common.rememberDoneFlash
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.foundation.layout.offset
 import androidx.compose.material.icons.filled.ContentCopy
@@ -360,10 +362,15 @@ internal fun SettingsScreen(
                         // Actions, not rooms: their words say what they do, so they need no chevron.
                         // The record of what happened, for when something went wrong: copied to send
                         // along, or cleared to start a fresh one before trying again.
+                        val copied = rememberDoneFlash()
+                        val cleared = rememberDoneFlash()
                         SettingsEntryRow(
                             icon = Icons.Outlined.Description,
                             title = stringResource(R.string.settings_diag),
-                            onClick = { copyDiagnostics(context) },
+                            onClick = {
+                                copyDiagnostics(context)
+                                copied.fire()
+                            },
                             trailing = {
                                 // Moved out by a button's inner margin, so the last icon ends where the
                                 // other rows' icons end, not a margin short of them.
@@ -371,19 +378,28 @@ internal fun SettingsScreen(
                                     Modifier.inlineInRow().offset(x = ICON_BUTTON_INSET),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    IconButton(onClick = { copyDiagnostics(context) }) {
-                                        Icon(
+                                    IconButton(onClick = {
+                                        copyDiagnostics(context)
+                                        copied.fire()
+                                    }) {
+                                        DoneFlashIcon(
                                             Icons.Default.ContentCopy,
+                                            flash = copied,
                                             contentDescription = stringResource(R.string.settings_diag_copy),
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                    IconButton(onClick = { clearDiagnostics(context) }) {
-                                        Icon(
+                                    IconButton(onClick = {
+                                        clearDiagnostics(context)
+                                        cleared.fire()
+                                    }) {
+                                        DoneFlashIcon(
                                             // Filled, as the copy icon is: the outlined bin looked smaller.
                                             Icons.Default.Delete,
+                                            flash = cleared,
                                             contentDescription = stringResource(R.string.settings_diag_clear),
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            wobble = true,
                                         )
                                     }
                                 }

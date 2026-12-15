@@ -1,5 +1,9 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.material3.LocalContentColor
+import iatheiya.ayana.ui.common.DoneFlashIcon
+import iatheiya.ayana.ui.common.rememberDoneFlash
+import iatheiya.ayana.ui.common.showing
 import iatheiya.ayana.ui.common.foldGlide
 import iatheiya.ayana.ui.common.FoldFollow
 import iatheiya.ayana.ui.common.LocalFoldFollow
@@ -1010,21 +1014,30 @@ private fun OutputFooter(
     ) {
         // Its press shows as the same soft wash as the glass buttons', in its own rounded shape.
         val copySource = remember { MutableInteractionSource() }
+        val copied = rememberDoneFlash()
         TextButton(
-            onClick = onCopy,
+            onClick = {
+                onCopy()
+                copied.fire()
+            },
             interactionSource = copySource,
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .clip(ButtonDefaults.textShape)
                 .background(pressWash(copySource)),
         ) {
-            Icon(
+            DoneFlashIcon(
                 Icons.Default.ContentCopy,
+                flash = copied,
                 contentDescription = null,
+                tint = LocalContentColor.current,
                 modifier = Modifier.size(16.dp),
             )
             Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelMedium)
+            Text(
+                stringResource(if (copied.showing) R.string.copied else R.string.copy),
+                style = MaterialTheme.typography.labelMedium,
+            )
         }
         if (expandable) {
             Icon(

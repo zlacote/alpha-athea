@@ -251,6 +251,9 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
         back = back,
         // The chat stays built under every other screen: back to it is only a slide.
         keep = { it == Screen.CHAT },
+        // Every screen but the chat has the back button in the same corner: between two of them it
+        // stays put, one button, as it does between the settings rooms.
+        pinsBack = { it != Screen.CHAT },
         onBack = {
             when (screen) {
                 Screen.GLASS -> viewModel.setShowGlassTuning(false)
@@ -263,13 +266,7 @@ private fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
     ) { shown ->
         when (shown) {
             Screen.GLASS -> {
-                GlassTuningScreen(
-                    onBack = { viewModel.setShowGlassTuning(false) },
-                    onEnableAccent = {
-                        val (mode, argb) = tintWhenEnabled(settings.tintArgb)
-                        viewModel.setTint(mode, argb)
-                    },
-                )
+                GlassTuningScreen(onBack = { viewModel.setShowGlassTuning(false) })
             }
             Screen.KEYS -> {
                 KeysScreen(

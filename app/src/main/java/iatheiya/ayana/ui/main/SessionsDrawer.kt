@@ -348,11 +348,11 @@ private fun ProcessDot(running: Boolean) {
 private const val DOT_CHANGE_MS = 420
 
 /** The soft edge under the title, between its black band and the first session. */
-private val DRAWER_TITLE_FADE = 20.dp
+private val DRAWER_TITLE_FADE = 30.dp
 /** Its blur: light, the edge being short. */
-private val DRAWER_TITLE_BLUR = 6.dp
+private val DRAWER_TITLE_BLUR = 8.dp
 /** Room between that edge and the first session at rest. */
-private val DRAWER_FIRST_GAP = 4.dp
+private val DRAWER_FIRST_GAP = 0.dp
 /** How long a session takes to fade in or out of the list, and the rest to close up. */
 private const val ROW_FADE_MS = 220
 private const val ROW_MOVE_MS = 260
@@ -361,7 +361,7 @@ private const val ROW_MOVE_MS = 260
 private val DOT_RING = 1.5.dp
 
 /** The drawer's title row, over the top soft edge; the list starts under it. */
-private val DRAWER_TITLE_HEIGHT = 52.dp
+private val DRAWER_TITLE_HEIGHT = 42.dp
 
 /** Room at the end of the list, so its last row scrolls clear of the pill. */
 private val DRAWER_LIST_BOTTOM = 104.dp

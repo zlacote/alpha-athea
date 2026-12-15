@@ -39,6 +39,7 @@
 
     <!-- Message actions -->
     <string name="copy">Copy</string>
+    <string name="copied">Copied</string>
     <string name="select_text">Select text</string>
     <string name="add_to_favorites">Add to favorites</string>
 
@@ -123,7 +124,7 @@
     <string name="settings_keys_payload">Sequence / text</string>
     <string name="settings_keys_kind_send">Send now</string>
     <string name="settings_keys_kind_insert">Into editor</string>
-    <string name="settings_keys_esc_hint">Special keys are typed as escapes. For example, Home is \\e[H.</string>
+    <string name="settings_keys_esc_hint">Special keys are typed as escapes.\nFor example, Home is \\e[H.</string>
     <string name="keys_reference">Key codes reference</string>
     <string name="settings_diag">Diagnostics</string>
     <string name="storage_ask_title">Access to your files</string>
@@ -168,17 +169,11 @@
     <string name="glass_fill">Fill under the lens</string>
     <string name="glass_rim">Rim strength</string>
     <string name="glass_reset">Reset to defaults</string>
-    <string name="glass_tint">Tint the glass</string>
-    <string name="glass_tint_desc">The accent color from Appearance washes over the glass</string>
-    <string name="glass_tint_ask_title">Turn on the accent color?</string>
-    <string name="glass_tint_ask_text">The glass is tinted with the accent color, which is off. Turn on both?</string>
-    <string name="glass_tint_ask_confirm">Turn on</string>
+    <string name="glass_tint">Tint the panels</string>
+    <string name="glass_tint_desc">The panels and buttons take on the color too, with glass on or off</string>
     <string name="reset_all_title">Reset all settings?</string>
     <string name="reset_all_text">Every setting, the key row and the glass go back to how Ayana ships. Sessions, favorites and history stay.</string>
     <string name="reset_all_confirm">Reset</string>
-    <string name="glass_group_surface">Surface</string>
-    <string name="glass_group_lens">Lens</string>
-    <string name="glass_group_highlight">Highlight</string>
     <string name="glass_needs_glass">needs glass on</string>
     <string name="glass_needs_bezel">needs a bezel above 0</string>
     <string name="glass_needs_highlight">needs highlight strength above 0</string>

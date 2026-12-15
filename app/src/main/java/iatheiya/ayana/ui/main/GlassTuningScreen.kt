@@ -39,14 +39,13 @@ import androidx.compose.ui.zIndex
 import kotlin.math.cos
 import kotlin.math.sin
 import iatheiya.ayana.R
-import iatheiya.ayana.ui.common.AyanaConfirmDialog
 import iatheiya.ayana.ui.common.AyanaScaffold
+import iatheiya.ayana.ui.theme.Ui
 import iatheiya.ayana.ui.common.AyanaScrollHeader
 import iatheiya.ayana.ui.liquid.GlassTuning
 import iatheiya.ayana.ui.liquid.liquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
-import iatheiya.ayana.ui.theme.AccentColor
 
 /** Height of the photo sample. */
 private val SAMPLE_HEIGHT = 240.dp
@@ -66,24 +65,8 @@ private const val SCENE_PERIOD_MS = 16000
 @Composable
 fun GlassTuningScreen(
     onBack: () -> Unit,
-    /** Turns the accent colour on (Appearance), for tinting the glass when it was off. */
-    onEnableAccent: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var askAccent by remember { mutableStateOf(false) }
-    if (askAccent) {
-        AyanaConfirmDialog(
-            title = stringResource(R.string.glass_tint_ask_title),
-            text = stringResource(R.string.glass_tint_ask_text),
-            onConfirm = {
-                askAccent = false
-                onEnableAccent()
-                AccentColor.tintsGlass = true
-            },
-            onDismiss = { askAccent = false },
-            confirmLabel = stringResource(R.string.glass_tint_ask_confirm),
-        )
-    }
     val sampleBackdrop = rememberLiquidBackdrop()
     val background = MaterialTheme.colorScheme.background
     val scroll = rememberScrollState()
@@ -104,17 +87,6 @@ fun GlassTuningScreen(
                         subtitle = stringResource(R.string.glass_toggle_desc),
                         checked = GlassTuning.enabled,
                         onChange = { GlassTuning.enabled = it },
-                    )
-                    SettingsDivider()
-                    // The accent colour from Appearance washed over the glass too. With no accent
-                    // on, turning this on offers to turn the accent on with it.
-                    SwitchRow(
-                        title = stringResource(R.string.glass_tint),
-                        subtitle = stringResource(R.string.glass_tint_desc),
-                        checked = AccentColor.tintsGlass && AccentColor.color != null,
-                        onChange = { on ->
-                            if (on && AccentColor.color == null) askAccent = true else AccentColor.tintsGlass = on
-                        },
                     )
                 }
             }
@@ -155,8 +127,11 @@ fun GlassTuningScreen(
                 null
             }
 
-            // The standalone knobs: each one changes the look on its own.
-            SectionTitle(stringResource(R.string.glass_group_surface))
+            // The knobs in groups, as cards like every other settings page: the surface, the lens
+            // shape (the bend grows out of the bezel), and the rim light (its width and angle only
+            // matter once it has strength).
+            Spacer(Modifier.height(Ui.spaceM))
+            SettingsCard {
             TuningSlider(
                 label = stringResource(R.string.glass_blur),
                 value = GlassTuning.blurDp,
@@ -164,6 +139,7 @@ fun GlassTuningScreen(
                 reason = offReason,
                 onChange = { GlassTuning.blurDp = it },
             )
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_chroma),
                 value = GlassTuning.chroma,
@@ -171,6 +147,7 @@ fun GlassTuningScreen(
                 reason = offReason,
                 onChange = { GlassTuning.chroma = it },
             )
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_fill),
                 value = GlassTuning.fillAlpha,
@@ -178,6 +155,7 @@ fun GlassTuningScreen(
                 reason = offReason,
                 onChange = { GlassTuning.fillAlpha = it },
             )
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_rim),
                 value = GlassTuning.rimAlpha,
@@ -185,9 +163,8 @@ fun GlassTuningScreen(
                 reason = offReason,
                 onChange = { GlassTuning.rimAlpha = it },
             )
-
-            // The lens shape: the bend grows out of the bezel.
-            SectionTitle(stringResource(R.string.glass_group_lens))
+            }
+            SettingsCard {
             TuningSlider(
                 label = stringResource(R.string.glass_bezel),
                 value = GlassTuning.bezelDp,
@@ -195,6 +172,7 @@ fun GlassTuningScreen(
                 reason = offReason,
                 onChange = { GlassTuning.bezelDp = it },
             )
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_bend),
                 value = GlassTuning.bendDp,
@@ -206,9 +184,8 @@ fun GlassTuningScreen(
                 },
                 onChange = { GlassTuning.bendDp = it },
             )
-
-            // The rim light: its width and angle only matter once it has strength.
-            SectionTitle(stringResource(R.string.glass_group_highlight))
+            }
+            SettingsCard {
             TuningSlider(
                 label = stringResource(R.string.glass_highlight),
                 value = GlassTuning.highlightStrength,
@@ -221,6 +198,7 @@ fun GlassTuningScreen(
             } else {
                 null
             }
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_highlight_width),
                 value = GlassTuning.highlightWidthDp,
@@ -228,6 +206,7 @@ fun GlassTuningScreen(
                 reason = offReason ?: noHighlight,
                 onChange = { GlassTuning.highlightWidthDp = it },
             )
+            SettingsDivider()
             TuningSlider(
                 label = stringResource(R.string.glass_light_angle),
                 value = GlassTuning.lightAngleDeg,
@@ -235,20 +214,11 @@ fun GlassTuningScreen(
                 reason = offReason ?: noHighlight,
                 onChange = { GlassTuning.lightAngleDeg = it },
             )
+            }
 
             Spacer(Modifier.height(24.dp))
         }
     }
-}
-
-@Composable
-private fun SectionTitle(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 2.dp),
-    )
 }
 
 @Composable

@@ -61,6 +61,11 @@ internal fun <T : Any> ScreenSwap(
     back: T? = null,
     onBack: () -> Unit = {},
     keep: (T) -> Boolean = { false },
+    /**
+     * Screens with their own back button in the same corner ([AyanaScaffold]). Between two of
+     * them the button stays where it is, one button, while their content moves under it.
+     */
+    pinsBack: (T) -> Boolean = { false },
     content: @Composable (T) -> Unit,
 ) {
     val move = remember { MoveState(target) }
@@ -150,6 +155,10 @@ internal fun <T : Any> ScreenSwap(
         }
         // Kept screens out of sight first, under everything.
         val pages = move.kept.filter { it !in shown } + shown
+        // Both screens of the move have the back button: it is drawn once, by the one on top, and
+        // stays still; only their content moves.
+        val pinned = other != null && pinsBack(move.front) && pinsBack(other)
+        val onTop = shown.last()
         pages.forEach { page ->
             key(page) {
                 val visible = page in shown
@@ -160,18 +169,16 @@ internal fun <T : Any> ScreenSwap(
                     page == other -> Role.Arriving
                     else -> Role.Covered
                 }
+                // The screen being left covers the one coming out under it: a screen's own
+                // background is see-through between its cards.
+                val moves = Modifier.pageMotion(role, move)
+                val motion = moves.then(if (role == Role.Leaving) Modifier.background(background) else Modifier)
                 HideWhenAway(visible) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .pageMotion(role, move)
-                            // The screen being left covers the one coming out under it: a screen's
-                            // own background is see-through between its cards.
-                            .then(if (role == Role.Leaving) Modifier.background(background) else Modifier),
-                    ) {
+                    Box(Modifier.fillMaxSize().then(if (pinned) Modifier else motion)) {
                         CompositionLocalProvider(
                             LocalBackNesting provides inner,
                             LocalScreenInFront provides (page == target),
+                            LocalPageMotion provides if (pinned) PageMotion(motion, moves, showsBack = page == onTop) else null,
                         ) {
                             content(page)
                         }
@@ -253,6 +260,15 @@ private fun HideWhenAway(visible: Boolean, content: @Composable () -> Unit) {
         }
     }
 }
+
+/**
+ * How a screen with its own back button moves in a swap between two such screens: [content] goes
+ * on what moves (everything but the button), [floating] on glass laid over it, which moves the
+ * same way without a background of its own; the button is drawn only where [showsBack].
+ */
+internal class PageMotion(val content: Modifier, val floating: Modifier, val showsBack: Boolean)
+
+internal val LocalPageMotion = compositionLocalOf<PageMotion?> { null }
 
 /** What a swap inside a screen tells the swap around it: that back is its to take now. */
 internal class BackNesting {
