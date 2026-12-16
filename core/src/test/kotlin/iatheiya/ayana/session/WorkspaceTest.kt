@@ -388,7 +388,7 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `search finds matching blocks and cycles through them`() = runTest {
+    fun `search finds matching blocks and goes from the newest up to the oldest`() = runTest {
         val ws = workspace()
         ws.updateDraft("alpha one")
         ws.sendDraft()
@@ -401,10 +401,11 @@ class WorkspaceTest {
         val first = ws.setSearchQuery("ALPHA")
 
         assertEquals(listOf("cmd-1", "cmd-3"), ws.state.value.search?.matchBlockIds)
-        assertEquals(SearchHit("cmd-1", 0), first)
+        assertEquals(SearchHit("cmd-3", 0), first)
+        assertEquals(null, ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-1", 0), ws.previousSearchMatch())
+        assertEquals(null, ws.previousSearchMatch())
         assertEquals(SearchHit("cmd-3", 0), ws.nextSearchMatch())
-        assertEquals(SearchHit("cmd-1", 0), ws.nextSearchMatch())
-        assertEquals(SearchHit("cmd-3", 0), ws.previousSearchMatch())
     }
 
     @Test
@@ -417,9 +418,9 @@ class WorkspaceTest {
         val first = ws.setSearchQuery("ab")
 
         assertEquals(2, ws.state.value.search?.hits?.size)
-        assertEquals(SearchHit("cmd-1", 0), first)
+        assertEquals(SearchHit("cmd-1", 1), first)
+        assertEquals(SearchHit("cmd-1", 0), ws.previousSearchMatch())
         assertEquals(SearchHit("cmd-1", 1), ws.nextSearchMatch())
-        assertEquals(SearchHit("cmd-1", 0), ws.nextSearchMatch())
     }
 
     @Test
