@@ -65,6 +65,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.graphicsLayer
@@ -163,7 +164,9 @@ internal fun CommandBubble(
         val room = previewLines * BUBBLE_PREVIEW_LINE_CHARS
         if (text.length > room) text.subSequence(0, room) else text
     }
-    val reveal = rememberMatchReveal(currentAt, matchTicket)
+    // In a box that scrolls inside, the match is brought into view in the box.
+    val boxed = scrollInside && shownLines > Ui.hugeLinesThreshold
+    val reveal = rememberMatchReveal(currentAt, matchTicket, insideBox = boxed)
     // Sent from the composer, the message flies out of it: its words stay where they stood in the
     // field and the bubble fills in around them, then it rises to its place (see MessageFlight).
     val flight = LocalMessageFlight.current
@@ -259,10 +262,10 @@ internal fun CommandBubble(
                                 .clickable(onClick = toggle),
                         )
                     } else {
-                        if (block.text.length > BUBBLE_PIECES_CHARS) {
-                            // Too long for one text: in pieces, in a box that scrolls inside, as a
-                            // large output is. As one text it could not be drawn at all.
-                            BubblePieces(text, bubbleStyle, bubbleText)
+                        if (scrollInside && block.text.length > SENT_PIECES_CHARS) {
+                            // In a box that scrolls inside, as the setting asks, and in pieces:
+                            // too long for one text, which could not be drawn at all.
+                            BubblePieces(text, bubbleStyle, bubbleText, currentAt, matchTicket)
                         } else if (scrollInside && shownLines > Ui.hugeLinesThreshold) {
                             // The same bound as a large output: the message scrolls inside it.
                             val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
@@ -311,14 +314,140 @@ internal fun CommandBubble(
     }
 }
 
-/** A huge message, opened: cut into pieces, shown in a box of half the screen that scrolls inside. */
+/**
+ * One piece of a huge message sent, opened: a slice of its bubble, rounded at the top on the first
+ * piece and at the bottom on the last, which carries the fold. Each piece is its own list item, so
+ * only those on screen are laid out, and the message reads as one bubble.
+ */
 @Composable
-private fun BubblePieces(text: AnnotatedString, style: androidx.compose.ui.text.TextStyle, color: Color) {
-    val pieces = remember(text) { chunkAnnotated(text, Ui.chunkSize / 2) }
+internal fun SentPiece(
+    piece: DisplayItem.Chunk,
+    maxWidth: Dp,
+    query: String?,
+    /** Where the match being shown starts in the whole message; -1 when it is elsewhere. */
+    blockAt: Int,
+    currentMatch: Boolean,
+    matchTicket: MatchTicket,
+    onToggle: () -> Unit,
+    onCopy: () -> Unit,
+    onSelectText: () -> Unit,
+    onFavorite: (() -> Unit)?,
+) {
+    val bubbleStyle = messageStyle()
+    val bubbleFill = AccentColor.shown
+    val bubbleText = bubbleFill?.let(::contentOn) ?: MaterialTheme.colorScheme.onSecondaryContainer
+    val contextMenu = LocalContextMenu.current
+    val copyLabel = stringResource(R.string.copy)
+    val selectLabel = stringResource(R.string.select_text)
+    val favoriteLabel = stringResource(R.string.add_to_favorites)
+    var bounds by remember { mutableStateOf(Rect.Zero) }
+    val pressPoint = remember { PressPoint() }
+    val radius = 22.dp
+    val shape = RoundedCornerShape(
+        topStart = if (piece.isFirst) radius else 0.dp,
+        topEnd = if (piece.isFirst) radius else 0.dp,
+        bottomStart = if (piece.isLast) radius else 0.dp,
+        bottomEnd = if (piece.isLast) radius else 0.dp,
+    )
+    val chunkAt = (blockAt - piece.start).takeIf { blockAt >= 0 && it in 0 until piece.chunk.length } ?: -1
+    val reveal = rememberMatchReveal(chunkAt, matchTicket)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(
+                start = Ui.outputPaddingH,
+                end = Ui.outputPaddingH,
+                top = if (piece.isFirst) Ui.headerPaddingV else 0.dp,
+                bottom = if (piece.isLast) Ui.headerPaddingV else 0.dp,
+            ),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = maxWidth)
+                .fillMaxWidth()
+                .onGloballyPositioned { bounds = it.boundsInRoot() }
+                .clip(shape)
+                .then(if (bubbleFill != null) Modifier.background(bubbleFill) else Modifier.glass(shape))
+                .then(if (currentMatch) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = Ui.highlightAlpha)) else Modifier)
+                .remembersPress(pressPoint)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = {
+                        contextMenu?.show(
+                            ContextMenuRequest(bounds, pressPoint.inRoot) {
+                                item(icon = Icons.Default.ContentCopy, text = copyLabel) { onCopy() }
+                                item(icon = Icons.Default.TextFields, text = selectLabel) { onSelectText() }
+                                if (onFavorite != null) item(icon = Icons.Default.Star, text = favoriteLabel) { onFavorite() }
+                            },
+                        )
+                    },
+                )
+                .padding(
+                    start = Ui.bubblePaddingH,
+                    end = Ui.bubblePaddingH,
+                    top = if (piece.isFirst) Ui.bubblePaddingTop else 0.dp,
+                    bottom = if (piece.isLast) Ui.bubblePaddingBottom else 0.dp,
+                ),
+        ) {
+            Text(
+                text = remember(piece.chunk, query, chunkAt) { piece.chunk.withSearchHighlights(query, chunkAt) },
+                style = bubbleStyle,
+                color = bubbleText,
+                onTextLayout = reveal::laidOut,
+                modifier = Modifier.bringIntoViewRequester(reveal.requester),
+            )
+            if (piece.isLast) {
+                Icon(
+                    Icons.Default.KeyboardArrowDown,
+                    contentDescription = stringResource(R.string.cd_collapse),
+                    tint = bubbleText.copy(alpha = Ui.chevronAlphaCollapsedPreview),
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = Ui.keyRowPaddingV)
+                        .size(Ui.chevronExpandSize)
+                        .rotate(180f)
+                        .clickable(onClick = onToggle),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * A huge message, opened in a box of half the screen that scrolls inside: cut into pieces, of which
+ * only those in the box are laid out. A search step to a match in it scrolls the box to it.
+ */
+@Composable
+private fun BubblePieces(
+    text: AnnotatedString,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    currentAt: Int,
+    matchTicket: MatchTicket,
+) {
+    val starts = remember(text) { ArrayList<Int>() }
+    val pieces = remember(text) { starts.clear(); chunkAnnotated(text, Ui.chunkSize / 2, starts) }
+    val state = rememberLazyListState()
+    val pending = matchTicket.pending
+    if (currentAt >= 0 && pending != 0L) {
+        LaunchedEffect(currentAt, pending) {
+            val piece = starts.indexOfLast { it <= currentAt }
+            if (piece >= 0) try { state.scrollToItem(piece) } catch (_: Exception) {}
+        }
+    }
     val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
-    LazyColumn(Modifier.heightIn(max = screenHeight * Ui.virtualizedMaxFraction)) {
+    LazyColumn(state = state, modifier = Modifier.heightIn(max = screenHeight * Ui.virtualizedMaxFraction)) {
         items(pieces.size) { i ->
-            Text(text = pieces[i], style = style, color = color)
+            val pieceAt = (currentAt - starts[i]).takeIf { currentAt >= 0 && it in 0 until pieces[i].length } ?: -1
+            val reveal = rememberMatchReveal(pieceAt, matchTicket, insideBox = true)
+            Text(
+                text = pieces[i],
+                style = style,
+                color = color,
+                onTextLayout = reveal::laidOut,
+                modifier = Modifier.bringIntoViewRequester(reveal.requester),
+            )
         }
     }
 }
@@ -335,8 +464,6 @@ private val bubbleLineCounts = object : LinkedHashMap<BubbleLinesKey, Int>(64, 0
 private const val BUBBLE_MEASURE_CHARS = 4_000
 /** Characters a line of a folded message can hold at most, for the start that is laid out. */
 private const val BUBBLE_PREVIEW_LINE_CHARS = 400
-/** Past this many characters an opened message is shown in pieces, never as one text. */
-private const val BUBBLE_PIECES_CHARS = 20_000
 private const val BUBBLE_LINE_COUNTS_KEPT = 512
 
 @Composable
@@ -638,7 +765,9 @@ internal fun VirtualizedOutput(
     }
     // Do not pull a reader back to the end after they scroll inside a large
     // output block; follow only while they were at its actual bottom — 600ms idle required
-    var stickToBottom by remember { mutableStateOf(true) }
+    // Opened by a search step to a match in here, it starts where the match is, not at its end:
+    // following the end at once took the box away from the match the step had just scrolled to.
+    var stickToBottom by remember { mutableStateOf(currentAt < 0) }
     androidx.compose.runtime.LaunchedEffect(innerState) {
         snapshotFlow { (!innerState.canScrollForward) to innerState.isScrollInProgress }.collect { (atBottom, inProgress) ->
             if (!atBottom || inProgress) {

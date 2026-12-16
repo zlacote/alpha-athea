@@ -128,6 +128,8 @@ internal sealed interface DisplayItem {
         val isLast: Boolean,
         val exitCode: Int?,
         val text: String,
+        /** A piece of a long message the user sent, shown as a slice of its bubble. */
+        val sent: Boolean = false,
     ) : DisplayItem
 }
 
@@ -253,6 +255,18 @@ fun TranscriptView(
                     val list = mutableListOf<DisplayItem>()
                     for (view in views) {
                         val block = view.block
+                        // A huge message sent, opened and not shown in a box: in pieces too, as an
+                        // output is, so only the pieces on screen are ever laid out.
+                        if (block is CommandBlock && (raw || (!view.collapsed && !virtualizeLargeOutput)) &&
+                            block.text.length > SENT_PIECES_CHARS
+                        ) {
+                            val cut = pieceCache[block.id]
+                                ?.takeIf { it.text === block.text && it.size == viewportChunkSize }
+                                ?: CutBlock(null, null, viewportChunkSize, cutSentIntoPieces(block, viewportChunkSize), block.text)
+                                    .also { pieceCache[block.id] = it }
+                            list.addAll(cut.pieces)
+                            continue
+                        }
                         if (block is OutputBlock && (raw || (!view.collapsed && !virtualizeLargeOutput))) {
                             val cut = pieceCache[block.id]
                                 ?.takeIf { it.styled === block.styled && it.exitCode == block.exitCode && it.size == viewportChunkSize }
@@ -503,7 +517,21 @@ fun TranscriptView(
                                         )
                                     }
                                 }
-                                is DisplayItem.Chunk -> {
+                                is DisplayItem.Chunk -> if (item.sent && !raw) {
+                                    val blockAt = if (item.blockId == currentMatchId) currentAtIn(item.blockId, item.text, search) else -1
+                                    SentPiece(
+                                        piece = item,
+                                        maxWidth = maxBubbleWidth,
+                                        query = search?.query,
+                                        blockAt = blockAt,
+                                        currentMatch = item.blockId == currentMatchId,
+                                        matchTicket = matchTicket,
+                                        onToggle = { onToggleBlock(item.blockId) },
+                                        onCopy = { onCopyCommand(item.text) },
+                                        onSelectText = { onSelectCommandText(item.text) },
+                                        onFavorite = onAddToFavorites?.let { add -> { add(item.text) } },
+                                    )
+                                } else {
                                     // Huge fully-expanded block split into outer items — true virtualization
                                     // No inner scroll, no label, fully visible but composed only when on screen.
                                     Column(
@@ -742,7 +770,19 @@ internal class TranscriptMemory {
 }
 
 /** A block's pieces as last cut, with what they were cut from, to tell when they still hold. */
-internal class CutBlock(val styled: Any, val exitCode: Int?, val size: Int, val pieces: List<DisplayItem.Chunk>)
+internal class CutBlock(val styled: Any?, val exitCode: Int?, val size: Int, val pieces: List<DisplayItem.Chunk>, val text: String? = null)
+
+/** A huge message sent, cut into pieces of about [size] characters. */
+internal fun cutSentIntoPieces(block: CommandBlock, size: Int): List<DisplayItem.Chunk> {
+    val starts = ArrayList<Int>()
+    val chunks = chunkAnnotated(AnnotatedString(block.text), size, starts)
+    return chunks.mapIndexed { idx, chunk ->
+        DisplayItem.Chunk(block.id, chunk, starts[idx], idx, idx == 0, idx == chunks.lastIndex, null, block.text, sent = true)
+    }
+}
+
+/** Past this many characters a message sent is opened in pieces, never as one text. */
+internal const val SENT_PIECES_CHARS = 20_000
 
 /** A long output cut into screen-sized pieces, each its own list item; none for a short one. */
 internal fun cutIntoPieces(block: OutputBlock, size: Int): List<DisplayItem.Chunk> {

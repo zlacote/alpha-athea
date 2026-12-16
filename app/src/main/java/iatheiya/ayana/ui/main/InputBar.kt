@@ -265,6 +265,11 @@ private fun DraftPanel(
                 } else {
                     tween(durationMillis = COMPOSER_RESIZE_MS, easing = FastOutSlowInEasing)
                 },
+                // Held by its bottom, where it stands on the keys: shrinking after a send, the
+                // emptied field and its buttons are at once where they stay, and only the top edge
+                // comes down to them. Held by its top, they stood up at the old top, over the
+                // words flying out, while the panel closed up under them.
+                alignment = Alignment.BottomStart,
             )
             .then(
                 if (docked) {

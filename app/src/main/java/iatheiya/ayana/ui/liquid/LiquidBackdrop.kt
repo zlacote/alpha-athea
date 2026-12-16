@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,9 @@ class LiquidBackdrop internal constructor(internal val layer: GraphicsLayer) {
      * redraw, such as leaving and re-entering the app, ever corrected it.
      */
     internal var rootOrigin: Offset by mutableStateOf(Offset.Zero)
+
+    /** The window's size, to tell an edge of the recorded content at the screen's edge from one inside it. */
+    internal var windowSize: IntSize by mutableStateOf(IntSize.Zero)
 }
 
 /** The backdrop that glass surfaces below this point refract. Null means plain glass. */
@@ -76,7 +80,10 @@ fun rememberLiquidBackdrop(): LiquidBackdrop {
  * not part of this subtree, so glass would sample transparent pixels and show nothing.
  */
 fun Modifier.liquidBackdrop(backdrop: LiquidBackdrop, background: Color = Color.Unspecified): Modifier =
-    onGloballyPositioned { backdrop.rootOrigin = it.positionInRoot() }
+    onGloballyPositioned {
+        backdrop.rootOrigin = it.positionInRoot()
+        backdrop.windowSize = it.findRootCoordinates().size
+    }
         .drawWithContent {
             val pixels = IntSize(size.width.roundToInt(), size.height.roundToInt())
             backdrop.layer.record(this@drawWithContent, layoutDirection, pixels) {
@@ -159,7 +166,7 @@ fun Modifier.liquidGlass(
                 // Record the backdrop, moved so that it lines up with this surface.
                 val offset = placement.rootOrigin - backdrop.rootOrigin
                 lensLayer.record(this@onDrawWithContent, layoutDirection, pixels) {
-                    drawBackdropMirrored(backdrop.layer, offset)
+                    drawBackdropMirrored(backdrop, offset)
                     if (over != null) {
                         val above = placement.rootOrigin - over.rootOrigin
                         translate(-above.x, -above.y) { drawLayer(over.layer) }
@@ -184,7 +191,19 @@ fun Modifier.liquidGlass(
  * panel spilling over the screen's edge) fills the rest with the content mirrored at that edge.
  * Left empty, the blur mixed the empty pixels in, and the glass faded out toward that edge.
  */
-private fun DrawScope.drawBackdropMirrored(layer: GraphicsLayer, offset: Offset) {
+private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Offset) {
+    val layer = backdrop.layer
+    // Mirrored only past an edge of the content that lies at the screen's edge. One inside the
+    // screen is a page sliding away (a back gesture): past it lies the page coming out from under,
+    // which the glass shows as it is; mirrored, the page leaving showed there turned over, its
+    // title backwards in the back button.
+    val window = backdrop.windowSize
+    val at = backdrop.rootOrigin
+    val known = window.width > 0 && window.height > 0
+    val leftAtEdge = !known || at.x <= EDGE_SLOP
+    val topAtEdge = !known || at.y <= EDGE_SLOP
+    val rightAtEdge = !known || at.x + layer.size.width >= window.width - EDGE_SLOP
+    val bottomAtEdge = !known || at.y + layer.size.height >= window.height - EDGE_SLOP
     val left = -offset.x
     val top = -offset.y
     val right = left + layer.size.width
@@ -192,16 +211,16 @@ private fun DrawScope.drawBackdropMirrored(layer: GraphicsLayer, offset: Offset)
     fun content() = translate(left, top) { drawLayer(layer) }
     content()
     if (layer.size.width <= 0 || layer.size.height <= 0) return
-    if (bottom < size.height) {
+    if (bottomAtEdge && bottom < size.height) {
         clipRect(top = bottom) { scale(1f, -1f, pivot = Offset(0f, bottom)) { content() } }
     }
-    if (top > 0f) {
+    if (topAtEdge && top > 0f) {
         clipRect(bottom = top) { scale(1f, -1f, pivot = Offset(0f, top)) { content() } }
     }
-    if (left > 0f) {
+    if (leftAtEdge && left > 0f) {
         clipRect(right = left) { scale(-1f, 1f, pivot = Offset(left, 0f)) { content() } }
     }
-    if (right < size.width) {
+    if (rightAtEdge && right < size.width) {
         clipRect(left = right) { scale(-1f, 1f, pivot = Offset(right, 0f)) { content() } }
     }
 }
@@ -234,13 +253,16 @@ fun Modifier.backdropGap(backdrop: LiquidBackdrop?, blur: Dp = GAP_BLUR): Modifi
             val offset = placement.rootOrigin - backdrop.rootOrigin
             val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
             layer.record(this, layoutDirection, pixels) {
-                drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
+                drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
             }
             clipRect { translate(-margin, -margin) { drawLayer(layer) } }
         }
 }
 
 private val GAP_BLUR = 24.dp
+
+/** How near the screen's edge, in pixels, an edge of the recorded content counts as at it. */
+private const val EDGE_SLOP = 1f
 
 /**
  * One blur for many gaps, such as the lines between the keys: the backdrop under a whole panel
@@ -273,7 +295,7 @@ fun Modifier.gapBlurSource(backdrop: LiquidBackdrop?, gaps: GapBlur, blur: Dp = 
             val offset = gaps.rootOrigin - backdrop.rootOrigin
             val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
             gaps.layer.record(this, layoutDirection, pixels) {
-                drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
+                drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
             }
             if (gaps.margin != margin) gaps.margin = margin
         }
@@ -359,7 +381,7 @@ fun Modifier.edgeBlur(
                 // edge, fading away from it, nothing beyond. One layer, masked and then blurred.
                 val start = margin + if (edge == Edge.Top) 0f else size.height - length
                 blurred.record(this, layoutDirection, pixels) {
-                    drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
+                    drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
                     drawIntoCanvas {
                         mask.draw(it.nativeCanvas, 0f, pixels.width.toFloat(), start, length, pixels.height.toFloat())
                     }

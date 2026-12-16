@@ -345,7 +345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun offerUndo(kind: UndoOffer.Kind, commit: () -> Unit, revert: () -> Unit) {
         // A deletion still waiting is made now: only the newest can be taken back.
         closeUndo()
-        val offer = UndoOffer(++undoSerial, kind, UNDO_MS, commit, revert)
+        val offer = UndoOffer(++undoSerial, kind, UNDO_MS, android.os.SystemClock.uptimeMillis(), commit, revert)
         _undo.value = offer
         undoJob = viewModelScope.launch {
             delay(UNDO_MS)
@@ -947,6 +947,8 @@ class UndoOffer internal constructor(
     val serial: Long,
     val kind: Kind,
     val millis: Long,
+    /** When it was made, on the clock the ring reads ([android.os.SystemClock.uptimeMillis]). */
+    val madeAt: Long,
     internal val commit: () -> Unit,
     internal val revert: () -> Unit,
 ) {

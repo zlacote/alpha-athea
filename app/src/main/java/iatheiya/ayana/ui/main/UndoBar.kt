@@ -33,6 +33,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -118,9 +120,16 @@ internal fun UndoBar(viewModel: MainViewModel, backdrop: LiquidBackdrop, modifie
 /** A ring that empties as the time to take the deletion back runs out. */
 @Composable
 private fun TimeLeftRing(offer: UndoOffer) {
-    val left = remember(offer.serial) { Animatable(1f) }
+    // Read off the real clock, not run as an animation: animations follow the phone's animation
+    // speed setting, and the ring ran out early, the bar staying on, empty, until the real time did.
+    val left = remember(offer.serial) { mutableFloatStateOf(1f) }
     LaunchedEffect(offer.serial) {
-        left.animateTo(0f, tween(offer.millis.toInt(), easing = LinearEasing))
+        while (left.floatValue > 0f) {
+            withFrameMillis {
+                val gone = (android.os.SystemClock.uptimeMillis() - offer.madeAt).toFloat() / offer.millis
+                left.floatValue = (1f - gone).coerceIn(0f, 1f)
+            }
+        }
     }
     val track = LocalContentColor.current.copy(alpha = 0.2f)
     val ring = MaterialTheme.colorScheme.primary
@@ -133,7 +142,7 @@ private fun TimeLeftRing(offer: UndoOffer) {
             val topLeft = androidx.compose.ui.geometry.Offset(inset, inset)
             drawArc(track, 0f, 360f, false, topLeft, arcSize, style = stroke)
             // Read here, as it is drawn: the ring runs down without anything built again.
-            drawArc(ring, -90f, 360f * left.value, false, topLeft, arcSize, style = stroke)
+            drawArc(ring, -90f, 360f * left.floatValue, false, topLeft, arcSize, style = stroke)
         }
     }
 }

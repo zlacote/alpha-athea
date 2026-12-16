@@ -27,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.layout.Layout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -173,15 +172,12 @@ internal fun <T : Any> ScreenSwap(
                 // The screen being left covers the one coming out under it: a screen's own
                 // background is see-through between its cards.
                 val moves = Modifier.pageMotion(role, move)
-                // A title the page pins over everything moves with it, worked out as it is drawn.
-                val titleMoves = remember(page, move) { Modifier.titleMotion(page, move) }
                 val motion = moves.then(if (role == Role.Leaving) Modifier.background(background) else Modifier)
                 HideWhenAway(visible) {
                     Box(Modifier.fillMaxSize().then(if (pinned) Modifier else motion)) {
                         CompositionLocalProvider(
                             LocalBackNesting provides inner,
                             LocalScreenInFront provides (page == target),
-                            LocalPageMoves provides titleMoves,
                             LocalPageMotion provides if (pinned) PageMotion(motion, moves, showsBack = page == onTop) else null,
                         ) {
                             content(page)
@@ -248,51 +244,6 @@ private fun <T : Any> Modifier.pageMotion(role: Role, move: MoveState<T>): Modif
     }
 }
 
-/** The part [page] plays in the move now, or null when it is not on screen. */
-private fun <T : Any> MoveState<T>.roleOf(page: T): Role? {
-    val other = other
-    return when {
-        other == null -> if (page == front) Role.Alone else null
-        backward && page == other -> Role.Under
-        backward && page == front -> Role.Leaving
-        page == other -> Role.Arriving
-        page == front -> Role.Covered
-        else -> null
-    }
-}
-
-/**
- * How a page's pinned title, drawn outside the page, moves with it. Unlike [pageMotion] it reads
- * the page's part in the move as it is drawn, never as it was last composed: the frame a swap
- * ends in, the title of the page that left is not drawn back in place, and the one coming out
- * from under is not drawn where it started. Under the screen leaving, it shows only where that
- * screen has moved off.
- */
-private fun <T : Any> Modifier.titleMotion(page: T, move: MoveState<T>): Modifier = drawWithContent {
-    when (move.roleOf(page)) {
-        null -> Unit
-        Role.Under -> clipRect(right = size.width * move.amount) { this@drawWithContent.drawContent() }
-        else -> drawContent()
-    }
-}.graphicsLayer {
-    when (move.roleOf(page)) {
-        Role.Under -> {
-            translationX = -size.width / UNDER_SHIFT_SHARE * (1f - move.amount)
-            alpha = 1f - UNDER_SHADE * (1f - move.amount)
-        }
-        Role.Leaving -> translationX = size.width * move.amount
-        Role.Covered -> {
-            translationX = -size.width / SLIDE_SHARE * move.amount
-            alpha = 1f - (move.amount / OUT_SHARE).coerceIn(0f, 1f)
-        }
-        Role.Arriving -> {
-            translationX = size.width / SLIDE_SHARE * (1f - move.amount)
-            alpha = ((move.amount - IN_DELAY_SHARE) / (1f - IN_DELAY_SHARE)).coerceIn(0f, 1f)
-        }
-        else -> Unit
-    }
-}
-
 /**
  * Lays out [content] always, but places it (so draws it, and lets it be touched) only while
  * [visible]: a kept screen out of sight costs no drawing and takes no touches.
@@ -318,9 +269,6 @@ private fun HideWhenAway(visible: Boolean, content: @Composable () -> Unit) {
 internal class PageMotion(val content: Modifier, val floating: Modifier, val showsBack: Boolean)
 
 internal val LocalPageMotion = compositionLocalOf<PageMotion?> { null }
-
-/** How the page around moves in a swap, for what it draws outside itself (its pinned title). */
-internal val LocalPageMoves = compositionLocalOf<Modifier> { Modifier }
 
 /** What a swap inside a screen tells the swap around it: that back is its to take now. */
 internal class BackNesting {
