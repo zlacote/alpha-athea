@@ -361,12 +361,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         offer.revert()
     }
 
-    /** Lets the deletion be made now, and the offer go. */
+    /**
+     * Lets the deletion be made now, and the offer go. Made off the main thread: ending a session's
+     * shell can take a moment, and the bar would stand still, its ring empty, while it did.
+     */
     fun closeUndo() {
         val offer = _undo.value ?: return
         undoJob?.cancel()
         _undo.value = null
-        offer.commit()
+        viewModelScope.launch(Dispatchers.Default) { offer.commit() }
     }
 
     fun cancelDelete() = _state.update { it.copy(deleteTargetId = null) }

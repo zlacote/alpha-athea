@@ -242,6 +242,63 @@ fun Modifier.backdropGap(backdrop: LiquidBackdrop?, blur: Dp = GAP_BLUR): Modifi
 
 private val GAP_BLUR = 24.dp
 
+/**
+ * One blur for many gaps, such as the lines between the keys: the backdrop under a whole panel
+ * blurred once ([gapBlurSource] on the panel), and each gap showing its own part of it
+ * ([sharedGap]). A blur of its own for every gap, each frame the chat behind moved, was the most of
+ * what the composer cost; the picture is the same, the blur at each point being made of the same
+ * surroundings.
+ */
+class GapBlur internal constructor(internal val layer: GraphicsLayer) {
+    internal var rootOrigin: Offset by mutableStateOf(Offset.Zero)
+    internal var margin by mutableStateOf(0f)
+}
+
+@Composable
+fun rememberGapBlur(): GapBlur {
+    val layer = rememberGraphicsLayer()
+    return remember(layer) { GapBlur(layer) }
+}
+
+/** Blurs [backdrop] under this panel into [gaps], for the gaps inside it to show. Draws nothing itself. */
+fun Modifier.gapBlurSource(backdrop: LiquidBackdrop?, gaps: GapBlur, blur: Dp = GAP_BLUR): Modifier {
+    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+    return this
+        .onGloballyPositioned { gaps.rootOrigin = it.positionInRoot() }
+        .drawBehind {
+            val radius = blur.toPx()
+            if (gaps.layer.renderEffect == null) gaps.layer.renderEffect = steadyBlur(radius).asComposeRenderEffect()
+            // With a margin of the blur radius on every side, as for a single gap.
+            val margin = radius * 2
+            val offset = gaps.rootOrigin - backdrop.rootOrigin
+            val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
+            gaps.layer.record(this, layoutDirection, pixels) {
+                drawBackdropMirrored(backdrop.layer, offset - Offset(margin, margin))
+            }
+            if (gaps.margin != margin) gaps.margin = margin
+        }
+}
+
+/**
+ * A gap ([backdropGap]) showing its part of the blur its panel made once for all its gaps
+ * ([gapBlurSource]). Where there is no blur to show, it is the same plain cutout.
+ */
+@Composable
+fun Modifier.sharedGap(backdrop: LiquidBackdrop?, gaps: GapBlur): Modifier {
+    val placement = remember { GlassPlacement() }
+    val cutout = MaterialTheme.colorScheme.background
+    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        return drawBehind { drawRect(cutout) }
+    }
+    return this
+        .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
+        .drawBehind {
+            val at = placement.rootOrigin - gaps.rootOrigin
+            val margin = gaps.margin
+            clipRect { translate(-at.x - margin, -at.y - margin) { drawLayer(gaps.layer) } }
+        }
+}
+
 /** Which edge of the screen a soft edge leans against. */
 enum class Edge { Top, Bottom }
 

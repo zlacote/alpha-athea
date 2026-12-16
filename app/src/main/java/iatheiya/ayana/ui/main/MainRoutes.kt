@@ -1,5 +1,13 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.liquid.rememberLiquidBackdrop
+
+import iatheiya.ayana.ui.liquid.liquidBackdrop
+
+import androidx.compose.material3.MaterialTheme
+
+import androidx.compose.runtime.collectAsState
+
 import androidx.compose.ui.Modifier
 
 import androidx.compose.ui.Alignment
@@ -119,7 +127,15 @@ internal fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
         Screen.FAVORITES -> Screen.CHAT
         Screen.CHAT -> null
     }
+    // While a deletion can be taken back, the screens are recorded for the bar's glass to bend.
+    val undoOffer by viewModel.undo.collectAsState()
+    val screensBackdrop = rememberLiquidBackdrop()
     Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .then(if (undoOffer != null) Modifier.liquidBackdrop(screensBackdrop, MaterialTheme.colorScheme.background) else Modifier),
+    ) {
     ScreenSwap(
         target = screen,
         depth = Screen::depth,
@@ -286,8 +302,9 @@ internal fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
             }
         }
     }
+    }
     // Over every screen: a deletion just made, to take back.
-    UndoBar(viewModel, Modifier.align(Alignment.BottomCenter))
+    UndoBar(viewModel, screensBackdrop, Modifier.align(Alignment.BottomCenter))
     }
 }
 

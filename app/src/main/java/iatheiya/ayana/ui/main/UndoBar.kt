@@ -48,6 +48,11 @@ import iatheiya.ayana.R
 import iatheiya.ayana.ui.MainViewModel
 import iatheiya.ayana.ui.UndoOffer
 import iatheiya.ayana.ui.theme.Ui
+import iatheiya.ayana.ui.theme.glassInk
+import iatheiya.ayana.ui.liquid.LiquidBackdrop
+import iatheiya.ayana.ui.liquid.liquidGlass
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.graphics.Color
 
 /**
  * A chat or a favourite just deleted can be taken back for a few seconds: a bar at the bottom,
@@ -55,7 +60,7 @@ import iatheiya.ayana.ui.theme.Ui
  * take it back, and a cross to let it go at once.
  */
 @Composable
-internal fun UndoBar(viewModel: MainViewModel, modifier: Modifier = Modifier) {
+internal fun UndoBar(viewModel: MainViewModel, backdrop: LiquidBackdrop, modifier: Modifier = Modifier) {
     val offer by viewModel.undo.collectAsState()
     // The last offer stays on the bar while it slides away.
     var shown by remember { mutableStateOf<UndoOffer?>(null) }
@@ -67,15 +72,17 @@ internal fun UndoBar(viewModel: MainViewModel, modifier: Modifier = Modifier) {
         exit = slideOutVertically(tween(UNDO_SLIDE_MS)) { it / 2 } + fadeOut(tween(UNDO_SLIDE_MS)),
     ) {
         val current = shown ?: return@AnimatedVisibility
+        // Glass like the composer and the menus, bending the screen under it.
         Surface(
             shape = RoundedCornerShape(UNDO_CORNER),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
+            color = Color.Transparent,
+            contentColor = glassInk(),
             modifier = Modifier
                 .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .padding(horizontal = Ui.spaceL, vertical = Ui.spaceL)
                 .widthIn(max = UNDO_MAX_WIDTH)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .liquidGlass(backdrop, RoundedCornerShape(UNDO_CORNER), UNDO_CORNER, strong = true),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -94,7 +101,11 @@ internal fun UndoBar(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = viewModel::undo) {
-                    Text(stringResource(R.string.undo_action), style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        stringResource(R.string.undo_action),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = LocalContentColor.current,
+                    )
                 }
                 IconButton(onClick = viewModel::closeUndo) {
                     Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cd_close))
@@ -111,7 +122,7 @@ private fun TimeLeftRing(offer: UndoOffer) {
     LaunchedEffect(offer.serial) {
         left.animateTo(0f, tween(offer.millis.toInt(), easing = LinearEasing))
     }
-    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
+    val track = LocalContentColor.current.copy(alpha = 0.2f)
     val ring = MaterialTheme.colorScheme.primary
     Box(Modifier.size(UNDO_RING), contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(UNDO_RING)) {

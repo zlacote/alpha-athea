@@ -1,5 +1,11 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.liquid.sharedGap
+
+import iatheiya.ayana.ui.liquid.gapBlurSource
+
+import iatheiya.ayana.ui.liquid.rememberGapBlur
+
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -201,11 +207,15 @@ fun KeyRow(
     // Fixed bar with thin equal-width cells — not floating chips. The cell
     // width is owned by EqualCellGrid, so KeyRow carries no viewport logic
     // itself. One grid, one scroll state, one place to reason about.
+    // The lines between the keys share one blur, made once under the whole row.
+    val gaps = rememberGapBlur()
+    val backdrop = LocalLiquidBackdrop.current
     Surface(
         color = Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier
             .fillMaxWidth()
+            .gapBlurSource(backdrop, gaps)
             .then(
                 if (glass) {
                     Modifier.liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, flat = true)
@@ -228,8 +238,8 @@ fun KeyRow(
             modifier = Modifier.fillMaxWidth(),
             // Between keys, thin lines of strong blur: the row reads as separate keys of one
             // panel. Only between keys, none along the outer edges.
-            separator = { Box(Modifier.fillMaxSize().backdropGap(LocalLiquidBackdrop.current)) },
-            rowSeparator = { Box(Modifier.fillMaxSize().backdropGap(LocalLiquidBackdrop.current)) },
+            separator = { Box(Modifier.fillMaxSize().sharedGap(backdrop, gaps)) },
+            rowSeparator = { Box(Modifier.fillMaxSize().sharedGap(backdrop, gaps)) },
             cell = { key ->
                 val selected = (key.kind == KeyActionKind.TOGGLE_STICKY_CTRL && stickyCtrl) ||
                     (key.kind == KeyActionKind.TOGGLE_STICKY_ALT && stickyAlt) ||

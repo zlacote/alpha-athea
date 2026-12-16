@@ -288,11 +288,8 @@ fun PinTitle(title: String?) {
     }
 }
 
-/**
- * Where the solid backing under a pinned title ends: at the middle of the title's line. The soft
- * edge starts there, under the lower half of the title, and stretches on below it.
- */
-fun pinnedTitleBottom(statusTop: Dp): Dp = statusTop + Ui.topBarTopPadding + Ui.topButtonSize / 2
+/** Where the solid backing under a pinned title ends: just below the title's line. */
+fun pinnedTitleBottom(statusTop: Dp): Dp = statusTop + Ui.topBarTopPadding + Ui.topButtonSize - Ui.spaceS
 
 /** The room a page leaves at its top for a pinned title, its backing and its soft edge. */
 fun pinnedTitleRoom(statusTop: Dp): Dp = pinnedTitleBottom(statusTop) + PINNED_TITLE_FADE
@@ -317,7 +314,7 @@ fun PinnedTitleBacking(statusTop: Dp, backdrop: LiquidBackdrop) {
 }
 
 /** The soft edge under a pinned title: as long and as blurred as the drawer's. */
-private val PINNED_TITLE_FADE = 40.dp
+private val PINNED_TITLE_FADE = 21.dp
 private val PINNED_TITLE_BLUR = 8.dp
 
 /** A title's line height for its font size, when its style does not give one. */

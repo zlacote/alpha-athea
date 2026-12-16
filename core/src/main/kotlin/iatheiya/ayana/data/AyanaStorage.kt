@@ -37,6 +37,11 @@ internal data class SessionsIndex(
     val nextSessionId: Long = 1,
     /** The session that was open, so the app comes back to it rather than to the first one. */
     val currentSessionId: Long? = null,
+    /**
+     * Sessions deleted while their deletion could still be taken back: if the app ends before
+     * it runs out, they are deleted for good on the next start.
+     */
+    val putAway: List<Long> = emptyList(),
 )
 
 @Serializable

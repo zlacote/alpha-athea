@@ -80,7 +80,7 @@
     <string name="appearance_wallpaper_blur">Blur, dp</string>
     <string name="settings_long_signal">Signal when a long command ends</string>
     <string name="settings_long_signal_desc">A short vibration; a notification while Ayana is in the background</string>
-    <string name="settings_long_after">Long means at least, s</string>
+    <string name="settings_long_after">Long means at least</string>
     <string name="signal_channel">Finished commands</string>
     <string name="keepalive_channel">Running commands</string>
     <string name="keepalive_title">A command is running</string>

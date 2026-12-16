@@ -169,7 +169,12 @@ class Workspace(
         favoriteCounter = favorites.nextFavoriteId - 1
 
         val allCommands = ArrayList<JournalEvent.CommandSubmitted>()
-        val restored = index.items.map { meta ->
+        // Deleted while the deletion could still be taken back, and the app ended first: gone now.
+        val leftAway = index.putAway.toSet()
+        if (leftAway.isNotEmpty()) {
+            scope.launch(dispatcher) { leftAway.forEach(storage::deleteSession) }
+        }
+        val restored = index.items.filter { it.id !in leftAway }.map { meta ->
             val commands = ArrayList<JournalEvent.CommandSubmitted>()
             val pipe = SessionPipe.unread(storage.journalFor(meta.id), settings.previewLines) { commands += it }
             allCommands += commands
@@ -192,7 +197,7 @@ class Workspace(
                 refreshSession(id)
             }
             nextSessionIdValue = maxOf(index.nextSessionId, (metas.keys.maxOrNull() ?: 0L) + 1)
-            if (pipes.keys.none { it !in putAway }) {
+            if (pipes.isEmpty()) {
                 createSessionLocked()
             } else {
                 // Back where the user was, when that session is still there.
@@ -485,6 +490,7 @@ class Workspace(
                 order.size <= 1 -> createSessionLocked()
                 current == id -> neighbourOf(order, id)?.let { selectSession(it) }
             }
+            persistIndexLocked()
         }
     }
 
@@ -495,6 +501,7 @@ class Workspace(
             refreshSession(id)
             val order = pipes.keys.toList()
             _state.update { st -> st.copy(sessions = st.sessions.sortedBy { order.indexOf(it.id) }) }
+            persistIndexLocked()
         }
     }
 
@@ -516,7 +523,7 @@ class Workspace(
             }
             nextCommandSeqs.remove(id)
             histories.remove(id)
-            if (pipes.isEmpty()) {
+            if (pipes.keys.none { it !in putAway }) {
                 createSessionLocked()
             } else {
                 _state.update { it.copy(currentSessionId = successor, search = null) }
@@ -985,7 +992,12 @@ class Workspace(
         val items = metas.values.sortedBy { it.id }
         val nextId = maxOf(nextSessionIdValue, (items.maxOfOrNull { it.id } ?: 0L) + 1)
         nextSessionIdValue = nextId
-        val index = SessionsIndex(items = items, nextSessionId = nextId, currentSessionId = _state.value.currentSessionId)
+        val index = SessionsIndex(
+            items = items,
+            nextSessionId = nextId,
+            currentSessionId = _state.value.currentSessionId,
+            putAway = putAway.toList(),
+        )
         writeLater("index") { storage.saveIndex(index) }
     }
 

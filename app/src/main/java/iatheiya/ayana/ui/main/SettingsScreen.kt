@@ -1,5 +1,7 @@
 package iatheiya.ayana.ui.main
 
+import kotlin.math.roundToInt
+
 import iatheiya.ayana.ui.common.DoneFlashIcon
 import iatheiya.ayana.ui.common.rememberDoneFlash
 import androidx.compose.material.icons.outlined.Description
@@ -295,11 +297,13 @@ internal fun SettingsScreen(
                             },
                         )
                         SettingsDivider()
+                        // Seconds beside the number, as for the pulse.
                         SliderRow(
                             title = stringResource(R.string.settings_long_after),
-                            value = settings.longCommandSec,
+                            value = settings.longCommandSec.toFloat(),
+                            valueText = stringResource(R.string.settings_seconds, "${settings.longCommandSec}"),
                             range = 3f..120f,
-                            onChange = actions.onLongCommandSecChange,
+                            onChange = { actions.onLongCommandSecChange(it.roundToInt()) },
                             enabled = settings.signalLongCommands,
                         )
                     }

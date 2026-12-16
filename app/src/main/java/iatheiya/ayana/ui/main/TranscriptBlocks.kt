@@ -140,15 +140,29 @@ internal fun CommandBubble(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val textWidthPx = with(density) { (maxWidth - Ui.bubblePaddingH * 2).roundToPx() }.coerceAtLeast(1)
+    // A message past [BUBBLE_MEASURE_CHARS] is long however it wraps, and is not laid out whole
+    // just to count its lines: that, each time it scrolled into view, was what made the chat
+    // stutter near one. A shorter one is measured once and remembered, not at every showing.
+    val huge = block.text.length > BUBBLE_MEASURE_CHARS
     val shownLines = remember(block.text, bubbleStyle, textWidthPx) {
-        measurer.measure(
-            AnnotatedString(block.text),
-            bubbleStyle,
-            constraints = androidx.compose.ui.unit.Constraints(maxWidth = textWidthPx),
-        ).lineCount
+        if (huge) {
+            Int.MAX_VALUE
+        } else {
+            val key = BubbleLinesKey(block.text, bubbleStyle, textWidthPx)
+            bubbleLineCounts[key] ?: measurer.measure(
+                AnnotatedString(block.text),
+                bubbleStyle,
+                constraints = androidx.compose.ui.unit.Constraints(maxWidth = textWidthPx),
+            ).lineCount.also { bubbleLineCounts[key] = it }
+        }
     }
     val collapsible = shownLines > previewLines
     val text = remember(block.text, query, currentAt) { AnnotatedString(block.text).withSearchHighlights(query, currentAt) }
+    // Folded, only the start is shown: only the start is laid out, however long the message is.
+    val preview = remember(text, previewLines) {
+        val room = previewLines * BUBBLE_PREVIEW_LINE_CHARS
+        if (text.length > room) text.subSequence(0, room) else text
+    }
     val reveal = rememberMatchReveal(currentAt, matchTicket)
     // Sent from the composer, the message flies out of it: its words stay where they stood in the
     // field and the bubble fills in around them, then it rises to its place (see MessageFlight).
@@ -226,7 +240,7 @@ internal fun CommandBubble(
                         // The tail fades out to transparent, so it sinks into whatever the bubble is
                         // (a tinted glass, a wallpaper behind it) instead of under a painted black band.
                         Text(
-                            text = text,
+                            text = preview,
                             style = bubbleStyle,
                             color = bubbleText,
                             maxLines = previewLines,
@@ -245,7 +259,11 @@ internal fun CommandBubble(
                                 .clickable(onClick = toggle),
                         )
                     } else {
-                        if (scrollInside && shownLines > Ui.hugeLinesThreshold) {
+                        if (block.text.length > BUBBLE_PIECES_CHARS) {
+                            // Too long for one text: in pieces, in a box that scrolls inside, as a
+                            // large output is. As one text it could not be drawn at all.
+                            BubblePieces(text, bubbleStyle, bubbleText)
+                        } else if (scrollInside && shownLines > Ui.hugeLinesThreshold) {
                             // The same bound as a large output: the message scrolls inside it.
                             val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
                             Box(
@@ -292,6 +310,34 @@ internal fun CommandBubble(
         }
     }
 }
+
+/** A huge message, opened: cut into pieces, shown in a box of half the screen that scrolls inside. */
+@Composable
+private fun BubblePieces(text: AnnotatedString, style: androidx.compose.ui.text.TextStyle, color: Color) {
+    val pieces = remember(text) { chunkAnnotated(text, Ui.chunkSize / 2) }
+    val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+    LazyColumn(Modifier.heightIn(max = screenHeight * Ui.virtualizedMaxFraction)) {
+        items(pieces.size) { i ->
+            Text(text = pieces[i], style = style, color = color)
+        }
+    }
+}
+
+/** What a message's line count is known by: its words, how they are set, and the width they wrap in. */
+private data class BubbleLinesKey(val text: String, val style: androidx.compose.ui.text.TextStyle, val width: Int)
+
+/** Line counts of messages already measured, so scrolling back to one does not measure it again. */
+private val bubbleLineCounts = object : LinkedHashMap<BubbleLinesKey, Int>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BubbleLinesKey, Int>?): Boolean = size > BUBBLE_LINE_COUNTS_KEPT
+}
+
+/** Past this many characters a message is long however it wraps, and is never measured whole. */
+private const val BUBBLE_MEASURE_CHARS = 4_000
+/** Characters a line of a folded message can hold at most, for the start that is laid out. */
+private const val BUBBLE_PREVIEW_LINE_CHARS = 400
+/** Past this many characters an opened message is shown in pieces, never as one text. */
+private const val BUBBLE_PIECES_CHARS = 20_000
+private const val BUBBLE_LINE_COUNTS_KEPT = 512
 
 @Composable
 internal fun OutputPanel(

@@ -128,9 +128,6 @@ fun SessionsDrawerContent(
     // The list as it is: what the soft edges blur.
     val listBackdrop = rememberLiquidBackdrop()
     val titleBottom = statusTop + DRAWER_TITLE_HEIGHT
-    // The black band ends at the middle of the title; the soft edge starts there, under its lower
-    // half, and stretches on below it, so the band does not end in a hard line.
-    val bandBottom = statusTop + DRAWER_TITLE_HEIGHT / 2
     Box(
         modifier
             .fillMaxHeight()
@@ -187,9 +184,9 @@ fun SessionsDrawerContent(
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
-                        .padding(top = bandBottom)
+                        .padding(top = titleBottom)
                         .fillMaxWidth()
-                        .height(titleBottom - bandBottom + DRAWER_TITLE_FADE)
+                        .height(DRAWER_TITLE_FADE)
                         .edgeBlur(Edge.Top, listBackdrop, blur = DRAWER_TITLE_BLUR)
                         .edgeDim(Edge.Top, peak = 1f),
                 )
@@ -197,7 +194,7 @@ fun SessionsDrawerContent(
                     Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .height(bandBottom)
+                        .height(titleBottom)
                         .background(Color.Black),
                 )
                 // The soft edge at the bottom, under the pill.
