@@ -96,9 +96,9 @@ fun SessionsDrawerContent(
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Stable sort: pinned rise to the top, original order preserved otherwise.
+    // Stable sort: pinned first, in the order they were pinned (the newest last); the rest as made.
     val ordered = remember(sessions) {
-        sessions.sortedByDescending { it.pinned }
+        sessions.sortedWith(compareBy({ !it.pinned }, { if (it.pinned) it.pinnedAt else 0L }))
     }
 
     // The bottom pill is glass over the drawer: it bends and blurs the drawer exactly as it shows
@@ -128,6 +128,9 @@ fun SessionsDrawerContent(
     // The list as it is: what the soft edges blur.
     val listBackdrop = rememberLiquidBackdrop()
     val titleBottom = statusTop + DRAWER_TITLE_HEIGHT
+    // The black band ends at the middle of the title; the soft edge starts there, under its lower
+    // half, and stretches on below it, so the band does not end in a hard line.
+    val bandBottom = statusTop + DRAWER_TITLE_HEIGHT / 2
     Box(
         modifier
             .fillMaxHeight()
@@ -156,7 +159,10 @@ fun SessionsDrawerContent(
                             .fillMaxSize()
                             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)),
                     ) {
-                        items(ordered, key = { it.id }) { session ->
+                        // Pinned or unpinned, a session is a new row: it fades out where it was and
+                        // fades in where it goes, rather than flying across the list (often out of
+                        // sight), while the rest close up and make room.
+                        items(ordered, key = { "${it.id}:${it.pinned}" }) { session ->
                             SessionRow(
                                 menuState = sessionMenu,
                                 session = session,
@@ -181,9 +187,9 @@ fun SessionsDrawerContent(
                 Box(
                     Modifier
                         .align(Alignment.TopStart)
-                        .padding(top = titleBottom)
+                        .padding(top = bandBottom)
                         .fillMaxWidth()
-                        .height(DRAWER_TITLE_FADE)
+                        .height(titleBottom - bandBottom + DRAWER_TITLE_FADE)
                         .edgeBlur(Edge.Top, listBackdrop, blur = DRAWER_TITLE_BLUR)
                         .edgeDim(Edge.Top, peak = 1f),
                 )
@@ -191,7 +197,7 @@ fun SessionsDrawerContent(
                     Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
-                        .height(titleBottom)
+                        .height(bandBottom)
                         .background(Color.Black),
                 )
                 // The soft edge at the bottom, under the pill.

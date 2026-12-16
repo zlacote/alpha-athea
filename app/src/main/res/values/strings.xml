@@ -8,6 +8,9 @@
     <string name="cd_new_session">New session</string>
     <string name="cd_more">More options</string>
     <string name="cd_close">Close</string>
+    <string name="undo_chat_deleted">Chat deleted</string>
+    <string name="undo_favorite_deleted">Favorite deleted</string>
+    <string name="undo_action">Undo</string>
     <string name="cd_search_previous">Previous match</string>
     <string name="cd_search_next">Next match</string>
     <string name="cd_send">Send</string>

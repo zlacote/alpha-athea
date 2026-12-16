@@ -26,6 +26,8 @@ data class SessionMeta(
     val id: Long,
     val name: String,
     val pinned: Boolean = false,
+    /** When it was pinned: the pinned keep the order they were pinned in, the newest last. */
+    val pinnedAt: Long = 0,
     val draft: String = "",
 )
 

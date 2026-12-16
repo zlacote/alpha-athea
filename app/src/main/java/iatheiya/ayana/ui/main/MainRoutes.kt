@@ -1,5 +1,13 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.ui.Modifier
+
+import androidx.compose.ui.Alignment
+
+import androidx.compose.foundation.layout.fillMaxSize
+
+import androidx.compose.foundation.layout.Box
+
 import iatheiya.ayana.ui.common.ScreenSwap
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
@@ -111,6 +119,7 @@ internal fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
         Screen.FAVORITES -> Screen.CHAT
         Screen.CHAT -> null
     }
+    Box(Modifier.fillMaxSize()) {
     ScreenSwap(
         target = screen,
         depth = Screen::depth,
@@ -276,6 +285,9 @@ internal fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                 }
             }
         }
+    }
+    // Over every screen: a deletion just made, to take back.
+    UndoBar(viewModel, Modifier.align(Alignment.BottomCenter))
     }
 }
 

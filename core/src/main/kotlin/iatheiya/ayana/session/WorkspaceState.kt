@@ -12,6 +12,8 @@ data class SessionView(
     val id: Long,
     val name: String,
     val pinned: Boolean,
+    /** When it was pinned: the pinned keep the order they were pinned in, the newest last. */
+    val pinnedAt: Long = 0,
     val rawStream: Boolean,
     val blocks: List<BlockView>,
     val running: Boolean,

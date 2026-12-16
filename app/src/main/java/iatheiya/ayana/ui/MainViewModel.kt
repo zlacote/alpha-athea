@@ -314,14 +314,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (running) {
             _state.update { it.copy(deleteTargetId = id) }
         } else {
-            workspace.deleteSession(id)
+            deleteSessionUndoably(id)
         }
     }
 
     fun confirmDelete() {
         val id = _state.value.deleteTargetId ?: return
         _state.update { it.copy(deleteTargetId = null) }
-        workspace.deleteSession(id)
+        deleteSessionUndoably(id)
+    }
+
+    /** The session leaves the list at once; it is deleted for good once its undo has run out. */
+    private fun deleteSessionUndoably(id: Long) {
+        workspace.putAwaySession(id)
+        offerUndo(
+            UndoOffer.Kind.Chat,
+            commit = { workspace.deleteSession(id) },
+            revert = { workspace.bringBackSession(id) },
+        )
+    }
+
+    // -------------------------------------------------------------------- undo
+
+    private val _undo = MutableStateFlow<UndoOffer?>(null)
+    /** The deletion that can still be taken back, shown at the bottom with its time running out. */
+    val undo: StateFlow<UndoOffer?> = _undo.asStateFlow()
+    private var undoJob: Job? = null
+    private var undoSerial = 0L
+
+    private fun offerUndo(kind: UndoOffer.Kind, commit: () -> Unit, revert: () -> Unit) {
+        // A deletion still waiting is made now: only the newest can be taken back.
+        closeUndo()
+        val offer = UndoOffer(++undoSerial, kind, UNDO_MS, commit, revert)
+        _undo.value = offer
+        undoJob = viewModelScope.launch {
+            delay(UNDO_MS)
+            if (_undo.value === offer) closeUndo()
+        }
+    }
+
+    /** Takes the deletion back. */
+    fun undo() {
+        val offer = _undo.value ?: return
+        undoJob?.cancel()
+        _undo.value = null
+        offer.revert()
+    }
+
+    /** Lets the deletion be made now, and the offer go. */
+    fun closeUndo() {
+        val offer = _undo.value ?: return
+        undoJob?.cancel()
+        _undo.value = null
+        offer.commit()
     }
 
     fun cancelDelete() = _state.update { it.copy(deleteTargetId = null) }
@@ -562,7 +607,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateFavorite(id: Long, text: String) = workspace.updateFavorite(id, text)
 
-    fun deleteFavorite(id: Long) = workspace.deleteFavorite(id)
+    fun deleteFavorite(id: Long) {
+        val all = workspace.state.value.favorites
+        val at = all.indexOfFirst { it.id == id }
+        if (at < 0) return
+        val favorite = all[at]
+        workspace.deleteFavorite(id)
+        offerUndo(UndoOffer.Kind.Favorite, commit = {}, revert = { workspace.restoreFavorite(favorite, at) })
+    }
 
     fun togglePinFavorite(id: Long) = workspace.togglePinFavorite(id)
 
@@ -885,3 +937,18 @@ private const val TAB = "\t"
 
 /** Control keys a plain shell line handles itself: Enter, interrupt, end of input, stop, quit, erase. */
 private val LINE_CONTROLS = setOf('\r', '\n', '\u0003', '\u0004', '\u001a', '\u001c', '\u0015', '\u0017', '\b')
+
+/** A deletion that can still be taken back for [millis], the newest one only. */
+class UndoOffer internal constructor(
+    /** Tells one offer from the next, so a new one starts its time afresh. */
+    val serial: Long,
+    val kind: Kind,
+    val millis: Long,
+    internal val commit: () -> Unit,
+    internal val revert: () -> Unit,
+) {
+    enum class Kind { Chat, Favorite }
+}
+
+/** How long a deletion can be taken back. */
+private const val UNDO_MS = 5_000L

@@ -83,6 +83,11 @@ class Workspace(
 
     private val metas = LinkedHashMap<Long, SessionMeta>()
     private val pipes = LinkedHashMap<Long, SessionPipe>()
+    /**
+     * Sessions put away but not yet deleted, while the deletion can still be taken back: gone
+     * from the list, their shells still running, their files kept.
+     */
+    private val putAway = HashSet<Long>()
     private val backends = HashMap<Long, TerminalEngine>()
     private val backendJobs = HashMap<Long, Job>()
     private val rawQueues = HashMap<Long, Channel<EngineEvent>>()
@@ -187,7 +192,7 @@ class Workspace(
                 refreshSession(id)
             }
             nextSessionIdValue = maxOf(index.nextSessionId, (metas.keys.maxOrNull() ?: 0L) + 1)
-            if (pipes.isEmpty()) {
+            if (pipes.keys.none { it !in putAway }) {
                 createSessionLocked()
             } else {
                 // Back where the user was, when that session is still there.
@@ -460,13 +465,45 @@ class Workspace(
         mutateMeta(id) { it.copy(name = trimmed) }
     }
 
-    fun togglePin(id: Long) = mutateMeta(id) { it.copy(pinned = !it.pinned) }
+    fun togglePin(id: Long) = mutateMeta(id) {
+        it.copy(pinned = !it.pinned, pinnedAt = if (it.pinned) 0 else System.currentTimeMillis())
+    }
+
+    /**
+     * Takes a session out of the list, keeping all of it, so its deletion can still be taken back
+     * ([bringBackSession]) until it is made ([deleteSession]). Another one is opened in its place
+     * when it was open; a new one when it was the last.
+     */
+    fun putAwaySession(id: Long) {
+        synchronized(lock) {
+            if (id !in pipes || id in putAway) return
+            val order = pipes.keys.filter { it !in putAway }
+            val current = _state.value.currentSessionId
+            putAway += id
+            _state.update { st -> st.copy(sessions = st.sessions.filter { it.id != id }) }
+            when {
+                order.size <= 1 -> createSessionLocked()
+                current == id -> neighbourOf(order, id)?.let { selectSession(it) }
+            }
+        }
+    }
+
+    /** Puts a session put away back in the list, where it was. */
+    fun bringBackSession(id: Long) {
+        synchronized(lock) {
+            if (!putAway.remove(id) || id !in pipes) return
+            refreshSession(id)
+            val order = pipes.keys.toList()
+            _state.update { st -> st.copy(sessions = st.sessions.sortedBy { order.indexOf(it.id) }) }
+        }
+    }
 
     fun deleteSession(id: Long) {
         synchronized(lock) {
             if (id !in pipes) return
-            // Pick the successor from the order before removal.
-            val order = pipes.keys.toList()
+            putAway.remove(id)
+            // Pick the successor from the order before removal, among those still listed.
+            val order = pipes.keys.filter { it == id || it !in putAway }
             val current = _state.value.currentSessionId
             val successor = if (current == id) neighbourOf(order, id) else current
             backends.remove(id)?.terminate()
@@ -708,7 +745,18 @@ class Workspace(
 
     fun togglePinFavorite(id: Long) {
         synchronized(lock) {
-            saveFavorites(_state.value.favorites.map { if (it.id == id) it.copy(pinned = !it.pinned) else it })
+            saveFavorites(_state.value.favorites.map { if (it.id == id) it.copy(pinned = !it.pinned, pinnedAt = if (it.pinned) 0 else System.currentTimeMillis()) else it })
+        }
+    }
+
+    /** Puts a deleted favourite back, at [at] in the list (or at its end). */
+    fun restoreFavorite(favorite: FavoriteCommand, at: Int) {
+        synchronized(lock) {
+            val current = _state.value.favorites
+            if (current.any { it.id == favorite.id }) return
+            val items = current.toMutableList()
+            items.add(at.coerceIn(0, items.size), favorite)
+            saveFavorites(items)
         }
     }
 
@@ -942,6 +990,7 @@ class Workspace(
     }
 
     private fun refreshSession(id: Long) {
+        if (id in putAway) return
         val pipe = pipes[id] ?: return
         val meta = metas[id] ?: return
         val rawStream = _state.value.settings.rawStream
@@ -950,6 +999,7 @@ class Workspace(
             id = meta.id,
             name = meta.name,
             pinned = meta.pinned,
+            pinnedAt = meta.pinnedAt,
             rawStream = rawStream,
             blocks = snapshot.blocks,
             running = snapshot.running,
@@ -985,7 +1035,7 @@ class Workspace(
 
     private fun rebuildAllSessions() {
         for (id in pipes.keys.toList()) refreshSession(id)
-        _state.update { st -> st.copy(sessions = st.sessions.filter { it.id in pipes }) }
+        _state.update { st -> st.copy(sessions = st.sessions.filter { it.id in pipes && it.id !in putAway }) }
     }
 
     private class RestoredSession(

@@ -1,6 +1,7 @@
 package iatheiya.ayana.ui.common
 
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+
 
 import androidx.compose.runtime.derivedStateOf
 
@@ -162,7 +163,10 @@ fun AyanaDrawer(
                 .fillMaxSize()
                 .then(if (enabled) Modifier.drawerSwipes(state) else Modifier),
         ) {
-            content()
+            // Each on a layer of its own: the drawer sliding and the shade deepening change only
+            // their layers, so the screen under them (its glass, its soft edges, everything they
+            // record) is not drawn again on every frame of a swipe.
+            Box(Modifier.fillMaxSize().graphicsLayer()) { content() }
             // Only whether it is out at all is read while composing; how far, only while drawing and
             // placing, so a swipe moves it frame by frame without building anything again.
             val out by remember(state) { derivedStateOf { state.progress.value > 0f } }
@@ -170,7 +174,8 @@ fun AyanaDrawer(
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .drawBehind { drawRect(Color.Black.copy(alpha = SCRIM_ALPHA * state.progress.value)) }
+                        .graphicsLayer { alpha = state.progress.value }
+                        .background(Color.Black.copy(alpha = SCRIM_ALPHA))
                         .pointerInput(state) {
                             awaitEachGesture {
                                 awaitFirstDown()
@@ -183,11 +188,11 @@ fun AyanaDrawer(
             Box(
                 Modifier
                     .onSizeChanged { state.widthPx = it.width.toFloat().coerceAtLeast(1f) }
-                    .offset { IntOffset(((state.progress.value - 1f) * state.widthPx).roundToInt(), 0) },
+                    .graphicsLayer { translationX = (state.progress.value - 1f) * state.widthPx },
             ) {
                 // Kept composed while hidden, so pulling it out does not stall on its first frame,
                 // but not drawn: out of sight it costs no drawing at all.
-                Box(Modifier.drawWithContent { if (state.progress.value > 0f) drawContent() }) {
+                Box(Modifier.drawWithContent { if (out) drawContent() }) {
                     drawerContent()
                 }
             }

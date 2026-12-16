@@ -1,5 +1,7 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.ui.graphics.graphicsLayer
+
 import iatheiya.ayana.ui.common.rememberTextFollow
 import iatheiya.ayana.ui.common.TextFollowEffect
 import iatheiya.ayana.ui.common.LocalScreenInFront
@@ -341,6 +343,9 @@ private fun DraftPanel(
                                 }
                             }
                             .verticalScroll(fieldScroll)
+                            // A layer of its own: the caret blinking redraws the words alone, not
+                            // the glass under them and all the screen it records.
+                            .graphicsLayer()
                             .onSizeChanged { fieldWidthPx = it.width }
                             .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
                         textStyle = fieldStyle,

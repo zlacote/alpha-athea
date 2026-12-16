@@ -118,8 +118,11 @@ fun FavoritesScreen(
     var barHeightPx by remember { mutableIntStateOf(0) }
     val barHeight = with(LocalDensity.current) { barHeightPx.toDp() }
     val title = stringResource(R.string.favorites)
-    // Pinned first, each part in the order the commands were kept; narrowed while searching.
-    val ordered = remember(favorites) { favorites.sortedByDescending { it.pinned } }
+    // Pinned first, in the order they were pinned (the newest last); the rest in the order the
+    // commands were kept; narrowed while searching.
+    val ordered = remember(favorites) {
+        favorites.sortedWith(compareBy({ !it.pinned }, { if (it.pinned) it.pinnedAt else 0L }))
+    }
     val shown = query?.takeIf { it.isNotBlank() }?.let { q -> ordered.filter { it.text.contains(q, ignoreCase = true) } } ?: ordered
 
     // Back closes the search first, then the screen.

@@ -245,6 +245,26 @@ class WorkspaceTest {
     }
 
     @Test
+    fun `a session put away comes back where it was, or goes for good`() = runTest {
+        val ws = workspace()
+        ws.newSession()
+        ws.newSession()
+        ws.selectSession(2L)
+
+        ws.putAwaySession(2L)
+        assertEquals(3L, ws.state.value.currentSessionId)
+        assertEquals(listOf(1L, 3L), ws.state.value.sessions.map { it.id })
+
+        ws.bringBackSession(2L)
+        assertEquals(listOf(1L, 2L, 3L), ws.state.value.sessions.map { it.id })
+
+        ws.putAwaySession(2L)
+        ws.deleteSession(2L)
+        ws.bringBackSession(2L)
+        assertEquals(listOf(1L, 3L), ws.state.value.sessions.map { it.id })
+    }
+
+    @Test
     fun `a long chat opens with its last stretch and reads the rest upward`() = runTest {
         val storage = AyanaStorage(tmp.root)
         val first = workspace(storage, markless = true)

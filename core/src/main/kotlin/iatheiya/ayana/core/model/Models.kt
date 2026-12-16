@@ -36,5 +36,7 @@ data class FavoriteCommand(
     val text: String,
     /** Kept at the top of the favorites. */
     val pinned: Boolean = false,
+    /** When it was pinned: the pinned keep the order they were pinned in, the newest last. */
+    val pinnedAt: Long = 0,
 )
 
