@@ -1,6 +1,7 @@
 package iatheiya.ayana.ui.main
 
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.boundsInRoot
@@ -111,6 +112,17 @@ fun SessionsDrawerContent(
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
     val listState = rememberLazyListState()
+    // A session just made goes to the end of the list: the list glides down to it, so it is seen
+    // however many there are. Only on a new one, never on first showing the list.
+    var knownIds by remember { mutableStateOf<Set<Long>?>(null) }
+    LaunchedEffect(ordered) {
+        val ids = ordered.mapTo(HashSet()) { it.id }
+        val before = knownIds
+        knownIds = ids
+        if (before == null) return@LaunchedEffect
+        val added = ordered.indexOfLast { it.id !in before }
+        if (added >= 0) listState.animateScrollToItem(added)
+    }
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
     // The list as it is: what the soft edges blur.
@@ -348,7 +360,7 @@ private fun ProcessDot(running: Boolean) {
 private const val DOT_CHANGE_MS = 420
 
 /** The soft edge under the title, between its black band and the first session. */
-private val DRAWER_TITLE_FADE = 30.dp
+private val DRAWER_TITLE_FADE = 20.dp
 /** Its blur: light, the edge being short. */
 private val DRAWER_TITLE_BLUR = 8.dp
 /** Room between that edge and the first session at rest. */
@@ -361,7 +373,7 @@ private const val ROW_MOVE_MS = 260
 private val DOT_RING = 1.5.dp
 
 /** The drawer's title row, over the top soft edge; the list starts under it. */
-private val DRAWER_TITLE_HEIGHT = 42.dp
+private val DRAWER_TITLE_HEIGHT = 30.dp
 
 /** Room at the end of the list, so its last row scrolls clear of the pill. */
 private val DRAWER_LIST_BOTTOM = 104.dp

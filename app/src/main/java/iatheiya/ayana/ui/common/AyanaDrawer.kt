@@ -1,5 +1,9 @@
 package iatheiya.ayana.ui.common
 
+import androidx.compose.ui.draw.drawBehind
+
+import androidx.compose.runtime.derivedStateOf
+
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
@@ -159,12 +163,14 @@ fun AyanaDrawer(
                 .then(if (enabled) Modifier.drawerSwipes(state) else Modifier),
         ) {
             content()
-            val p = state.progress.value
-            if (p > 0f) {
+            // Only whether it is out at all is read while composing; how far, only while drawing and
+            // placing, so a swipe moves it frame by frame without building anything again.
+            val out by remember(state) { derivedStateOf { state.progress.value > 0f } }
+            if (out) {
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = SCRIM_ALPHA * p))
+                        .drawBehind { drawRect(Color.Black.copy(alpha = SCRIM_ALPHA * state.progress.value)) }
                         .pointerInput(state) {
                             awaitEachGesture {
                                 awaitFirstDown()
@@ -177,7 +183,7 @@ fun AyanaDrawer(
             Box(
                 Modifier
                     .onSizeChanged { state.widthPx = it.width.toFloat().coerceAtLeast(1f) }
-                    .offset { IntOffset(((p - 1f) * state.widthPx).roundToInt(), 0) },
+                    .offset { IntOffset(((state.progress.value - 1f) * state.widthPx).roundToInt(), 0) },
             ) {
                 // Kept composed while hidden, so pulling it out does not stall on its first frame,
                 // but not drawn: out of sight it costs no drawing at all.

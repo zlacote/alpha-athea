@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.ui.platform.LocalDensity
 import iatheiya.ayana.ui.common.pinnedTitleRoom
+import iatheiya.ayana.ui.common.pinnedTitleBottom
 import iatheiya.ayana.ui.common.PinnedTitleBacking
 import iatheiya.ayana.ui.common.PinTitle
 import androidx.compose.animation.core.LinearEasing
@@ -41,7 +42,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import kotlin.math.cos
 import kotlin.math.sin
 import iatheiya.ayana.R
@@ -81,7 +81,7 @@ fun GlassTuningScreen(
       // The title is pinned beside the back button, over a backing the rest slides softly under.
       val pageBackdrop = rememberLiquidBackdrop()
       val statusTop = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
-      val pinRoomPx = with(LocalDensity.current) { pinnedTitleRoom(statusTop).toPx() }
+      val pinBottomPx = with(LocalDensity.current) { pinnedTitleBottom(statusTop).toPx() }
       PinTitle(stringResource(R.string.glass_title))
       Box(Modifier.fillMaxSize()) {
         Column(
@@ -103,36 +103,9 @@ fun GlassTuningScreen(
                 }
             }
 
-            // The photo: pinned to the top once the switch scrolls past, and always on top
-            // of the sliders that slide under it.
-            Box(
-                Modifier
-                    .zIndex(1f)
-                    .graphicsLayer {
-                        // Pinned just under the title's backing and its soft edge.
-                        translationY = (scroll.value.toFloat() - (aboveHeightPx - pinRoomPx)).coerceAtLeast(0f)
-                    }
-                    .fillMaxWidth()
-                    .height(SAMPLE_HEIGHT)
-                    .clip(RoundedCornerShape(SAMPLE_CORNER)),
-            ) {
-                // The scene the sample glass refracts; recorded on its own. It animates forever on
-                // its own clock — the frame moves with the scroll, the scene inside it does not.
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .liquidBackdrop(sampleBackdrop, background),
-                ) {
-                    GradientScene(Modifier.matchParentSize())
-                }
-                Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
-                    Box(
-                        Modifier
-                            .size(width = 240.dp, height = 120.dp)
-                            .liquidGlass(sampleBackdrop, RoundedCornerShape(32.dp), 32.dp),
-                    )
-                }
-            }
+            // Room for the photo, which is drawn over the page (below) so it pins to the title's
+            // backing, clear of its soft edge, and the page's record leaves its moving scene out.
+            Spacer(Modifier.fillMaxWidth().height(SAMPLE_HEIGHT))
 
             val offReason = if (!GlassTuning.enabled) {
                 stringResource(R.string.glass_needs_glass)
@@ -232,6 +205,35 @@ fun GlassTuningScreen(
             Spacer(Modifier.height(24.dp))
         }
         PinnedTitleBacking(statusTop, pageBackdrop)
+            // The photo: pinned under the title's backing once the switch scrolls past, over the
+            // backing's soft edge and the sliders that slide under it.
+            Box(
+                Modifier
+                    .graphicsLayer {
+                        translationY = (aboveHeightPx - scroll.value.toFloat()).coerceAtLeast(pinBottomPx)
+                    }
+                    .fillMaxWidth()
+                    .height(SAMPLE_HEIGHT)
+                    .clip(RoundedCornerShape(SAMPLE_CORNER)),
+            ) {
+                // The scene the sample glass refracts; recorded on its own. It animates forever on
+                // its own clock — the frame moves with the scroll, the scene inside it does not.
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .liquidBackdrop(sampleBackdrop, background),
+                ) {
+                    GradientScene(Modifier.matchParentSize())
+                }
+                Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .size(width = 240.dp, height = 120.dp)
+                            .liquidGlass(sampleBackdrop, RoundedCornerShape(32.dp), 32.dp),
+                    )
+                }
+            }
+
       }
     }
 }
