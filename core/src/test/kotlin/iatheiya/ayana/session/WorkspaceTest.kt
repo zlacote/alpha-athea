@@ -298,8 +298,8 @@ class WorkspaceTest {
         assertEquals("cmd-101", ws.state.value.sessions.single().blocks.last().block.id)
     }
 
-    @Test
-    fun `the search starts from the newest match and goes back through the history for older ones`() = runTest {
+    /** A chat of 62 commands, two of them with "needle" (the first and the last), reopened. */
+    private fun TestScope.reopenedChatWithNeedles(): Workspace {
         val storage = AyanaStorage(tmp.root)
         val first = workspace(storage, markless = true)
         first.updateDraft("needle")
@@ -312,24 +312,37 @@ class WorkspaceTest {
         first.sendDraft()
         first.persistTransientState()
         first.close()
-
         val ws = workspace(storage, markless = true)
         assertTrue(ws.state.value.sessions.single().hasEarlier)
         ws.enterSearch()
-        // What is read holds only the newer match: it is shown first.
-        val newest = ws.setSearchQuery("needle")
-        assertEquals("cmd-62", newest?.blockId)
-        // Up from it: the older one is found by reading back, without wrapping round.
+        return ws
+    }
+
+    @Test
+    fun `up from the oldest message read reads back for an older one, then goes round`() = runTest {
+        val ws = reopenedChatWithNeedles()
+        // What is read holds only the newer message: it is shown first.
+        assertEquals("cmd-62", ws.setSearchQuery("needle")?.blockId)
+        // Up from it: the older one is found by reading back.
         assertEquals(null, ws.previousSearchMatch())
         runCurrent()
         val search = ws.state.value.search!!
         assertEquals(listOf("cmd-1", "cmd-62"), search.matchBlockIds)
         assertEquals("cmd-1", search.current?.blockId)
         assertTrue(!ws.state.value.sessions.single().searchingBack)
-        // At the oldest, with nothing left to read, up stays; down goes back to the newer one.
-        assertEquals(null, ws.previousSearchMatch())
-        assertEquals("cmd-62", ws.nextSearchMatch()?.blockId)
+        // At the oldest, with nothing left to read, up goes round to the newest, and down round back.
+        assertEquals("cmd-62", ws.previousSearchMatch()?.blockId)
+        assertEquals("cmd-1", ws.nextSearchMatch()?.blockId)
+    }
+
+    @Test
+    fun `down from the newest message goes round to the oldest, reading the history to its start`() = runTest {
+        val ws = reopenedChatWithNeedles()
+        assertEquals("cmd-62", ws.setSearchQuery("needle")?.blockId)
         assertEquals(null, ws.nextSearchMatch())
+        runCurrent()
+        assertEquals("cmd-1", ws.state.value.search?.current?.blockId)
+        assertTrue(!ws.state.value.sessions.single().hasEarlier)
     }
 
     @Test
@@ -388,7 +401,7 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `search finds matching blocks and goes from the newest up to the oldest`() = runTest {
+    fun `search goes from the newest message up to the oldest, and round`() = runTest {
         val ws = workspace()
         ws.updateDraft("alpha one")
         ws.sendDraft()
@@ -401,15 +414,15 @@ class WorkspaceTest {
         val first = ws.setSearchQuery("ALPHA")
 
         assertEquals(listOf("cmd-1", "cmd-3"), ws.state.value.search?.matchBlockIds)
-        assertEquals(SearchHit("cmd-3", 0), first)
-        assertEquals(null, ws.nextSearchMatch())
-        assertEquals(SearchHit("cmd-1", 0), ws.previousSearchMatch())
-        assertEquals(null, ws.previousSearchMatch())
-        assertEquals(SearchHit("cmd-3", 0), ws.nextSearchMatch())
+        assertEquals(SearchHit("cmd-3"), first)
+        assertEquals(SearchHit("cmd-1"), ws.previousSearchMatch())
+        // Round from either end to the other.
+        assertEquals(SearchHit("cmd-3"), ws.previousSearchMatch())
+        assertEquals(SearchHit("cmd-1"), ws.nextSearchMatch())
     }
 
     @Test
-    fun `search steps through every match inside a message`() = runTest {
+    fun `search counts a message once, however many matches it holds`() = runTest {
         val ws = workspace()
         ws.updateDraft("echo ab; echo AB")
         ws.sendDraft()
@@ -417,10 +430,9 @@ class WorkspaceTest {
         ws.enterSearch()
         val first = ws.setSearchQuery("ab")
 
-        assertEquals(2, ws.state.value.search?.hits?.size)
-        assertEquals(SearchHit("cmd-1", 1), first)
-        assertEquals(SearchHit("cmd-1", 0), ws.previousSearchMatch())
-        assertEquals(SearchHit("cmd-1", 1), ws.nextSearchMatch())
+        assertEquals(1, ws.state.value.search?.hits?.size)
+        assertEquals(SearchHit("cmd-1"), first)
+        assertEquals(SearchHit("cmd-1"), ws.nextSearchMatch())
     }
 
     @Test

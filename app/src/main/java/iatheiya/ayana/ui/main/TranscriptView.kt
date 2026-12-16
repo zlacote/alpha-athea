@@ -14,6 +14,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import kotlin.math.roundToInt
+import androidx.compose.animation.core.animate
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -141,8 +143,6 @@ fun TranscriptView(
     search: SearchState?,
     scrollRequests: Flow<SearchHit>,
     jumpToBottom: Flow<Unit>,
-    /** Taps on the button that goes on to the next message: its start is brought to the top. */
-    nextMessage: Flow<Unit> = kotlinx.coroutines.flow.emptyFlow(),
     pageScroll: Flow<Int>,
     previewLines: Int,
     contentTopPadding: Dp,
@@ -308,44 +308,6 @@ fun TranscriptView(
             // leave the end where it is, with nothing to correct after the fact.
             val listItems = remember(displayItems) { displayItems.reversed() }
 
-            // A message opened or folded by hand keeps its top where it is, and what is below it
-            // moves. Shown whole, its item does that itself (see foldGlide). A huge one is shown in
-            // pieces when open: its item is replaced by others, and the list, which holds the item
-            // at its bottom in place, held the message's end there, its start gone off the top. So
-            // the item just above the message is held where it was instead, once the pieces are in.
-            val keepTop = remember { arrayOfNulls<KeptTop>(1) }
-            keepTop[0]?.let { kept ->
-                val holding = listItems.filter { it.holds(kept.blockId) }
-                val openNow = holding.any { it is DisplayItem.Chunk } ||
-                    holding.any { it is DisplayItem.Block && !it.view.collapsed }
-                if (holding.isNotEmpty() && openNow != kept.wasOpen) {
-                    keepTop[0] = null
-                    if (holding.size != kept.items) {
-                        val above = listItems.indexOfFirst { listKeyOf(it) == kept.aboveKey }
-                        if (above >= 0) listState.requestScrollToItem(above, -kept.aboveOffset)
-                    }
-                }
-            }
-            val toggleKeepingTop: (String) -> Unit = { blockId ->
-                val items = listItems
-                val holding = items.indices.filter { items[it].holds(blockId) }
-                val aboveIndex = (holding.maxOrNull() ?: -1) + 1
-                val above = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == aboveIndex }
-                keepTop[0] = if (holding.isEmpty() || above == null || aboveIndex >= items.size) {
-                    null
-                } else {
-                    KeptTop(
-                        blockId = blockId,
-                        wasOpen = holding.any { items[it] is DisplayItem.Chunk } ||
-                            holding.any { (items[it] as? DisplayItem.Block)?.view?.collapsed == false },
-                        items = holding.size,
-                        aboveKey = above.key,
-                        aboveOffset = above.offset,
-                    )
-                }
-                onToggleBlock(blockId)
-            }
-
             // At the end means the newest item's end is in view: nothing newer below it.
             // Only the finger lets go of the end; a glide of our own does not count as scrolling away.
             val saved = remember { memory.scrollFor(session.id) }
@@ -379,18 +341,78 @@ fun TranscriptView(
                         }
                     }
             }
+            // A message opened or folded by hand keeps its top where it is, on screen or above it, and
+            // what is below it moves. Shown whole, its item does that itself (see foldGlide). A huge
+            // one is shown in pieces when open, so opening or folding it replaces its items with
+            // others; the list, holding the item at its bottom in place, held the message's end
+            // there, its start carried off the top. So the item just above the message (there is
+            // always one: an older message, the circle of history still to read, or the edge at the
+            // very top) is held where it was instead, once the new items are in.
+            val itemHeights = remember(session.id) { HashMap<Any, Int>() }
+            val keepTop = remember { arrayOfNulls<KeptTop>(1) }
+            keepTop[0]?.let { kept ->
+                val holding = listItems.filter { it.holds(kept.blockId) }
+                val openNow = holding.any { it is DisplayItem.Chunk } ||
+                    holding.any { it is DisplayItem.Block && !it.view.collapsed }
+                if (holding.isNotEmpty() && openNow != kept.wasOpen) {
+                    keepTop[0] = null
+                    if (holding.size != kept.items) {
+                        val above = if (kept.aboveKey == EARLIER_KEY || kept.aboveKey == TOP_EDGE_KEY) {
+                            listItems.size
+                        } else {
+                            listItems.indexOfFirst { listKeyOf(it) == kept.aboveKey }
+                        }
+                        if (above >= 0) {
+                            listState.requestScrollToItem(above, -kept.top)
+                            // Not at the end any more, whatever was below now further down.
+                            stickToBottom = false
+                        }
+                    }
+                }
+            }
+            val toggleKeepingTop: (String) -> Unit = { blockId ->
+                val items = listItems
+                val holding = items.indices.filter { items[it].holds(blockId) }
+                // The block's top: from the highest of its items in view, and the heights of any of
+                // its items above that, out of view.
+                val seen = listState.layoutInfo.visibleItemsInfo
+                    .filter { it.index in holding }
+                    .maxByOrNull { it.index }
+                keepTop[0] = if (holding.isEmpty() || seen == null) {
+                    null
+                } else {
+                    val topIndex = holding.max()
+                    val known = holding.mapNotNull { itemHeights[listKeyOf(items[it])] }
+                    val guess = if (known.isEmpty()) seen.size else known.sum() / known.size
+                    var top = seen.offset + seen.size
+                    for (i in seen.index + 1..topIndex) top += itemHeights[listKeyOf(items[i])] ?: guess
+                    KeptTop(
+                        blockId = blockId,
+                        wasOpen = holding.any { items[it] is DisplayItem.Chunk } ||
+                            holding.any { (items[it] as? DisplayItem.Block)?.view?.collapsed == false },
+                        items = holding.size,
+                        aboveKey = if (topIndex + 1 < items.size) listKeyOf(items[topIndex + 1]) else TOP_EDGE_KEY,
+                        top = top,
+                    )
+                }
+                onToggleBlock(blockId)
+            }
+
             // A new message, while at the end, comes in as in a messenger: the whole chat, the new
-            // message with it, rises as one piece by the new message's height. That is a real
-            // scroll, not a picture of one. The list keeps the messages where they were in the
-            // layout that first has the new one (it holds its place by the item's key), so the new
-            // message is laid out just below the old end, under the composer; then the list glides
-            // to its very end. Nothing jumps first: a jump (scrollToItem) would also reset the
-            // list's item animations, which is what made the old messages leap up before the new
-            // one caught up with them.
-            // A command just sent from the composer flies out of it on the same glide.
+            // message with it, rises as one piece by the new message's height. The list keeps the
+            // messages where they were in the layout that first has the new one (it holds its place
+            // by the item's key), so the new message is laid out just below the old end, under the
+            // composer; from the next frame the list is set, frame by frame, that much less below
+            // its end, on the flight's beat. A command just sent flies out of the composer on the
+            // same beat, and the composer shrinks on it too, all from the same frame.
+            // A new message means a new block: a block shown in pieces once opened is not one.
             val newest = listItems.firstOrNull()
             val newestKey = newest?.let(::listKeyOf)
+            val newestBlock = newest?.let(::blockIdOf)
             val arrival = remember(session.id) { Arrival() }
+            // Which arrival the chat is rising for; 0 when at rest. Meanwhile the newest message is
+            // below its place on purpose, and the button back down to it is not offered.
+            var risingFor by remember { mutableIntStateOf(0) }
             val flight = LocalMessageFlight.current
             // Where the newest item comes to rest: at offset 0; below it, its offset is negative.
             if (flight != null) {
@@ -400,19 +422,30 @@ fun TranscriptView(
                     }
                 }
             }
-            when (arrival.note(newestKey, stickToBottom)) {
+            when (arrival.note(newestBlock, stickToBottom)) {
                 // Only from the very end: the flight lands just above the composer.
-                true -> if (newest is DisplayItem.Block && newest.view.block is CommandBlock && !listState.canScrollBackward) {
-                    flight?.board(newestKey!!)
-                } else {
-                    flight?.cancelTakeoff()
+                true -> {
+                    // At the end, or rising to it for the message before.
+                    val atEnd = !listState.canScrollBackward || risingFor != 0
+                    risingFor = arrival.count
+                    if (newest is DisplayItem.Block && newest.view.block is CommandBlock && atEnd) {
+                        flight?.board(newestKey!!)
+                    } else {
+                        flight?.cancelTakeoff()
+                    }
                 }
                 false -> flight?.cancelTakeoff()
                 null -> {}
             }
             LaunchedEffect(arrival.count) {
                 if (arrival.count == 0) return@LaunchedEffect
-                listState.glideToEnd()
+                val mine = arrival.count
+                try {
+                    // A finger on the list stops the rising where it is.
+                    listState.riseToEnd(stop = { dragged })
+                } finally {
+                    if (risingFor == mine) risingFor = 0
+                }
             }
 
             // Search navigation: open the block, bring its item (the chunk holding the match, in a
@@ -429,7 +462,7 @@ fun TranscriptView(
                         snapshotFlow { itemsNow }.first { list -> list.any { it.holds(hit.blockId) } }
                     } ?: itemsNow
                     val text = viewsNow.firstOrNull { it.block.id == hit.blockId }?.block?.searchText()
-                    val at = if (text != null) matchStart(text, queryNow, hit.occurrence) else -1
+                    val at = if (text != null) matchStart(text, queryNow) else -1
                     var target = -1
                     items.forEachIndexed { i, item ->
                         when (item) {
@@ -453,47 +486,8 @@ fun TranscriptView(
                     stickToBottom = true
                     // Already at the end: the message being sent glides in on its own. A glide by
                     // item here would race it and, ending, snap the new message into place at once.
-                    if (!listState.canScrollBackward) return@collect
+                    if (!listState.canScrollBackward || risingFor != 0) return@collect
                     try { listState.animateScrollToItem(0) } catch (_: Exception) {}
-                }
-            }
-
-            // On to the next message (a command sent or an answer, each its own): the start of the
-            // first one below the top of the room is brought up to it. From the last one, to the end.
-            val listItemsNow by rememberUpdatedState(listItems)
-            LaunchedEffect(session.id) {
-                nextMessage.collect {
-                    val items = listItemsNow
-                    val info = listState.layoutInfo
-                    // Distances up from the bottom of the list, as the list lays out (bottom up).
-                    val roomTop = info.viewportEndOffset - info.afterContentPadding
-                    fun startsMessage(index: Int) = when (val item = items.getOrNull(index)) {
-                        is DisplayItem.Block -> true
-                        is DisplayItem.Chunk -> item.isFirst
-                        null -> false
-                    }
-                    val visible = info.visibleItemsInfo
-                    val next = visible
-                        .filter { startsMessage(it.index) && it.offset + it.size < roomTop - NEXT_SLOP_PX }
-                        .maxByOrNull { it.offset + it.size }
-                    try {
-                        if (next != null) {
-                            listState.animateScrollBy(-(roomTop - (next.offset + next.size)).toFloat())
-                            return@collect
-                        }
-                        // Below everything shown: the next start further down, brought on screen first.
-                        val lowest = visible.minOfOrNull { it.index } ?: return@collect
-                        val target = (lowest - 1 downTo 0).firstOrNull(::startsMessage)
-                        if (target == null) {
-                            stickToBottom = true
-                            listState.animateScrollToItem(0)
-                            return@collect
-                        }
-                        listState.animateScrollToItem(target)
-                        val placed = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target } ?: return@collect
-                        val top = listState.layoutInfo.let { it.viewportEndOffset - it.afterContentPadding }
-                        listState.animateScrollBy(-(top - (placed.offset + placed.size)).toFloat())
-                    } catch (_: Exception) {}
                 }
             }
 
@@ -509,7 +503,7 @@ fun TranscriptView(
             // The jump-down button (in the composer) shows whenever even part of the newest item
             // is below the room, and goes away only at the true end.
             LaunchedEffect(listState) {
-                snapshotFlow { listState.canScrollBackward }.collect { onJumpAvailableChange(it) }
+                snapshotFlow { listState.canScrollBackward && risingFor == 0 }.collect { onJumpAvailableChange(it) }
             }
             DisposableEffect(Unit) { onDispose { onJumpAvailableChange(false) } }
 
@@ -570,7 +564,8 @@ fun TranscriptView(
                     },
                 ) {
                     items(listItems, key = ::listKeyOf) { item ->
-                        Box(Modifier.flyingItem(flight, listKeyOf(item))) {
+                        val itemKey = listKeyOf(item)
+                        Box(Modifier.onSizeChanged { itemHeights[itemKey] = it.height }.flyingItem(flight, itemKey)) {
                             when (item) {
                                 is DisplayItem.Block -> if (raw) {
                                     RawText(item.view.block.searchText(), search?.query)
@@ -685,6 +680,10 @@ fun TranscriptView(
                                 )
                             }
                         }
+                    } else {
+                        // The very top: something above the oldest message for a message opened or
+                        // folded at the top to be held by (see keepTop).
+                        item(key = TOP_EDGE_KEY) { Box(Modifier.fillMaxWidth().height(1.dp)) }
                     }
                 }
             }
@@ -801,38 +800,39 @@ internal class Arrival {
 }
 
 /**
- * Glides the chat to its very end (the newest item's end above the composer) once the layout that
- * has the newest item is measured. The distance is read from that layout: how far below its place
- * the newest item lies. An answer growing during the glide moves the end further, so the glide is
- * repeated, a few times at most, until the end is reached; a finger on the list stops it.
+ * Brings the chat to its very end, the newest item's end above the composer, from where the layout
+ * that first has a new item put it: below its place, by the new item's height. That distance is
+ * read in the first frame of the rise, from the layout before it, and the list is then set, frame
+ * by frame on the flight's spring, that much less below its end; so the rise starts in the same
+ * frame as the message flying out of the composer and the composer shrinking, and moves as they do.
+ * An answer growing meanwhile grows from the bottom, as it does at rest.
  */
-internal suspend fun LazyListState.glideToEnd() {
-    // The effect may start before the frame that first has the new item is laid out; by the next
-    // frame that layout is done, and the distance can be read from it.
-    withFrameNanos { }
-    repeat(ARRIVAL_GLIDES) {
-        val newest = layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }
-        if (newest == null) {
-            // Too far below to measure: one glide by item, which covers any distance.
-            animateScrollToItem(0)
-            return
+internal suspend fun LazyListState.riseToEnd(stop: () -> Boolean) {
+    var from = -1
+    animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ ->
+        if (stop()) throw kotlinx.coroutines.CancellationException("held by a finger")
+        if (from < 0) {
+            val newest = layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }
+            // Too far below to measure: straight to the end.
+            from = if (newest == null) 0 else (-newest.offset).coerceAtLeast(0)
         }
-        // At rest the newest item lies at offset 0; below its place its offset is negative.
-        if (newest.offset >= 0) return
-        animateScrollBy(newest.offset.toFloat(), FLIGHT_SPRING)
+        requestScrollToItem(0, (from * (1f - value)).roundToInt())
     }
 }
-
-internal const val ARRIVAL_GLIDES = 3
 
 /** A message opened or folded by hand: the item above it, and where it was, to hold it there. */
 private class KeptTop(
     val blockId: String,
     val wasOpen: Boolean,
     val items: Int,
+    /** The item above the message; [TOP_EDGE_KEY] for the topmost item, whichever it is. */
     val aboveKey: Any,
-    val aboveOffset: Int,
+    /** Where the message's top was, up from the list's bottom: where the item above is held. */
+    val top: Int,
 )
+
+/** The item at the very top of the chat, above its oldest message, when no history is left to read. */
+private const val TOP_EDGE_KEY = "top-edge"
 
 /** Whether the item shows (all or a piece of) the block [blockId]. */
 private fun DisplayItem.holds(blockId: String): Boolean = when (this) {
@@ -840,11 +840,14 @@ private fun DisplayItem.holds(blockId: String): Boolean = when (this) {
     is DisplayItem.Chunk -> this.blockId == blockId
 }
 
-/** A message whose start lies this close below the top of the room counts as already there. */
-private const val NEXT_SLOP_PX = 8
-
 /** How long a search jump waits for the list to have the block it goes to. */
 private const val SEARCH_ITEM_WAIT_MS = 2_000L
+
+/** The block an item shows, whole or a piece of it. */
+internal fun blockIdOf(item: DisplayItem): String = when (item) {
+    is DisplayItem.Block -> item.view.block.id
+    is DisplayItem.Chunk -> item.blockId
+}
 
 /** The key an item has in the list. */
 internal fun listKeyOf(item: DisplayItem): Any = when (item) {

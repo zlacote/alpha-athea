@@ -391,7 +391,7 @@ internal fun SentPiece(
                 ),
         ) {
             Text(
-                text = remember(piece.chunk, query, chunkAt) { piece.chunk.withSearchHighlights(query, chunkAt) },
+                text = remember(piece.chunk, query, blockAt) { piece.chunk.withSearchHighlights(query, blockAt) },
                 style = bubbleStyle,
                 color = bubbleText,
                 onTextLayout = reveal::laidOut,

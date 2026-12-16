@@ -29,20 +29,20 @@ data class SessionView(
     val searchingBack: Boolean = false,
 )
 
-/** One place the search found its words: the block, and which of its matches, counted from its start. */
-data class SearchHit(val blockId: String, val occurrence: Int)
+/** A message the search found its words in. */
+data class SearchHit(val blockId: String)
 
-/** Search within one session transcript: every match, not only every block that has one. */
+/** Search within one session transcript: the messages with a match, one at a time. */
 data class SearchState(
     val query: String = "",
     val hits: List<SearchHit> = emptyList(),
     val index: Int = 0,
 ) {
-    /** The match being shown; null with none. */
+    /** The message being shown; null with none. */
     val current: SearchHit? get() = hits.getOrNull(index)
 
     /** The blocks with at least one match, in order. */
-    val matchBlockIds: List<String> get() = hits.map { it.blockId }.distinct()
+    val matchBlockIds: List<String> get() = hits.map { it.blockId }
 }
 
 /** Everything the workspace publishes. Presentation-only flags are not part of it. */

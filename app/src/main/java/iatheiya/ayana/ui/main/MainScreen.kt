@@ -41,7 +41,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.InsertLink
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalRippleConfiguration
@@ -153,8 +152,6 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     val contentBackdrop = rememberLiquidBackdrop()
     // The transcript is scrolled up from its end: the composer offers a jump back down.
     var jumpAvailable by remember { mutableStateOf(false) }
-    // Taps on the next-message button, for the chat to act on.
-    val nextMessage = remember { kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
     // Where the send circle is, and where this screen's box is, both in window coordinates.
     var sendBounds by remember { mutableStateOf(Rect.Zero) }
     var panelBounds by remember { mutableStateOf(Rect.Zero) }
@@ -233,6 +230,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
         enabled = !state.editorExpanded && state.selectTextPayload == null,
         drawerContent = {
             SessionsDrawerContent(
+                isOut = { drawerState.isVisible },
                 sessions = state.workspace.sessions,
                 currentSessionId = state.workspace.currentSessionId,
                 onSelectSession = { id ->
@@ -346,7 +344,6 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 search = state.workspace.search,
                                 scrollRequests = viewModel.scrollRequests,
                                 jumpToBottom = viewModel.jumpToBottom,
-                                nextMessage = nextMessage,
                                 pageScroll = viewModel.pageScroll,
                                 previewLines = state.workspace.settings.previewLines,
                                 contentTopPadding = statusBarTop + Ui.topBarContentTop,
@@ -422,24 +419,12 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                 LocalMessageFlight.current?.let { MessageFlightLayer(it, Modifier.zIndex(1.5f)) }
 
                 Box(Modifier.zIndex(2f)) {
-                    val jumpShown = jumpAvailable && sendBounds != Rect.Zero && panelBounds != Rect.Zero
                     JumpDownButton(
-                        visible = jumpShown,
+                        visible = jumpAvailable && sendBounds != Rect.Zero && panelBounds != Rect.Zero,
                         centreX = sendBounds.center.x,
                         panelTop = panelBounds.top,
                         origin = screenOrigin,
                         onClick = viewModel::requestJumpToBottom,
-                    )
-                    // Above it, on to the next message: its start brought up to the top.
-                    JumpDownButton(
-                        visible = jumpShown,
-                        centreX = sendBounds.center.x,
-                        panelTop = panelBounds.top,
-                        origin = screenOrigin,
-                        onClick = { nextMessage.tryEmit(Unit) },
-                        slot = 1,
-                        icon = Icons.Default.KeyboardArrowDown,
-                        description = stringResource(R.string.cd_next_message),
                     )
                 }
 
@@ -573,17 +558,20 @@ private fun ExpandedEditor(viewModel: MainViewModel) {
     val composer by viewModel.composer.collectAsState()
     val selection by viewModel.composerSelection.collectAsState()
     val composerFocus = LocalComposerFocus.current
+    val close = {
+        // Writing goes on in the composer: it takes the focus before the editor goes, so the
+        // keyboard stays up instead of dropping and coming back.
+        runCatching { composerFocus?.requestFocus() }
+        viewModel.setEditorExpanded(false)
+    }
+    // Back, as a gesture too, closes the editor; nothing under it took it, so it closed the app.
+    BackHandler(onBack = close)
     EditorOverlay(
         draft = composer.draft,
         onDraftChange = viewModel::onComposerTextChange,
         selection = selection,
         onSelectionChange = viewModel::setComposerSelection,
         onSend = viewModel::sendFromExpandedEditor,
-        onClose = {
-            // Writing goes on in the composer: it takes the focus before the editor goes, so the
-            // keyboard stays up instead of dropping and coming back.
-            runCatching { composerFocus?.requestFocus() }
-            viewModel.setEditorExpanded(false)
-        },
+        onClose = close,
     )
 }

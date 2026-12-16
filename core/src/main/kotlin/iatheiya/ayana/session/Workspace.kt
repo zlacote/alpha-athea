@@ -320,15 +320,21 @@ class Workspace(
     }
 
     /**
-     * Reads the current chat's history further back, stretch after stretch, until the search finds
-     * a match older than all it found so far, or the chat's start is reached; then shows that match.
+     * Reads the current chat's history further back, stretch after stretch, for the search: until
+     * it finds a message older than all it found so far, which it then shows, or, [toStart], to the
+     * chat's very start, to show the oldest message found. Reaching the start with nothing older,
+     * the search goes round to the newest.
      */
-    private fun searchBackLocked(id: Long) {
+    private fun searchBackLocked(id: Long, toStart: Boolean) {
         val pipe = pipes[id] ?: return
         if (!pipe.loaded || pipe.hidden == 0 || pipe.searchingBack) return
         pipe.loading?.cancel()
+        searchBackToStart = toStart
         startEarlierLocked(id, pipe, searchBack = true)
     }
+
+    /** What the search reading back is after: the chat's start (true) or the next older message. */
+    private var searchBackToStart = false
 
     /** Stops reading the history of the current chat; what was read so far stays. */
     fun stopLoading() {
@@ -367,10 +373,15 @@ class Workspace(
                         val query = _state.value.search?.query
                         val before = _state.value.search?.hits?.size ?: 0
                         if (query != null && _state.value.currentSessionId == id) rerunSearchLocked(id, query)
-                        // Searching back, a match older than all found so far ends the reading: it
-                        // is the one shown next, the one just above where the search stood.
-                        val found = searchBack && (_state.value.search?.hits?.size ?: 0) > before
+                        // Searching back for the next older message, one found ends the reading: it
+                        // is the one shown next, the one just above where the search stood. Going
+                        // to the start, the oldest is shown once there. At the start with nothing
+                        // older, the search goes round to the newest.
+                        val found = searchBack && !searchBackToStart && (_state.value.search?.hits?.size ?: 0) > before
                         if (found) showOlderMatchLocked(hadAny = before > 0)
+                        if (searchBack && from == 0 && !found) {
+                            showMatchLocked { hits -> if (searchBackToStart) 0 else hits.lastIndex }
+                        }
                         val done = from == 0 || !searchBack || found
                         if (done) {
                             pipe.loading = null
@@ -855,9 +866,9 @@ class Workspace(
     val searchArrivals: SharedFlow<SearchHit> = _searchArrivals.asSharedFlow()
 
     /**
-     * Re-runs the search over the current session, as a messenger does: from the newest match,
-     * going up to older ones. Returns the match to reveal, if any. It covers what is read; up
-     * from the oldest match (or with none) reads on back through the history.
+     * Re-runs the search over the current session, as a messenger does: from the newest message
+     * with a match, going up to older ones. Returns the message to reveal, if any. It covers what
+     * is read; up from the oldest message (or with none) reads on back through the history.
      */
     fun setSearchQuery(query: String): SearchHit? {
         val id = _state.value.currentSessionId ?: return null
@@ -871,19 +882,21 @@ class Workspace(
         return hits.lastOrNull()
     }
 
-    /** After reading back found older matches: the one just above where the search stood is shown. */
+    /** After reading back found older messages: the one just above where the search stood is shown. */
     private fun showOlderMatchLocked(hadAny: Boolean) {
-        var hit: SearchHit? = null
-        _state.update { st ->
-            val search = st.search ?: return@update st
-            // The search stood on the oldest match it had, kept on it when the search ran again
-            // (see rerunSearchLocked), and the matches just read come before it. With none before,
-            // the newest of those read is the first one shown.
-            val index = if (hadAny) (search.index - 1).coerceAtLeast(0) else search.hits.lastIndex
-            hit = search.hits.getOrNull(index)
-            st.copy(search = search.copy(index = index))
-        }
-        hit?.let { _searchArrivals.tryEmit(it) }
+        // The search stood on the oldest message it had, kept on it when the search ran again (see
+        // rerunSearchLocked), and the messages just read come before it. With none before, the
+        // newest of those read is the first one shown.
+        showMatchLocked { hits -> if (hadAny) (_state.value.search!!.index - 1).coerceAtLeast(0) else hits.lastIndex }
+    }
+
+    /** Shows the message [pick] chooses among the search's, revealed as a step is. */
+    private fun showMatchLocked(pick: (List<SearchHit>) -> Int) {
+        val search = _state.value.search ?: return
+        if (search.hits.isEmpty()) return
+        val index = pick(search.hits).coerceIn(search.hits.indices)
+        _state.update { st -> st.copy(search = st.search?.copy(index = index)) }
+        _searchArrivals.tryEmit(search.hits[index])
     }
 
     private fun rerunSearchLocked(id: Long, query: String) {
@@ -897,26 +910,44 @@ class Workspace(
         }
     }
 
-    /** Down: the next newer match; at the newest it stays. */
-    fun nextSearchMatch(): SearchHit? = stepSearch(+1)
+    /**
+     * Down: the next newer message with a match. From the newest, round to the oldest: in a chat
+     * with history not read yet, that is read first, and the oldest comes through [searchArrivals].
+     */
+    fun nextSearchMatch(): SearchHit? {
+        val search = _state.value.search ?: return null
+        if (search.query.isBlank()) return null
+        if (search.index < search.hits.lastIndex) return stepTo(search.index + 1)
+        if (readsBack(toStart = true)) return null
+        return if (search.hits.isEmpty()) null else stepTo(0)
+    }
 
     /**
-     * Up: the next older match. At the oldest one read so far, the search goes on back through the
-     * history that is not read yet, and the match it finds there comes through [searchArrivals].
+     * Up: the next older message with a match. At the oldest one read so far, the search goes on
+     * back through the history not read yet, and the message it finds there comes through
+     * [searchArrivals]. With nothing older anywhere, round to the newest.
      */
     fun previousSearchMatch(): SearchHit? {
         val search = _state.value.search ?: return null
-        if (search.index > 0 && search.hits.isNotEmpty()) return stepSearch(-1)
-        if (search.query.isNotBlank()) {
-            val id = _state.value.currentSessionId ?: return null
-            synchronized(lock) { searchBackLocked(id) }
-        }
-        return null
+        if (search.query.isBlank()) return null
+        if (search.index > 0 && search.hits.isNotEmpty()) return stepTo(search.index - 1)
+        if (readsBack(toStart = false)) return null
+        return if (search.hits.isEmpty()) null else stepTo(search.hits.lastIndex)
     }
 
-    private fun stepSearch(step: Int): SearchHit? {
+    /** Starts reading the history back for the search; false when there is none left to read. */
+    private fun readsBack(toStart: Boolean): Boolean {
+        val id = _state.value.currentSessionId ?: return false
+        return synchronized(lock) {
+            val pipe = pipes[id] ?: return@synchronized false
+            if (pipe.hidden == 0 || !pipe.loaded) return@synchronized false
+            searchBackLocked(id, toStart)
+            true
+        }
+    }
+
+    private fun stepTo(index: Int): SearchHit? {
         val search = _state.value.search ?: return null
-        val index = search.index + step
         if (index !in search.hits.indices) return null
         _state.update { st -> st.copy(search = st.search?.copy(index = index)) }
         return search.hits[index]

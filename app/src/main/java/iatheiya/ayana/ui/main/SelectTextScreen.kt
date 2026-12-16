@@ -1,6 +1,6 @@
 package iatheiya.ayana.ui.main
 
-import androidx.compose.foundation.horizontalScroll
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +28,8 @@ fun SelectTextScreen(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Back, as a gesture too, leaves this screen; nothing under it took it, so it closed the app.
+    BackHandler(onBack = onClose)
     AyanaScaffold(onBack = onClose, modifier = modifier) {
         AyanaScrollHeader(stringResource(R.string.select_text))
         SelectionContainer(
@@ -38,9 +40,10 @@ fun SelectTextScreen(
             Text(
                 text = text,
                 style = codeStyle().copy(color = MaterialTheme.colorScheme.onBackground),
+                // Lines wrap at the screen's edge, as in the chat; only a line break starts a new
+                // line by itself.
                 modifier = Modifier
                     .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState())
                     .padding(Ui.screenPadding),
             )
         }

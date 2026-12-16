@@ -70,6 +70,9 @@ import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.clipToBounds
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
@@ -253,27 +256,28 @@ private fun DraftPanel(
     // Sticky growth: a mid-length draft wraps in the narrow width but
     // fits in the wide one - without the latch the panel flip-flops.
     val compact = !grown
+    // The height the composer stood at when last at rest: after a send it shrinks from there.
+    val heldHeight = remember { intArrayOf(0) }
 
     Surface(
         shape = if (docked) RectangleShape else Ui.panelShape,
         color = Color.Transparent,
         modifier = modifier
             .fillMaxWidth()
-            // Growing with a long draft and shrinking back once it is sent, it glides between
-            // heights instead of snapping: a big message sent made the composer, and the chat
-            // above it, jump down in one frame.
-            .animateContentSize(
-                // Shrinking after a send, on the spring the message flies on; otherwise a plain glide.
-                if (LocalMessageFlight.current?.launching == true) {
-                    FLIGHT_RESIZE
+            // Growing with a long draft and shrinking back, it glides between heights instead of
+            // snapping. After a send it shrinks on the flight's beat (see MessageFlight), together
+            // with the message flying out and the chat rising, not on a clock of its own.
+            .then(
+                if (flight?.launching == true) {
+                    Modifier.shrinkWithFlight(flight, heldHeight)
                 } else {
-                    tween(durationMillis = COMPOSER_RESIZE_MS, easing = FastOutSlowInEasing)
+                    Modifier
+                        .onSizeChanged { heldHeight[0] = it.height }
+                        .animateContentSize(
+                            tween(durationMillis = COMPOSER_RESIZE_MS, easing = FastOutSlowInEasing),
+                            alignment = Alignment.BottomStart,
+                        )
                 },
-                // Held by its bottom, where it stands on the keys: shrinking after a send, the
-                // emptied field and its buttons are at once where they stay, and only the top edge
-                // comes down to them. Held by its top, they stood up at the old top, over the
-                // words flying out, while the panel closed up under them.
-                alignment = Alignment.BottomStart,
             )
             .then(
                 if (docked) {
@@ -741,3 +745,18 @@ private const val GHOST_MORE = "\u2026"
 
 /** How long the composer takes to grow or shrink to a new height. */
 private const val COMPOSER_RESIZE_MS = 240
+
+/**
+ * The composer after a send: from the height it had ([held]) down to its new one by the flight's
+ * progress, held by its bottom, where it stands on the keys; the emptied field and its buttons are
+ * at once where they stay, and only the top edge comes down to them.
+ */
+private fun Modifier.shrinkWithFlight(flight: MessageFlight, held: IntArray): Modifier = this
+    .clipToBounds()
+    .layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints.copy(minHeight = 0))
+        val from = held[0]
+        val to = placeable.height
+        val height = if (from > to) (from + (to - from) * flight.progress).roundToInt() else to
+        layout(placeable.width, height) { placeable.place(0, height - to) }
+    }

@@ -29,8 +29,8 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 
 /**
- * Marks every match of [query], as a browser's find does: all of them softly, and the one being
- * shown, starting at [current] (-1 for none here), in full.
+ * Marks every match of [query]: in the message being shown ([current] is where its first match
+ * starts; -1 in any other) all of them in full, elsewhere softly.
  */
 internal fun AnnotatedString.withSearchHighlights(query: String?, current: Int = -1): AnnotatedString {
     if (query.isNullOrBlank()) return this
@@ -43,7 +43,7 @@ internal fun AnnotatedString.withSearchHighlights(query: String?, current: Int =
     while (true) {
         val idx = haystackLower.indexOf(needle, from)
         if (idx < 0) break
-        builder.addStyle(if (idx == current) shown else others, idx, idx + needle.length)
+        builder.addStyle(if (current >= 0) shown else others, idx, idx + needle.length)
         from = idx + needle.length
     }
     return builder.toAnnotatedString()
@@ -80,7 +80,8 @@ internal class MatchRanges(private val query: String?) {
 /**
  * Marks the matches ([ranges], in the whole block's text) that fall in this piece of it, which
  * begins at [base] in the block; a match cut by the piece's edge is marked as far as it reaches.
- * The one starting at [current] (in the block) is the one being shown.
+ * In the message being shown ([current] is where its first match starts; -1 in any other) all
+ * are marked in full.
  */
 internal fun AnnotatedString.withMatchRanges(ranges: IntArray, base: Int, current: Int): AnnotatedString {
     if (ranges.isEmpty()) return this
@@ -100,36 +101,29 @@ internal fun AnnotatedString.withMatchRanges(ranges: IntArray, base: Int, curren
         val s0 = ranges[k * 2]
         val e0 = ranges[k * 2 + 1]
         if (s0 >= end) break
-        builder.addStyle(if (s0 == current) shown else others, (s0 - base).coerceAtLeast(0), (e0 - base).coerceAtMost(length))
+        builder.addStyle(if (current >= 0) shown else others, (s0 - base).coerceAtLeast(0), (e0 - base).coerceAtMost(length))
         k++
     }
     return builder.toAnnotatedString()
 }
 
-/** How strongly the matches other than the one being shown are marked. */
+/** How strongly the matches in messages other than the one being shown are marked. */
 internal const val OTHER_MATCH_ALPHA = 0.4f
 
-/** Where the [occurrence]-th match of [query] starts in [text], counted as the search counts; -1 if none. */
-internal fun matchStart(text: String, query: String?, occurrence: Int): Int {
-    if (query.isNullOrBlank() || occurrence < 0) return -1
-    val needle = query.lowercase()
-    val haystack = text.lowercase()
-    var from = 0
-    var n = 0
-    while (true) {
-        val at = haystack.indexOf(needle, from)
-        if (at < 0) return -1
-        if (n == occurrence) return at
-        n++
-        from = at + needle.length
-    }
+/** Where the first match of [query] starts in [text]; -1 if none. */
+internal fun matchStart(text: String, query: String?): Int {
+    if (query.isNullOrBlank()) return -1
+    return text.lowercase().indexOf(query.lowercase())
 }
 
-/** Where the match being shown starts in this block's [text]; -1 when it is in another block. */
+/**
+ * Where the first match starts in this block's [text], when it is the message being shown: the
+ * search brings that one into view; -1 for any other message.
+ */
 internal fun currentAtIn(blockId: String, text: String, search: SearchState?): Int {
     val hit = search?.current ?: return -1
     if (hit.blockId != blockId) return -1
-    return matchStart(text, search.query, hit.occurrence)
+    return matchStart(text, search.query)
 }
 
 internal fun iatheiya.ayana.core.model.Block.searchText(): String = when (this) {

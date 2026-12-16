@@ -14,8 +14,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntOffset
@@ -242,17 +241,7 @@ internal fun navigationBarTail(): Dp {
 internal val JUMP_GAP = 12.dp
 
 @Composable
-internal fun JumpDownButton(
-    visible: Boolean,
-    centreX: Float,
-    panelTop: Float,
-    origin: Offset,
-    onClick: () -> Unit,
-    /** How many buttons stand below this one in the column (0: the lowest, just above the panel). */
-    slot: Int = 0,
-    icon: ImageVector = Icons.Default.KeyboardDoubleArrowDown,
-    description: String = stringResource(R.string.cd_scroll_down),
-) {
+internal fun JumpDownButton(visible: Boolean, centreX: Float, panelTop: Float, origin: Offset, onClick: () -> Unit) {
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(160)) + scaleIn(tween(200), initialScale = 0.7f),
@@ -261,7 +250,7 @@ internal fun JumpDownButton(
             val size = Ui.sendCircleSize.roundToPx()
             IntOffset(
                 (centreX - origin.x - size / 2f).roundToInt(),
-                (panelTop - origin.y - (JUMP_GAP.toPx() + size) * (slot + 1)).roundToInt(),
+                (panelTop - origin.y - JUMP_GAP.toPx() - size).roundToInt(),
             )
         },
     ) {
@@ -276,8 +265,8 @@ internal fun JumpDownButton(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                icon,
-                contentDescription = description,
+                Icons.Default.KeyboardArrowDown,
+                contentDescription = stringResource(R.string.cd_scroll_down),
                 tint = MaterialTheme.colorScheme.onSurface,
             )
         }

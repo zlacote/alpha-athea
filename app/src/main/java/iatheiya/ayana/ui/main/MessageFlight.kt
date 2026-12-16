@@ -3,7 +3,6 @@ package iatheiya.ayana.ui.main
 import androidx.compose.ui.focus.FocusRequester
 import android.os.SystemClock
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
@@ -51,8 +50,17 @@ internal class MessageFlight {
     private var takeoff: Offset? = null
     private var takeoffAt = 0L
 
-    /** From sending until the message lands: the composer shrinks on the flight's own spring. */
+    /**
+     * From sending until the message lands. The composer keeps its height until the message is in
+     * the chat, then shrinks by [progress], the same beat the message flies and the chat rises on:
+     * one beat for all three, started in the same frame, so nothing moves before or apart from the
+     * rest (the chat no longer sank after the shrinking composer first and rose a moment later).
+     */
     var launching by mutableStateOf(false)
+        private set
+
+    /** Sendings so far: each gives the message a short while to come into the chat. */
+    var takeoffs by mutableIntStateOf(0)
         private set
 
     /** The list item that flies, while it does. */
@@ -93,7 +101,11 @@ internal class MessageFlight {
             Offset(at.x, at.y.coerceAtLeast(shown.top))
         }
         takeoffAt = SystemClock.uptimeMillis()
-        launching = takeoff != null
+        if (takeoff != null) {
+            progress = 0f
+            launching = true
+            takeoffs++
+        }
     }
 
     /** A sent message has come into the list as [itemKey]: it flies, if it was just sent from the composer. */
@@ -101,7 +113,7 @@ internal class MessageFlight {
         val from = takeoff ?: return
         takeoff = null
         if (SystemClock.uptimeMillis() - takeoffAt > BOARDING_WINDOW_MS) {
-            launching = false
+            count++
             return
         }
         start = from
@@ -112,14 +124,20 @@ internal class MessageFlight {
         count++
     }
 
-    /** No flight for what comes in next (a message sent by other means, or not followed). */
+    /**
+     * No flight for what comes in next (a message sent by other means, or not followed). A composer
+     * waiting for its message still shrinks, on the same beat, with nothing flying.
+     */
     fun cancelTakeoff() {
+        if (takeoff == null) return
         takeoff = null
-        launching = false
+        if (launching && key == null) count++
     }
 
     internal fun land() {
         key = null
+        // A message sent again meanwhile keeps the composer waiting for it.
+        if (takeoff != null) return
         progress = 1f
         launching = false
     }
@@ -177,6 +195,13 @@ internal fun Modifier.flyingBubble(flight: MessageFlight?, key: Any, textInset: 
 internal fun MessageFlightLayer(flight: MessageFlight, modifier: Modifier = Modifier) {
     val layer = rememberGraphicsLayer()
     flight.layer = layer
+    // A message that does not come into the chat soon after sending does not fly; the composer
+    // does not wait for it any longer.
+    LaunchedEffect(flight.takeoffs) {
+        if (flight.takeoffs == 0) return@LaunchedEffect
+        kotlinx.coroutines.delay(BOARDING_WINDOW_MS)
+        flight.cancelTakeoff()
+    }
     LaunchedEffect(flight.count) {
         if (flight.count == 0) return@LaunchedEffect
         val mine = flight.key
@@ -223,15 +248,8 @@ internal val FLIGHT_SPRING = spring<Float>(
     stiffness = Spring.StiffnessMedium,
 )
 
-/** [FLIGHT_SPRING] for the composer's size. */
-internal val FLIGHT_RESIZE = spring(
-    dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium,
-    visibilityThreshold = IntSize.VisibilityThreshold,
-)
-
 /** The share of the flight over which the bubble fills in around the words. */
 private const val BUBBLE_FILL_SHARE = 0.35f
 
 /** A message that comes into the list later than this after sending does not fly. */
-private const val BOARDING_WINDOW_MS = 1500L
+private const val BOARDING_WINDOW_MS = 300L

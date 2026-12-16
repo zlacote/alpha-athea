@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui.common
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -101,6 +102,8 @@ private val ANCHOR_GAP = 6.dp
 fun ContextMenuLayer(state: ContextMenuState) {
     val request = state.request ?: return
     val menu = remember(request) { AyanaMenu().apply { open() } }
+    // Back, as a gesture too, closes the menu, not what it is opened over.
+    BackHandler(onBack = menu::close)
     LaunchedEffect(menu) { snapshotFlow { menu.expanded }.collect { open -> if (!open) state.dismiss() } }
     var origin by remember { mutableStateOf(Offset.Zero) }
     Box(

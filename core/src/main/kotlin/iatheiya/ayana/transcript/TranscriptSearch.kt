@@ -7,32 +7,21 @@ import iatheiya.ayana.session.SearchHit
 /** Case-insensitive search over transcript blocks. The UI decides what to do with the hits. */
 object TranscriptSearch {
 
-    /** At most this many matches are listed, so a search for one letter in a huge output stays quick. */
-    const val MAX_HITS = 5_000
-
     fun matchingBlockIds(blocks: List<BlockView>, query: String): List<String> =
-        hits(blocks, query).map { it.blockId }.distinct()
+        hits(blocks, query).map { it.blockId }
 
-    /** Every match in order: block by block, and inside a block from its start, never overlapping. */
+    /**
+     * Every message with a match, in order, once each: the search goes from message to message,
+     * and inside one marks all its matches and shows the first.
+     */
     fun hits(blocks: List<BlockView>, query: String): List<SearchHit> {
         if (query.isBlank()) return emptyList()
-        val needle = query.lowercase()
-        val out = ArrayList<SearchHit>()
-        for (view in blocks) {
-            val haystack = when (val block = view.block) {
+        return blocks.mapNotNull { view ->
+            val text = when (val block = view.block) {
                 is CommandBlock -> block.text
                 is OutputBlock -> block.text
-            }.lowercase()
-            var from = 0
-            var occurrence = 0
-            while (out.size < MAX_HITS) {
-                val at = haystack.indexOf(needle, from)
-                if (at < 0) break
-                out.add(SearchHit(view.block.id, occurrence++))
-                from = at + needle.length
             }
-            if (out.size >= MAX_HITS) break
+            if (text.contains(query, ignoreCase = true)) SearchHit(view.block.id) else null
         }
-        return out
     }
 }

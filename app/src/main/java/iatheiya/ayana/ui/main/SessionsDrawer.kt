@@ -2,6 +2,7 @@ package iatheiya.ayana.ui.main
 
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.boundsInRoot
@@ -94,6 +95,8 @@ fun SessionsDrawerContent(
     /** Null while favorites are off: the pill then shows Settings alone. */
     onOpenFavorites: (() -> Unit)?,
     onSettings: () -> Unit,
+    /** Whether the drawer is out at all (opening, open or closing). */
+    isOut: () -> Boolean = { true },
     modifier: Modifier = Modifier,
 ) {
     // Stable sort: pinned first, in the order they were pinned (the newest last); the rest as made.
@@ -108,6 +111,10 @@ fun SessionsDrawerContent(
     // A held session's menu is the same glass as every other menu: drawn in the drawer itself, over
     // the drawer as it is seen, not in a grey popup window that cannot see what is under it.
     val sessionMenu = remember { ContextMenuState() }
+    // A menu left open goes with the drawer: it is not there again when the drawer comes back.
+    LaunchedEffect(sessionMenu) {
+        snapshotFlow { isOut() }.collect { out -> if (!out) sessionMenu.dismiss() }
+    }
 
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.

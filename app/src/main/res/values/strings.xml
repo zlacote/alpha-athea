@@ -16,7 +16,6 @@
     <string name="cd_send">Send</string>
     <string name="cd_expand_editor">Expand editor</string>
     <string name="cd_scroll_down">Scroll to bottom</string>
-    <string name="cd_next_message">Next message</string>
     <string name="cd_collapse">Collapse</string>
     <string name="greeting_title">Ayana</string>
     <string name="greeting_hint">Ready for your command</string>
