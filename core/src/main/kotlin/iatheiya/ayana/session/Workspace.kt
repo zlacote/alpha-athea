@@ -32,8 +32,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
@@ -312,16 +315,19 @@ class Workspace(
         synchronized(lock) {
             val pipe = pipes[id] ?: return
             if (!pipe.loaded || pipe.hidden == 0 || pipe.loading != null) return
-            startEarlierLocked(id, pipe, whole = false)
+            startEarlierLocked(id, pipe, searchBack = false)
         }
     }
 
-    /** Reads all of the current chat's history, so the search finds everything in it. */
-    private fun loadWholeLocked(id: Long) {
+    /**
+     * Reads the current chat's history further back, stretch after stretch, until the search finds
+     * a match older than all it found so far, or the chat's start is reached; then shows that match.
+     */
+    private fun searchBackLocked(id: Long) {
         val pipe = pipes[id] ?: return
-        if (!pipe.loaded || pipe.hidden == 0 || pipe.loadingWhole) return
+        if (!pipe.loaded || pipe.hidden == 0 || pipe.searchingBack) return
         pipe.loading?.cancel()
-        startEarlierLocked(id, pipe, whole = true)
+        startEarlierLocked(id, pipe, searchBack = true)
     }
 
     /** Stops reading the history of the current chat; what was read so far stays. */
@@ -332,13 +338,13 @@ class Workspace(
             if (!pipe.loaded) return
             pipe.loading?.cancel()
             pipe.loading = null
-            pipe.loadingWhole = false
+            pipe.searchingBack = false
             refreshSession(id)
         }
     }
 
-    private fun startEarlierLocked(id: Long, pipe: SessionPipe, whole: Boolean) {
-        pipe.loadingWhole = whole
+    private fun startEarlierLocked(id: Long, pipe: SessionPipe, searchBack: Boolean) {
+        pipe.searchingBack = searchBack
         // The job holds the lock-guarded slot only while it is the one reading: a stopped or
         // replaced reader puts nothing in, so no stretch is ever shown twice.
         pipe.loading = scope.launch(dispatcher) {
@@ -347,7 +353,7 @@ class Workspace(
                 while (true) {
                     val range = synchronized(lock) {
                         if (pipes[id] !== pipe || pipe.loading !== me || pipe.hidden == 0) null
-                        else (pipe.hidden - if (whole) WHOLE_PIECES else EARLIER_PIECES).coerceAtLeast(0) to pipe.hidden
+                        else (pipe.hidden - if (searchBack) SEARCH_PIECES else EARLIER_PIECES).coerceAtLeast(0) to pipe.hidden
                     } ?: break
                     val (from, to) = range
                     val blocks = readHistory(pipe, pipe.pieces[from], pipe.pieces[to], "p$from-").takeBlocks()
@@ -356,15 +362,22 @@ class Workspace(
                         if (pipes[id] !== pipe || pipe.loading !== me) return@launch
                         pipe.builder.prepend(blocks)
                         pipe.hidden = from
-                        if (from == 0 || !whole) {
-                            pipe.loading = null
-                            pipe.loadingWhole = false
-                        }
                         refreshSession(id)
                         // An open search covers what was just read too.
                         val query = _state.value.search?.query
+                        val before = _state.value.search?.hits?.size ?: 0
                         if (query != null && _state.value.currentSessionId == id) rerunSearchLocked(id, query)
-                        from == 0 || !whole
+                        // Searching back, a match older than all found so far ends the reading: it
+                        // is the one shown next, the one just above where the search stood.
+                        val found = searchBack && (_state.value.search?.hits?.size ?: 0) > before
+                        if (found) showOlderMatchLocked(hadAny = before > 0)
+                        val done = from == 0 || !searchBack || found
+                        if (done) {
+                            pipe.loading = null
+                            pipe.searchingBack = false
+                            refreshSession(id)
+                        }
+                        done
                     }
                     if (done) break
                 }
@@ -372,7 +385,7 @@ class Workspace(
                 synchronized(lock) {
                     if (pipe.loading === me) {
                         pipe.loading = null
-                        pipe.loadingWhole = false
+                        pipe.searchingBack = false
                         if (pipes[id] === pipe) refreshSession(id)
                     }
                 }
@@ -645,7 +658,7 @@ class Workspace(
             // Nothing above the clear is shown again, so there is nothing left to read for it.
             pipe.loading?.cancel()
             pipe.loading = null
-            pipe.loadingWhole = false
+            pipe.searchingBack = false
             pipe.hidden = 0
             refreshSession(id)
         }
@@ -818,28 +831,59 @@ class Workspace(
 
     fun enterSearch() {
         _state.update { it.copy(search = SearchState()) }
-        // With the setting on, the search covers the whole chat: what is not read yet is read now.
-        if (_state.value.settings.searchWholeChat) {
-            val id = _state.value.currentSessionId ?: return
-            synchronized(lock) { loadWholeLocked(id) }
-        }
     }
 
     fun exitSearch() {
         _state.update { it.copy(search = null) }
+        // A search going back through the history stops with it; what was read stays.
+        val id = _state.value.currentSessionId ?: return
+        synchronized(lock) {
+            val pipe = pipes[id] ?: return
+            if (!pipe.searchingBack) return
+            pipe.loading?.cancel()
+            pipe.loading = null
+            pipe.searchingBack = false
+            refreshSession(id)
+        }
     }
 
-    /** Re-runs the search over the current session. Returns the first match to reveal, if any. */
+    /**
+     * Matches found later than asked for: by reading further back through the history, after the
+     * search had shown all it found in what was read. Each is to be revealed as a step is.
+     */
+    private val _searchArrivals = MutableSharedFlow<SearchHit>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val searchArrivals: SharedFlow<SearchHit> = _searchArrivals.asSharedFlow()
+
+    /**
+     * Re-runs the search over the current session, as a messenger does: from the newest match,
+     * going up to older ones. Returns the match to reveal, if any. It covers what is read; up
+     * from the oldest match (or with none) reads on back through the history.
+     */
     fun setSearchQuery(query: String): SearchHit? {
         val id = _state.value.currentSessionId ?: return null
         val blocks = _state.value.sessions.firstOrNull { it.id == id }?.blocks.orEmpty()
         val hits = TranscriptSearch.hits(blocks, query)
         _state.update { st ->
             st.copy(
-                search = (st.search ?: SearchState()).copy(query = query, hits = hits, index = 0),
+                search = (st.search ?: SearchState()).copy(query = query, hits = hits, index = hits.lastIndex.coerceAtLeast(0)),
             )
         }
-        return hits.firstOrNull()
+        return hits.lastOrNull()
+    }
+
+    /** After reading back found older matches: the one just above where the search stood is shown. */
+    private fun showOlderMatchLocked(hadAny: Boolean) {
+        var hit: SearchHit? = null
+        _state.update { st ->
+            val search = st.search ?: return@update st
+            // The search stood on the oldest match it had, kept on it when the search ran again
+            // (see rerunSearchLocked), and the matches just read come before it. With none before,
+            // the newest of those read is the first one shown.
+            val index = if (hadAny) (search.index - 1).coerceAtLeast(0) else search.hits.lastIndex
+            hit = search.hits.getOrNull(index)
+            st.copy(search = search.copy(index = index))
+        }
+        hit?.let { _searchArrivals.tryEmit(it) }
     }
 
     private fun rerunSearchLocked(id: Long, query: String) {
@@ -853,17 +897,27 @@ class Workspace(
         }
     }
 
-    /** Advances to the next match, the next one inside the same block first, wrapping around. */
+    /** Down: the next newer match; at the newest it stays. */
     fun nextSearchMatch(): SearchHit? = stepSearch(+1)
 
-    /** The match before the current one, wrapping round to the last. */
-    fun previousSearchMatch(): SearchHit? = stepSearch(-1)
+    /**
+     * Up: the next older match. At the oldest one read so far, the search goes on back through the
+     * history that is not read yet, and the match it finds there comes through [searchArrivals].
+     */
+    fun previousSearchMatch(): SearchHit? {
+        val search = _state.value.search ?: return null
+        if (search.index > 0 && search.hits.isNotEmpty()) return stepSearch(-1)
+        if (search.query.isNotBlank()) {
+            val id = _state.value.currentSessionId ?: return null
+            synchronized(lock) { searchBackLocked(id) }
+        }
+        return null
+    }
 
     private fun stepSearch(step: Int): SearchHit? {
         val search = _state.value.search ?: return null
-        val size = search.hits.size
-        if (size == 0) return null
-        val index = ((search.index + step) % size + size) % size
+        val index = search.index + step
+        if (index !in search.hits.indices) return null
         _state.update { st -> st.copy(search = st.search?.copy(index = index)) }
         return search.hits[index]
     }
@@ -1019,7 +1073,7 @@ class Workspace(
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
             loaded = pipe.loaded,
             hasEarlier = pipe.loaded && pipe.hidden > 0,
-            loadingWhole = pipe.loadingWhole,
+            searchingBack = pipe.searchingBack,
         )
         _state.update { st ->
             val sessions = st.sessions.toMutableList()
@@ -1075,8 +1129,8 @@ class Workspace(
         /** How many more are read each time the chat is scrolled to the top of what it shows. */
         const val EARLIER_PIECES = 40
 
-        /** How many at a time while the whole chat is read for the search. */
-        const val WHOLE_PIECES = 200
+        /** How many at a time while the search reads back through the history. */
+        const val SEARCH_PIECES = 200
 
         /** A last stretch this short is read at once, without showing that the chat is loading. */
         const val READ_AT_ONCE_BYTES = 512L * 1024

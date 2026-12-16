@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -140,6 +141,8 @@ fun TranscriptView(
     search: SearchState?,
     scrollRequests: Flow<SearchHit>,
     jumpToBottom: Flow<Unit>,
+    /** Taps on the button that goes on to the next message: its start is brought to the top. */
+    nextMessage: Flow<Unit> = kotlinx.coroutines.flow.emptyFlow(),
     pageScroll: Flow<Int>,
     previewLines: Int,
     contentTopPadding: Dp,
@@ -305,6 +308,44 @@ fun TranscriptView(
             // leave the end where it is, with nothing to correct after the fact.
             val listItems = remember(displayItems) { displayItems.reversed() }
 
+            // A message opened or folded by hand keeps its top where it is, and what is below it
+            // moves. Shown whole, its item does that itself (see foldGlide). A huge one is shown in
+            // pieces when open: its item is replaced by others, and the list, which holds the item
+            // at its bottom in place, held the message's end there, its start gone off the top. So
+            // the item just above the message is held where it was instead, once the pieces are in.
+            val keepTop = remember { arrayOfNulls<KeptTop>(1) }
+            keepTop[0]?.let { kept ->
+                val holding = listItems.filter { it.holds(kept.blockId) }
+                val openNow = holding.any { it is DisplayItem.Chunk } ||
+                    holding.any { it is DisplayItem.Block && !it.view.collapsed }
+                if (holding.isNotEmpty() && openNow != kept.wasOpen) {
+                    keepTop[0] = null
+                    if (holding.size != kept.items) {
+                        val above = listItems.indexOfFirst { listKeyOf(it) == kept.aboveKey }
+                        if (above >= 0) listState.requestScrollToItem(above, -kept.aboveOffset)
+                    }
+                }
+            }
+            val toggleKeepingTop: (String) -> Unit = { blockId ->
+                val items = listItems
+                val holding = items.indices.filter { items[it].holds(blockId) }
+                val aboveIndex = (holding.maxOrNull() ?: -1) + 1
+                val above = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == aboveIndex }
+                keepTop[0] = if (holding.isEmpty() || above == null || aboveIndex >= items.size) {
+                    null
+                } else {
+                    KeptTop(
+                        blockId = blockId,
+                        wasOpen = holding.any { items[it] is DisplayItem.Chunk } ||
+                            holding.any { (items[it] as? DisplayItem.Block)?.view?.collapsed == false },
+                        items = holding.size,
+                        aboveKey = above.key,
+                        aboveOffset = above.offset,
+                    )
+                }
+                onToggleBlock(blockId)
+            }
+
             // At the end means the newest item's end is in view: nothing newer below it.
             // Only the finger lets go of the end; a glide of our own does not count as scrolling away.
             val saved = remember { memory.scrollFor(session.id) }
@@ -351,6 +392,14 @@ fun TranscriptView(
             val newestKey = newest?.let(::listKeyOf)
             val arrival = remember(session.id) { Arrival() }
             val flight = LocalMessageFlight.current
+            // Where the newest item comes to rest: at offset 0; below it, its offset is negative.
+            if (flight != null) {
+                SideEffect {
+                    flight.restOffset = {
+                        listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }?.offset?.coerceAtMost(0)?.toFloat() ?: 0f
+                    }
+                }
+            }
             when (arrival.note(newestKey, stickToBottom)) {
                 // Only from the very end: the flight lands just above the composer.
                 true -> if (newest is DisplayItem.Block && newest.view.block is CommandBlock && !listState.canScrollBackward) {
@@ -374,7 +423,11 @@ fun TranscriptView(
             LaunchedEffect(session.id) {
                 scrollRequests.collect { hit ->
                     onRevealBlock(hit.blockId)
-                    val items = itemsNow
+                    // A match found by reading back through the history is in a block the list may
+                    // not have yet (it is built in the background): its item is waited for, briefly.
+                    val items = kotlinx.coroutines.withTimeoutOrNull(SEARCH_ITEM_WAIT_MS) {
+                        snapshotFlow { itemsNow }.first { list -> list.any { it.holds(hit.blockId) } }
+                    } ?: itemsNow
                     val text = viewsNow.firstOrNull { it.block.id == hit.blockId }?.block?.searchText()
                     val at = if (text != null) matchStart(text, queryNow, hit.occurrence) else -1
                     var target = -1
@@ -402,6 +455,45 @@ fun TranscriptView(
                     // item here would race it and, ending, snap the new message into place at once.
                     if (!listState.canScrollBackward) return@collect
                     try { listState.animateScrollToItem(0) } catch (_: Exception) {}
+                }
+            }
+
+            // On to the next message (a command sent or an answer, each its own): the start of the
+            // first one below the top of the room is brought up to it. From the last one, to the end.
+            val listItemsNow by rememberUpdatedState(listItems)
+            LaunchedEffect(session.id) {
+                nextMessage.collect {
+                    val items = listItemsNow
+                    val info = listState.layoutInfo
+                    // Distances up from the bottom of the list, as the list lays out (bottom up).
+                    val roomTop = info.viewportEndOffset - info.afterContentPadding
+                    fun startsMessage(index: Int) = when (val item = items.getOrNull(index)) {
+                        is DisplayItem.Block -> true
+                        is DisplayItem.Chunk -> item.isFirst
+                        null -> false
+                    }
+                    val visible = info.visibleItemsInfo
+                    val next = visible
+                        .filter { startsMessage(it.index) && it.offset + it.size < roomTop - NEXT_SLOP_PX }
+                        .maxByOrNull { it.offset + it.size }
+                    try {
+                        if (next != null) {
+                            listState.animateScrollBy(-(roomTop - (next.offset + next.size)).toFloat())
+                            return@collect
+                        }
+                        // Below everything shown: the next start further down, brought on screen first.
+                        val lowest = visible.minOfOrNull { it.index } ?: return@collect
+                        val target = (lowest - 1 downTo 0).firstOrNull(::startsMessage)
+                        if (target == null) {
+                            stickToBottom = true
+                            listState.animateScrollToItem(0)
+                            return@collect
+                        }
+                        listState.animateScrollToItem(target)
+                        val placed = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target } ?: return@collect
+                        val top = listState.layoutInfo.let { it.viewportEndOffset - it.afterContentPadding }
+                        listState.animateScrollBy(-(top - (placed.offset + placed.size)).toFloat())
+                    } catch (_: Exception) {}
                 }
             }
 
@@ -495,7 +587,7 @@ fun TranscriptView(
                                             matchTicket = matchTicket,
                                             scrollInside = virtualizeLargeOutput,
                                             query = search?.query,
-                                            onToggle = { onToggleBlock(block.id) },
+                                            onToggle = { toggleKeepingTop(block.id) },
                                             onCopy = { onCopyCommand(block.text) },
                                             onSelectText = { onSelectCommandText(block.text) },
                                             onFavorite = onAddToFavorites?.let { add -> { add(block.text) } },
@@ -512,7 +604,7 @@ fun TranscriptView(
                                             previewLines = previewLines,
                                             jumpToBottom = jumpToBottom,
                                             glideFrom = { pieceHeights.remove(block.id)?.values?.sum() },
-                                            onToggle = { onToggleBlock(block.id) },
+                                            onToggle = { toggleKeepingTop(block.id) },
                                             onCopy = onCopyOutput,
                                         )
                                     }
@@ -526,7 +618,7 @@ fun TranscriptView(
                                         blockAt = blockAt,
                                         currentMatch = item.blockId == currentMatchId,
                                         matchTicket = matchTicket,
-                                        onToggle = { onToggleBlock(item.blockId) },
+                                        onToggle = { toggleKeepingTop(item.blockId) },
                                         onCopy = { onCopyCommand(item.text) },
                                         onSelectText = { onSelectCommandText(item.text) },
                                         onFavorite = onAddToFavorites?.let { add -> { add(item.text) } },
@@ -573,7 +665,7 @@ fun TranscriptView(
                                                 expandable = true,
                                                 collapsed = false,
                                                 onCopy = { onCopyOutput(item.text.trimCommand()) },
-                                                onToggle = { onToggleBlock(item.blockId) },
+                                                onToggle = { toggleKeepingTop(item.blockId) },
                                             )
                                         }
                                     }
@@ -732,6 +824,27 @@ internal suspend fun LazyListState.glideToEnd() {
 }
 
 internal const val ARRIVAL_GLIDES = 3
+
+/** A message opened or folded by hand: the item above it, and where it was, to hold it there. */
+private class KeptTop(
+    val blockId: String,
+    val wasOpen: Boolean,
+    val items: Int,
+    val aboveKey: Any,
+    val aboveOffset: Int,
+)
+
+/** Whether the item shows (all or a piece of) the block [blockId]. */
+private fun DisplayItem.holds(blockId: String): Boolean = when (this) {
+    is DisplayItem.Block -> view.block.id == blockId
+    is DisplayItem.Chunk -> this.blockId == blockId
+}
+
+/** A message whose start lies this close below the top of the room counts as already there. */
+private const val NEXT_SLOP_PX = 8
+
+/** How long a search jump waits for the list to have the block it goes to. */
+private const val SEARCH_ITEM_WAIT_MS = 2_000L
 
 /** The key an item has in the list. */
 internal fun listKeyOf(item: DisplayItem): Any = when (item) {

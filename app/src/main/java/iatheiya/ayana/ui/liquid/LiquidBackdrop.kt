@@ -2,7 +2,9 @@ package iatheiya.ayana.ui.liquid
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +65,41 @@ class LiquidBackdrop internal constructor(internal val layer: GraphicsLayer) {
 
     /** The window's size, to tell an edge of the recorded content at the screen's edge from one inside it. */
     internal var windowSize: IntSize by mutableStateOf(IntSize.Zero)
+
+    /** Lights over the content, kept out of the recording (see [backdropLight]). */
+    internal val lights = mutableStateListOf<BackdropLight>()
+}
+
+/** Something that changes every frame, laid over a backdrop's content: see [backdropLight]. */
+class BackdropLight internal constructor(internal val layer: GraphicsLayer) {
+    internal var rootOrigin: Offset by mutableStateOf(Offset.Zero)
+}
+
+/**
+ * Marks this element as a light over [backdrop]'s content (the glow of a running command): it is
+ * drawn as it is, outside the backdrop, and only the glass it lies under draws it too. Inside the
+ * backdrop, each of its frames changed the whole recording, and every glass sampling it (the
+ * composer, the keys, the buttons) was drawn and blurred again in every frame, wherever it was.
+ * Put it outside the subtree marked with [liquidBackdrop], where it would otherwise have been
+ * drawn last. Whatever changes from frame to frame should be inside it in a layer of its own (an
+ * alpha in a graphicsLayer), so the light is recorded once and only that layer changes.
+ */
+@Composable
+fun Modifier.backdropLight(backdrop: LiquidBackdrop?): Modifier {
+    if (backdrop == null) return this
+    val layer = rememberGraphicsLayer()
+    val light = remember(layer) { BackdropLight(layer) }
+    DisposableEffect(backdrop, light) {
+        backdrop.lights.add(light)
+        onDispose { backdrop.lights.remove(light) }
+    }
+    return this
+        .onGloballyPositioned { light.rootOrigin = it.positionInRoot() }
+        .drawWithContent {
+            val pixels = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            layer.record(this@drawWithContent, layoutDirection, pixels) { drawContentInto(this@drawWithContent) }
+            drawLayer(layer)
+        }
 }
 
 /** The backdrop that glass surfaces below this point refract. Null means plain glass. */
@@ -222,6 +259,16 @@ private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Off
     }
     if (rightAtEdge && right < size.width) {
         clipRect(left = right) { scale(-1f, 1f, pivot = Offset(right, 0f)) { content() } }
+    }
+    // The lights over the content, only those that reach this surface: a surface they do not reach
+    // does not draw them, so their changes do not touch it.
+    val here = at + offset
+    for (light in backdrop.lights) {
+        val from = light.rootOrigin - here
+        val lit = light.layer.size
+        if (lit.width <= 0 || lit.height <= 0) continue
+        if (from.x >= size.width || from.y >= size.height || from.x + lit.width <= 0f || from.y + lit.height <= 0f) continue
+        translate(from.x, from.y) { drawLayer(light.layer) }
     }
 }
 

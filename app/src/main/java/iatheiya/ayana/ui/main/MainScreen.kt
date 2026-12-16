@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.InsertLink
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalRippleConfiguration
@@ -152,6 +153,8 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     val contentBackdrop = rememberLiquidBackdrop()
     // The transcript is scrolled up from its end: the composer offers a jump back down.
     var jumpAvailable by remember { mutableStateOf(false) }
+    // Taps on the next-message button, for the chat to act on.
+    val nextMessage = remember { kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
     // Where the send circle is, and where this screen's box is, both in window coordinates.
     var sendBounds by remember { mutableStateOf(Rect.Zero) }
     var panelBounds by remember { mutableStateOf(Rect.Zero) }
@@ -343,6 +346,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 search = state.workspace.search,
                                 scrollRequests = viewModel.scrollRequests,
                                 jumpToBottom = viewModel.jumpToBottom,
+                                nextMessage = nextMessage,
                                 pageScroll = viewModel.pageScroll,
                                 previewLines = state.workspace.settings.previewLines,
                                 contentTopPadding = statusBarTop + Ui.topBarContentTop,
@@ -398,15 +402,16 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                     .edgeDim(Edge.Bottom),
                             )
                         }
-
-                        // The light of a running command comes down from the top edge, over the scrim and
-                        // under the top buttons.
-                        RunningGlow(
-                            running = current.running,
-                            settings = state.workspace.settings,
-                            modifier = Modifier.align(Alignment.TopCenter),
-                        )
                     }
+                    // The light of a running command comes down from the top edge, over the scrim and
+                    // under the top buttons. Not recorded with the chat: only the glass it lies
+                    // under draws it (see backdropLight).
+                    RunningGlow(
+                        running = current.running,
+                        settings = state.workspace.settings,
+                        backdrop = composerBackdrop,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
                 }
 
                 // Back to the newest output: in the send button's column, centred on it and the
@@ -417,12 +422,24 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                 LocalMessageFlight.current?.let { MessageFlightLayer(it, Modifier.zIndex(1.5f)) }
 
                 Box(Modifier.zIndex(2f)) {
+                    val jumpShown = jumpAvailable && sendBounds != Rect.Zero && panelBounds != Rect.Zero
                     JumpDownButton(
-                        visible = jumpAvailable && sendBounds != Rect.Zero && panelBounds != Rect.Zero,
+                        visible = jumpShown,
                         centreX = sendBounds.center.x,
                         panelTop = panelBounds.top,
                         origin = screenOrigin,
                         onClick = viewModel::requestJumpToBottom,
+                    )
+                    // Above it, on to the next message: its start brought up to the top.
+                    JumpDownButton(
+                        visible = jumpShown,
+                        centreX = sendBounds.center.x,
+                        panelTop = panelBounds.top,
+                        origin = screenOrigin,
+                        onClick = { nextMessage.tryEmit(Unit) },
+                        slot = 1,
+                        icon = Icons.Default.KeyboardArrowDown,
+                        description = stringResource(R.string.cd_next_message),
                     )
                 }
 
@@ -443,7 +460,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
 
                 // A chat's history being read: everything dimmed under a circle until it is there.
                 HistoryLoading(
-                    visible = current != null && (!current.loaded || current.loadingWhole),
+                    visible = current != null && (!current.loaded || current.searchingBack),
                     modifier = Modifier.fillMaxSize().zIndex(3f),
                 )
 
@@ -480,11 +497,11 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
 
     // ---- Dialogs ---------------------------------------------------------
 
-    // Back while the whole chat is read for the search asks first: stop, and search what is there?
+    // Back while the search reads back through the history asks first: stop there?
     var askStopLoading by remember { mutableStateOf(false) }
-    val loadingWhole = current?.loadingWhole == true
-    BackHandler(enabled = loadingWhole && inFront) { askStopLoading = true }
-    if (askStopLoading && loadingWhole) {
+    val searchingBack = current?.searchingBack == true
+    BackHandler(enabled = searchingBack && inFront) { askStopLoading = true }
+    if (askStopLoading && searchingBack) {
         iatheiya.ayana.ui.common.AyanaConfirmDialog(
             title = stringResource(R.string.history_stop_title),
             text = stringResource(R.string.history_stop_text),

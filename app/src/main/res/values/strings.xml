@@ -16,6 +16,7 @@
     <string name="cd_send">Send</string>
     <string name="cd_expand_editor">Expand editor</string>
     <string name="cd_scroll_down">Scroll to bottom</string>
+    <string name="cd_next_message">Next message</string>
     <string name="cd_collapse">Collapse</string>
     <string name="greeting_title">Ayana</string>
     <string name="greeting_hint">Ready for your command</string>
@@ -112,10 +113,8 @@
     <string name="settings_pinch_zoom">Pinch to zoom text</string>
     <string name="settings_pinch_zoom_desc">Two-finger pinch on the transcript scales the font</string>
     <string name="settings_virtualize">Long messages inside scroll</string>
-    <string name="settings_search_whole">Search the whole chat</string>
-    <string name="settings_search_whole_desc">Long chats show their latest part and load earlier messages as you scroll up. With this on, the search loads the rest first, so it finds everything</string>
-    <string name="history_stop_title">Stop loading?</string>
-    <string name="history_stop_text">The search will cover only what has loaded so far.</string>
+    <string name="history_stop_title">Stop searching?</string>
+    <string name="history_stop_text">The search is reading further back through the chat. Stopped, it covers what has been read so far.</string>
     <string name="history_stop_confirm">Stop</string>
     <string name="settings_virtualize_desc">Long answers and long messages you sent scroll inside a box instead of the whole page</string>
     <string name="settings_favorites_desc">Long-press a sent command to keep it</string>

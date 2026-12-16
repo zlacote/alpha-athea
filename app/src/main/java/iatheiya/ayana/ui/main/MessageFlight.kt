@@ -71,8 +71,11 @@ internal class MessageFlight {
     internal var bubble: LayoutCoordinates? = null
     internal var textInset: Offset = Offset.Zero
 
-    /** From where the words stood to where the bubble's words are laid out, fixed at boarding. */
-    internal var shift: Offset? = null
+    /**
+     * How far, down the screen, the flying item lies from where it comes to rest: the chat glides
+     * it up into place, so this is negative while it is below. Given by the chat.
+     */
+    internal var restOffset: () -> Float = { 0f }
 
     /** Flights so far; each one is animated once. */
     var count by mutableIntStateOf(0)
@@ -102,7 +105,6 @@ internal class MessageFlight {
             return
         }
         start = from
-        shift = null
         item = null
         bubble = null
         progress = 0f
@@ -122,17 +124,12 @@ internal class MessageFlight {
         launching = false
     }
 
-    private var start: Offset = Offset.Zero
+    /** Where the words stood in the composer at the moment of sending. */
+    internal var start: Offset = Offset.Zero
+        private set
 
     /** The words' place in the bubble now, when the bubble is laid out. */
-    private fun textNow(): Offset? = bubble?.takeIf { it.isAttached }?.positionInRoot()?.plus(textInset)
-
-    /** Fixes the shift on first sight of the laid-out bubble; afterwards returns it. */
-    internal fun shiftNow(): Offset? {
-        shift?.let { return it }
-        val text = textNow() ?: return null
-        return (start - text).also { shift = it }
-    }
+    internal fun textNow(): Offset? = bubble?.takeIf { it.isAttached }?.positionInRoot()?.plus(textInset)
 }
 
 /** The flight the screen's composer and chat share; null where nothing flies. */
@@ -199,12 +196,19 @@ internal fun MessageFlightLayer(flight: MessageFlight, modifier: Modifier = Modi
                 if (flight.key == null) return@drawBehind
                 val p = flight.progress
                 val item = flight.item?.takeIf { it.isAttached } ?: return@drawBehind
-                val shift = flight.shiftNow() ?: return@drawBehind
+                val text = flight.textNow() ?: return@drawBehind
                 val here = origin[0]?.takeIf { it.isAttached }?.positionInRoot() ?: Offset.Zero
+                // Straight from where the words stood to where they come to rest: not to where the
+                // item is now. The new item is laid out below its place, under the composer, and
+                // glided up; aimed at it as it was, the message first sank toward it, over the
+                // composer, and then rose back.
+                val start = flight.start
+                val rest = text + Offset(0f, flight.restOffset())
                 // Across faster than up, as in a messenger: the bubble reaches its side early and
                 // settles into its place on the way up.
                 val across = 1f - (1f - p) * (1f - p) * (1f - p)
-                val at = item.positionInRoot() + Offset(shift.x * (1f - across), shift.y * (1f - p)) - here
+                val want = Offset(start.x + (rest.x - start.x) * across, start.y + (rest.y - start.y) * p)
+                val at = item.positionInRoot() + (want - text) - here
                 translate(at.x, at.y) { drawLayer(layer) }
             },
     )

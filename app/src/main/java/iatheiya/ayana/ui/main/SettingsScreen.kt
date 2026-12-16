@@ -93,7 +93,6 @@ internal class SettingsActions(
     val onFavoritesEnabledChange: (Boolean) -> Unit,
     val onAutoScrollOnSendChange: (Boolean) -> Unit,
     val onScrollHidesKeyboardChange: (Boolean) -> Unit,
-    val onSearchWholeChatChange: (Boolean) -> Unit,
     val onSignalLongCommandsChange: (Boolean) -> Unit,
     val onNotificationsAsked: () -> Unit,
     val onWaitForNotificationSettings: () -> Unit,
@@ -255,14 +254,6 @@ internal fun SettingsScreen(
                             subtitle = stringResource(R.string.settings_scroll_hides_keyboard_desc),
                             checked = settings.scrollHidesKeyboard,
                             onChange = actions.onScrollHidesKeyboardChange,
-                        )
-                    }
-                    SettingsCard {
-                        SwitchRow(
-                            title = stringResource(R.string.settings_search_whole),
-                            subtitle = stringResource(R.string.settings_search_whole_desc),
-                            checked = settings.searchWholeChat,
-                            onChange = actions.onSearchWholeChatChange,
                         )
                     }
                 }

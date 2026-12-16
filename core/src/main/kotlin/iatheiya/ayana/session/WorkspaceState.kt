@@ -25,8 +25,8 @@ data class SessionView(
     val loaded: Boolean = true,
     /** Earlier history is there to read, above what is shown. */
     val hasEarlier: Boolean = false,
-    /** The whole history is being read, so the search covers all of it. */
-    val loadingWhole: Boolean = false,
+    /** The history is being read back, for the search to find an older match. */
+    val searchingBack: Boolean = false,
 )
 
 /** One place the search found its words: the block, and which of its matches, counted from its start. */

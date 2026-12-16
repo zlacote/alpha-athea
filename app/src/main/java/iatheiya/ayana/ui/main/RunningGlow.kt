@@ -26,6 +26,8 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import iatheiya.ayana.data.AyanaSettings
+import iatheiya.ayana.ui.liquid.LiquidBackdrop
+import iatheiya.ayana.ui.liquid.backdropLight
 import iatheiya.ayana.ui.theme.Ui
 
 /**
@@ -33,17 +35,17 @@ import iatheiya.ayana.ui.theme.Ui
  * and pulse come from the settings. It is not drawn at all when the glow is switched off.
  */
 @Composable
-fun RunningGlow(running: Boolean, settings: AyanaSettings, modifier: Modifier = Modifier) {
+fun RunningGlow(running: Boolean, settings: AyanaSettings, backdrop: LiquidBackdrop? = null, modifier: Modifier = Modifier) {
     val presence by animateFloatAsState(
         targetValue = if (running && settings.glowEnabled) 1f else 0f,
         animationSpec = tween(durationMillis = Ui.glowFadeMs),
         label = "glowPresence",
     )
-    if (presence > 0f) GlowPulse(presence = presence, settings = settings, modifier = modifier)
+    if (presence > 0f) GlowPulse(presence = presence, settings = settings, backdrop = backdrop, modifier = modifier)
 }
 
 @Composable
-private fun GlowPulse(presence: Float, settings: AyanaSettings, modifier: Modifier) {
+private fun GlowPulse(presence: Float, settings: AyanaSettings, backdrop: LiquidBackdrop?, modifier: Modifier) {
     val pulse by (LocalCommandPulse.current ?: rememberCommandPulse(settings.glowPeriodMs))
     val glow = MaterialTheme.colorScheme.primary
     val peak = settings.glowStrengthPct / 100f
@@ -51,6 +53,9 @@ private fun GlowPulse(presence: Float, settings: AyanaSettings, modifier: Modifi
         modifier
             .fillMaxWidth(settings.glowWidthPct / 100f)
             .height(settings.glowHeightDp.dp)
+            // Seen through the glass it lies under, and only that glass; the beat below is in a
+            // layer of its own, so the light is recorded once and only that layer changes.
+            .backdropLight(backdrop)
             .graphicsLayer {
                 compositingStrategy = CompositingStrategy.Offscreen
                 alpha = presence * pulse * peak

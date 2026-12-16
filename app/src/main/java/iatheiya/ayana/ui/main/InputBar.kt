@@ -116,6 +116,8 @@ fun InputBar(
     onSearchNext: () -> Unit,
     onSearchPrevious: () -> Unit = {},
     onExitSearch: () -> Unit,
+    /** The chat has history not read yet: the search may find more matches there, going up. */
+    searchHasMore: Boolean = false,
     enterSends: Boolean,
     selection: TextRange?,
     onSelectionChange: (TextRange) -> Unit,
@@ -161,6 +163,7 @@ fun InputBar(
             query = search.query,
             matchIndex = search.index,
             matchCount = search.hits.size,
+            hasMore = searchHasMore,
             onQueryChange = onSearchQueryChange,
             onNext = onSearchNext,
             onPrevious = onSearchPrevious,
@@ -244,8 +247,9 @@ private fun DraftPanel(
     }
     val caretColor = MaterialTheme.colorScheme.primary
     var grown by remember { mutableStateOf(false) }
-    if (draft.isEmpty()) grown = false
-    if (lineCount > 1) grown = true
+    // The line count is the last layout's: in the frame a send empties the field, it still counts
+    // the sent lines, and the emptied field stood a frame at full height, its buttons showing.
+    if (draft.isEmpty()) grown = false else if (lineCount > 1) grown = true
     // Sticky growth: a mid-length draft wraps in the narrow width but
     // fits in the wide one - without the latch the panel flip-flops.
     val compact = !grown
@@ -478,6 +482,7 @@ private fun SearchPanel(
     query: String,
     matchIndex: Int,
     matchCount: Int,
+    hasMore: Boolean,
     onQueryChange: (String) -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
@@ -532,7 +537,8 @@ private fun SearchPanel(
                     keyboardType = KeyboardType.Text,
                     imeAction = ImeAction.Search,
                 ),
-                keyboardActions = KeyboardActions(onSearch = { onNext() }),
+                // The search key goes on up, to the next older match, as the up arrow does.
+                keyboardActions = KeyboardActions(onSearch = { onPrevious() }),
                 decorationBox = { inner ->
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (query.isEmpty()) {
@@ -555,7 +561,11 @@ private fun SearchPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (matchCount == 0) "0/0" else "${matchIndex + 1}/$matchCount",
+                // Counted from the newest, where the search starts; "+" while older history may hold more.
+                text = run {
+                    val more = if (hasMore) "+" else ""
+                    if (matchCount == 0) "0/0$more" else "${matchCount - matchIndex}/$matchCount$more"
+                },
                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                 color = ink.copy(alpha = Ui.hintAlpha),
                 modifier = Modifier.padding(horizontal = Ui.spaceXs),

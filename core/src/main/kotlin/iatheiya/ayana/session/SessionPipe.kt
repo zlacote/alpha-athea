@@ -36,8 +36,8 @@ internal class SessionPipe(
     /** The history being read in the background, if any. */
     var loading: Job? = null
 
-    /** Whether that reading goes on to the very start, for the search. */
-    var loadingWhole: Boolean = false
+    /** Whether that reading goes on back, stretch after stretch, until the search finds an older match. */
+    var searchingBack: Boolean = false
 
     companion object {
         /**

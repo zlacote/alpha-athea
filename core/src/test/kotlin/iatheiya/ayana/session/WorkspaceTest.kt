@@ -299,7 +299,7 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `the search can read the whole chat first`() = runTest {
+    fun `the search starts from the newest match and goes back through the history for older ones`() = runTest {
         val storage = AyanaStorage(tmp.root)
         val first = workspace(storage, markless = true)
         first.updateDraft("needle")
@@ -308,18 +308,28 @@ class WorkspaceTest {
             first.updateDraft("echo $n")
             first.sendDraft()
         }
-        first.updateSettings { it.copy(searchWholeChat = true) }
+        first.updateDraft("echo needle again")
+        first.sendDraft()
         first.persistTransientState()
         first.close()
 
         val ws = workspace(storage, markless = true)
         assertTrue(ws.state.value.sessions.single().hasEarlier)
         ws.enterSearch()
-        ws.setSearchQuery("needle")
+        // What is read holds only the newer match: it is shown first.
+        val newest = ws.setSearchQuery("needle")
+        assertEquals("cmd-62", newest?.blockId)
+        // Up from it: the older one is found by reading back, without wrapping round.
+        assertEquals(null, ws.previousSearchMatch())
         runCurrent()
-        assertEquals(listOf("cmd-1"), ws.state.value.search?.matchBlockIds)
-        assertTrue(!ws.state.value.sessions.single().hasEarlier)
-        assertTrue(!ws.state.value.sessions.single().loadingWhole)
+        val search = ws.state.value.search!!
+        assertEquals(listOf("cmd-1", "cmd-62"), search.matchBlockIds)
+        assertEquals("cmd-1", search.current?.blockId)
+        assertTrue(!ws.state.value.sessions.single().searchingBack)
+        // At the oldest, with nothing left to read, up stays; down goes back to the newer one.
+        assertEquals(null, ws.previousSearchMatch())
+        assertEquals("cmd-62", ws.nextSearchMatch()?.blockId)
+        assertEquals(null, ws.nextSearchMatch())
     }
 
     @Test

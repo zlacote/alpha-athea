@@ -194,7 +194,6 @@ internal fun MainScreenRoutes(viewModel: MainViewModel, state: UiState) {
                         onFavoritesEnabledChange = viewModel::setFavoritesEnabled,
                         onAutoScrollOnSendChange = viewModel::setAutoScrollOnSend,
                         onScrollHidesKeyboardChange = viewModel::setScrollHidesKeyboard,
-                        onSearchWholeChatChange = viewModel::setSearchWholeChat,
                         onSignalLongCommandsChange = viewModel::setSignalLongCommands,
                         onNotificationsAsked = viewModel::markNotificationsAsked,
                         onWaitForNotificationSettings = viewModel::waitForNotificationSettings,

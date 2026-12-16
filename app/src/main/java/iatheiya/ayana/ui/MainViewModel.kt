@@ -152,6 +152,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 watchLongCommands(projection)
             }
         }
+        // A match the search found by reading further back is shown as a step to it is.
+        viewModelScope.launch {
+            workspace.searchArrivals.collect { _scrollRequests.tryEmit(it) }
+        }
     }
 
     // ------------------------------------------------------------ long commands
@@ -871,7 +875,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setVirtualizeLargeOutput(value: Boolean) =
         workspace.updateSettings { it.copy(virtualizeLargeOutput = value) }
 
-    fun setSearchWholeChat(value: Boolean) = workspace.updateSettings { it.copy(searchWholeChat = value) }
 
     fun setOutputFontSize(sizeSp: Int) = workspace.updateSettings { it.copy(outputFontSizeSp = sizeSp) }
 
