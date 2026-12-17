@@ -4,6 +4,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 
 import iatheiya.ayana.ui.common.rememberTextFollow
 import iatheiya.ayana.ui.common.TextFollowEffect
+import iatheiya.ayana.ui.common.tracksFinger
+import iatheiya.ayana.ui.common.scrolledFromOutside
 import iatheiya.ayana.ui.common.LocalScreenInFront
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -66,9 +68,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.findRootCoordinates
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clipToBounds
@@ -252,7 +251,13 @@ private fun DraftPanel(
     var grown by remember { mutableStateOf(false) }
     // The line count is the last layout's: in the frame a send empties the field, it still counts
     // the sent lines, and the emptied field stood a frame at full height, its buttons showing.
-    if (draft.isEmpty()) grown = false else if (lineCount > 1) grown = true
+    // A draft that is surely more than a line (a long command called back with the up key) takes
+    // the tall layout at once, not after a frame laid out in the short one.
+    if (draft.isEmpty()) {
+        grown = false
+    } else if (lineCount > 1 || draft.length > SURELY_WRAPS_CHARS || draft.indexOf('\n') >= 0) {
+        grown = true
+    }
     // Sticky growth: a mid-length draft wraps in the narrow width but
     // fits in the wide one - without the latch the panel flip-flops.
     val compact = !grown
@@ -342,20 +347,9 @@ private fun DraftPanel(
                             .heightIn(max = sixLines)
                             // Where a finger dragging a selection is, and how much screen there is
                             // past the field each way: held past it, it carries the selection on.
-                            .onGloballyPositioned {
-                                val bounds = it.boundsInRoot()
-                                follow.room(bounds.top, it.findRootCoordinates().size.height - bounds.bottom)
-                            }
-                            .pointerInput(follow) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull()
-                                            ?: continue
-                                        follow.fingerAt(change.position.takeIf { change.pressed })
-                                    }
-                                }
-                            }
+                            .tracksFinger(follow)
                             .verticalScroll(fieldScroll)
+                            .scrolledFromOutside()
                             // A layer of its own: the caret blinking redraws the words alone, not
                             // the glass under them and all the screen it records.
                             .graphicsLayer()
@@ -700,21 +694,27 @@ private fun visibleGhost(
     val step = suggestionStep(draft, suggestion) ?: return null
     val moreLines = suggestion != null && suggestionHasMore(draft, suggestion, step)
     if (widthPx <= 0) return Ghost(step, moreLines)
-    val whole = draft + step
+    // Only the draft's last line is laid out with the step: the lines before it wrap the same with
+    // or without it. Laying out the whole draft again, as well as the field does, made a long
+    // command called back into the composer slow to show.
+    val last = draft.substring(draft.lastIndexOf('\n') + 1)
+    // A draft ending in a line break has the step on a line of its own, as below.
+    if (draft.isNotEmpty() && last.isEmpty() && !step.startsWith("\n")) return null
+    val whole = last + step
     val layout = measurer.measure(AnnotatedString(whole), style, constraints = Constraints(maxWidth = widthPx))
     // A step that opens with a line break starts on the line after it.
-    val start = draft.length + if (step.startsWith("\n")) 1 else 0
+    val start = last.length + if (step.startsWith("\n")) 1 else 0
     // A draft that fills its line to the edge would have the suggestion wrap onto a line of its
     // own. The end of that line would then no longer be the end of the text, and a tap or a drag
     // to it could only reach the place before its last character. No suggestion is shown then.
-    if (draft.isNotEmpty() && !step.startsWith("\n") &&
-        layout.getLineForOffset(draft.length) > layout.getLineForOffset(draft.length - 1)
+    if (last.isNotEmpty() && !step.startsWith("\n") &&
+        layout.getLineForOffset(last.length) > layout.getLineForOffset(last.length - 1)
     ) {
         return null
     }
     val line = layout.getLineForOffset(start.coerceAtMost(whole.length - 1))
-    val end = layout.getLineEnd(line).coerceIn(draft.length + 1, whole.length)
-    return Ghost(whole.substring(draft.length, end), moreLines || end < whole.length)
+    val end = layout.getLineEnd(line).coerceIn(last.length + 1, whole.length)
+    return Ghost(whole.substring(last.length, end), moreLines || end < whole.length)
 }
 
 /**
@@ -745,6 +745,9 @@ private const val GHOST_MORE = "\u2026"
 
 /** How long the composer takes to grow or shrink to a new height. */
 private const val COMPOSER_RESIZE_MS = 240
+
+/** A draft longer than this wraps on any phone held upright, whatever the font. */
+private const val SURELY_WRAPS_CHARS = 120
 
 /**
  * The composer after a send: from the height it had ([held]) down to its new one by the flight's

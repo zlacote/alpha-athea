@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui.main
 
+import iatheiya.ayana.ui.common.SEND_STIFFNESS
 import androidx.compose.ui.focus.FocusRequester
 import android.os.SystemClock
 import androidx.compose.animation.core.Spring
@@ -84,6 +85,13 @@ internal class MessageFlight {
      * it up into place, so this is negative while it is below. Given by the chat.
      */
     internal var restOffset: () -> Float = { 0f }
+
+    /**
+     * Called on each frame of the flight with its progress, in the frame's animation callback, so
+     * whatever it moves (the chat rising) moves in the same frame and by the same value as the
+     * message and the composer.
+     */
+    internal var beat: ((Float) -> Unit)? = null
 
     /** Flights so far; each one is animated once. */
     var count by mutableIntStateOf(0)
@@ -206,7 +214,10 @@ internal fun MessageFlightLayer(flight: MessageFlight, modifier: Modifier = Modi
         if (flight.count == 0) return@LaunchedEffect
         val mine = flight.key
         try {
-            animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ -> flight.progress = value }
+            animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ ->
+                flight.progress = value
+                flight.beat?.invoke(value)
+            }
         } finally {
             // A newer flight may have taken over; it lands on its own.
             if (flight.key == mine) flight.land()
@@ -241,11 +252,12 @@ internal fun MessageFlightLayer(flight: MessageFlight, modifier: Modifier = Modi
 
 /**
  * One spring for the message's flight, for the chat making room and for the composer shrinking
- * after it, so they move as one. About as quick as a messenger's: mostly there in a tenth of a second.
+ * after it, so they move as one: mostly there in about a sixth of a second, a little slower than
+ * a messenger's, so the eye can follow the message up.
  */
 internal val FLIGHT_SPRING = spring<Float>(
     dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium,
+    stiffness = SEND_STIFFNESS,
 )
 
 /** The share of the flight over which the bubble fills in around the words. */

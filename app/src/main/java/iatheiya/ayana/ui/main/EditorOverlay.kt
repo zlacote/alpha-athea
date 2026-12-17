@@ -37,6 +37,9 @@ import androidx.compose.ui.res.stringResource
 import iatheiya.ayana.R
 import iatheiya.ayana.ui.common.TextFollowEffect
 import iatheiya.ayana.ui.common.rememberTextFollow
+import iatheiya.ayana.ui.common.take
+import iatheiya.ayana.ui.common.tracksFinger
+import iatheiya.ayana.ui.common.FIELD_EDGE
 import androidx.compose.ui.platform.LocalDensity
 import iatheiya.ayana.ui.theme.Ui
 import iatheiya.ayana.ui.theme.MessageStyle
@@ -72,7 +75,12 @@ fun EditorOverlay(
             // What is being worked on stays in view: the caret as it types, a dragged selection end
             // carried to an edge scrolls the page on.
             val follow = rememberTextFollow(scroll)
-            follow.textTop = with(LocalDensity.current) { Ui.spaceS.toPx() }
+            val density = LocalDensity.current
+            follow.textTop = with(density) { Ui.spaceS.toPx() }
+            // As tall as the screen, the field has no screen past its edges to hold a finger on: a
+            // finger near its top or bottom edge carries a selection on, as one held past the
+            // composer's edge does.
+            follow.edge = with(density) { FIELD_EDGE.toPx() }
             TextFollowEffect(follow)
             val focus = remember { FocusRequester() }
             // Focused at once, so the keyboard is up and the cursor shows where it was.
@@ -101,11 +109,17 @@ fun EditorOverlay(
             } else if (draft != value.text) {
                 value = TextFieldValue(draft, TextRange(draft.length))
             }
+            follow.onExtend = { stretched ->
+                value = value.copy(selection = stretched)
+                onSelectionChange(stretched)
+            }
             BasicTextField(
                 value = value,
-                onValueChange = { next ->
+                onValueChange = { raw ->
+                    // A selection carried on past an edge, or stretched by a finger, is the
+                    // finger's; the field's own idea of it is left out.
+                    val next = follow.take(value, raw) ?: return@BasicTextField
                     val changed = next.text != value.text
-                    follow.changed(value.text, value.selection, next.text, next.selection)
                     value = next
                     if (changed) {
                         sent.addLast(next.text)
@@ -120,8 +134,10 @@ fun EditorOverlay(
                 // never scrolled far enough to show it.
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(start = Ui.spaceL, end = EDITOR_LANE)
+                    .tracksFinger(follow)
                     .verticalScroll(scroll)
-                    .padding(start = Ui.spaceL, end = EDITOR_LANE, top = Ui.spaceS, bottom = Ui.spaceS)
+                    .padding(top = Ui.spaceS, bottom = Ui.spaceS)
                     .heightIn(min = viewport - Ui.spaceS * 2)
                     .focusRequester(focus),
                 textStyle = MessageStyle.copy(color = MaterialTheme.colorScheme.onBackground),

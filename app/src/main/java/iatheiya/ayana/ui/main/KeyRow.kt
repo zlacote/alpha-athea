@@ -202,7 +202,7 @@ fun KeyRow(
     /** False when the row sits inside a container that already draws the glass. */
     glass: Boolean = true,
     /** Room under the keys for the navigation bar; the separators run on through it. */
-    bottomTail: Dp = 0.dp,
+    bottomTail: () -> Dp = { 0.dp },
 ) {
     // Fixed bar with thin equal-width cells — not floating chips. The cell
     // width is owned by EqualCellGrid, so KeyRow carries no viewport logic

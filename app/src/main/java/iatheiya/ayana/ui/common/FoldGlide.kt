@@ -116,5 +116,8 @@ private val HAND_GLIDE: AnimationSpec<Float> = spring(
 /** A fold Ayana makes as a command goes out: the same motion as the message flying in. */
 private val SEND_GLIDE: AnimationSpec<Float> = spring(
     dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium,
+    stiffness = SEND_STIFFNESS,
 )
+
+/** How stiff the spring of a send is: the message's flight, the chat rising, the answer folding. */
+const val SEND_STIFFNESS = 700f

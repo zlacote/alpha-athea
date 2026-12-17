@@ -29,6 +29,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -553,6 +555,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
 
 
 /** The editor opened over the screen: it reads the words itself, so typing in it is its own affair. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun ExpandedEditor(viewModel: MainViewModel) {
     val composer by viewModel.composer.collectAsState()
@@ -564,8 +567,13 @@ private fun ExpandedEditor(viewModel: MainViewModel) {
         runCatching { composerFocus?.requestFocus() }
         viewModel.setEditorExpanded(false)
     }
-    // Back, as a gesture too, closes the editor; nothing under it took it, so it closed the app.
-    BackHandler(onBack = close)
+    // Back, as a gesture too: first the keyboard goes away, as in any text editor, and the next
+    // back closes the editor (nothing under it took it, so it closed the app).
+    val keyboard = LocalSoftwareKeyboardController.current
+    val keyboardUp = WindowInsets.isImeVisible
+    BackHandler {
+        if (keyboardUp && keyboard != null) keyboard.hide() else close()
+    }
     EditorOverlay(
         draft = composer.draft,
         onDraftChange = viewModel::onComposerTextChange,

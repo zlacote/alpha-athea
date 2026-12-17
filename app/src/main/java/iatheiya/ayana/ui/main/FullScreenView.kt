@@ -40,6 +40,8 @@ fun FullScreenView(
         val measurer = rememberTextMeasurer()
         val cellStyle = codeStyle()
         LaunchedEffect(constraints.maxWidth, constraints.maxHeight, cellStyle) {
+            // Once the size stands, not on every frame of the keyboard sliding by.
+            kotlinx.coroutines.delay(150)
             val layout = measurer.measure(AnnotatedString("M"), cellStyle)
             val cols = (constraints.maxWidth / layout.size.width.coerceAtLeast(1)).coerceAtLeast(1)
             val rows = (constraints.maxHeight / layout.size.height.coerceAtLeast(1)).coerceAtLeast(1)

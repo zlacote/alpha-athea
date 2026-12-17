@@ -1,5 +1,7 @@
 package iatheiya.ayana.ui.common
 
+import androidx.compose.ui.layout.layout
+
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animate
@@ -65,7 +67,7 @@ fun <T> EqualCellGrid(
      * Empty room under the cells (the navigation bar's height, for a grid on the bottom edge).
      * The column separators run on through it, down to the very edge.
      */
-    tail: Dp = 0.dp,
+    tail: () -> Dp = { 0.dp },
     cell: @Composable (T) -> Unit,
 ) {
     val scrollState = rememberScrollState()
@@ -94,7 +96,7 @@ fun <T> EqualCellGrid(
         // Column-major: each column is a stack of [rowCount] cells.
         val columns = items.chunked(rowCount)
         val rowGaps = if (rowSeparator != null) separatorWidth * (rowCount - 1) else 0.dp
-        val columnHeight = cellHeight * rowCount + rowGaps + tail
+        val columnHeight = cellHeight * rowCount + rowGaps
         // A swipe turns whole screens of [cols] columns, as the pages of a keyboard do: any
         // swipe that means it (a flick, or a drag past a small part of the page) goes on to the
         // next screen by itself, and a touch that hardly moved goes back to where it was.
@@ -114,7 +116,7 @@ fun <T> EqualCellGrid(
                     Box(
                         Modifier
                             .width(separatorWidth)
-                            .height(columnHeight),
+                            .heightNow { columnHeight + tail() },
                         contentAlignment = Alignment.Center,
                     ) {
                         separator()
@@ -134,7 +136,9 @@ fun <T> EqualCellGrid(
                             columnItems.getOrNull(rowIndex)?.let { cell(it) }
                         }
                     }
-                    if (tail > 0.dp) Spacer(Modifier.height(tail))
+                    // Read while laid out: the keyboard sliding in changes it every frame, and
+                    // read here it rebuilt the whole grid (and the composer over it) each time.
+                    Spacer(Modifier.heightNow(tail))
                 }
             }
             // The last screen is a whole screen even when only part of it is filled: without the
@@ -185,4 +189,11 @@ internal class PageFling(private val state: ScrollState, private val pageWidthPx
         const val TURN_SHARE = 0.12f
         const val TURN_VELOCITY = 400f
     }
+}
+
+/** A height read each time the element is laid out, not when it is composed. */
+internal fun Modifier.heightNow(height: () -> Dp): Modifier = layout { measurable, constraints ->
+    val px = height().roundToPx().coerceAtLeast(0)
+    val placeable = measurable.measure(constraints.copy(minHeight = px, maxHeight = px))
+    layout(placeable.width, px) { placeable.place(0, 0) }
 }

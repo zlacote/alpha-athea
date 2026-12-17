@@ -3,6 +3,7 @@ package iatheiya.ayana.ui.common
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.heightIn
@@ -161,16 +162,10 @@ fun AyanaPage(
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val page = maxHeight
-        val density = LocalDensity.current
         // The highest the title may stand: level with the back button, its middle on the
         // button's middle. A room that would not fit below the button fits more often so, and
         // does not scroll by a few pixels for nothing.
-        val headline = MaterialTheme.typography.headlineSmall
-        val titleLine = with(density) {
-            (if (headline.lineHeight.isSp) headline.lineHeight else headline.fontSize * TITLE_LINE_FACTOR).toDp()
-        }
-        val top = WindowInsets.statusBars.getTop(density).let { with(density) { it.toDp() } } +
-            Ui.topBarTopPadding + (Ui.topButtonSize - titleLine) / 2
+        val top = pageTitleTop()
         Column(
             Modifier
                 .fillMaxSize()
@@ -199,6 +194,37 @@ fun AyanaPage(
             }
         }
     }
+}
+
+/** The highest a page's title stands: level with the back button, its middle on the button's middle. */
+@Composable
+private fun pageTitleTop(): Dp {
+    val density = LocalDensity.current
+    val headline = MaterialTheme.typography.headlineSmall
+    val titleLine = with(density) {
+        (if (headline.lineHeight.isSp) headline.lineHeight else headline.fontSize * TITLE_LINE_FACTOR).toDp()
+    }
+    return WindowInsets.statusBars.getTop(density).let { with(density) { it.toDp() } } +
+        Ui.topBarTopPadding + (Ui.topButtonSize - titleLine) / 2
+}
+
+/**
+ * A page's title as the settings pages show theirs, for a page whose content is not cards: level
+ * with the back button and centred, scrolling away with what is under it.
+ */
+@Composable
+fun AyanaPageTitle(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.headlineSmall,
+        color = MaterialTheme.colorScheme.onBackground,
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = pageTitleTop())
+            .padding(horizontal = Ui.topButtonSize + Ui.topBarHorizontalPadding * 2)
+            .padding(bottom = Ui.spaceS),
+    )
 }
 
 /** A title's line height for its font size, when its style does not give one. */

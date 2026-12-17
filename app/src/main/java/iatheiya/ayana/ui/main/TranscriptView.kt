@@ -88,6 +88,7 @@ import kotlinx.coroutines.flow.Flow
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.conflate
 
 /** Share of the viewport one page key scrolls. */
 internal const val PAGE_FRACTION = 0.85f
@@ -209,6 +210,9 @@ fun TranscriptView(
             val measurer = rememberTextMeasurer()
             val cellStyle = codeStyle()
             LaunchedEffect(constraints.maxWidth, constraints.maxHeight, cellStyle) {
+                // Once the size stands: the keyboard sliding in changes it on every frame, and the
+                // shell was told of each one.
+                delay(AREA_SETTLE_MS)
                 val layout = measurer.measure(AnnotatedString("M"), cellStyle)
                 val cols = (constraints.maxWidth / layout.size.width.coerceAtLeast(1))
                     .coerceAtLeast(1)
@@ -238,9 +242,12 @@ fun TranscriptView(
             val matchRanges = remember(search?.query) { MatchRanges(search?.query) }
             val views = session.blocks
             // Viewport-adaptive chunk size: one screen of text, so each chunk fits viewport and scrollToItem(last) is truly very end.
-            val viewportChunkSize = remember(constraints.maxHeight, constraints.maxWidth, cellStyle) {
+            // Sized on the screen, not on the room the chat has: that changes on every frame of the
+            // keyboard sliding in or out, and every long message was cut up again on each.
+            val screenHeightPx = with(density) { androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
+            val viewportChunkSize = remember(screenHeightPx, constraints.maxWidth, cellStyle) {
                 val charLayout = measurer.measure(AnnotatedString("M"), cellStyle)
-                val rows = (constraints.maxHeight / charLayout.size.height.coerceAtLeast(1)).coerceAtLeast(20)
+                val rows = (screenHeightPx / charLayout.size.height.coerceAtLeast(1)).coerceAtLeast(20)
                 val cols = (constraints.maxWidth / charLayout.size.width.coerceAtLeast(1)).coerceAtLeast(40)
                 (rows * cols).coerceIn(Ui.chunkSize / 2, Ui.chunkSize * 2)
             }
@@ -253,7 +260,12 @@ fun TranscriptView(
             // Each block's pieces, kept while the block is the same: a refresh while a command runs
             // cuts up only the block that grew, not every long block in the chat again.
             val pieceCache = remember { java.util.concurrent.ConcurrentHashMap<String, CutBlock>() }
-            LaunchedEffect(views, viewportChunkSize, virtualizeLargeOutput, raw) {
+            // Built from the newest blocks once the build before is done, never started over: a build
+            // restarted at every change never finished while an answer streamed in, and the chat
+            // kept showing the list from before (the previous answer still open after a send).
+            val viewsToBuild by rememberUpdatedState(views)
+            LaunchedEffect(viewportChunkSize, virtualizeLargeOutput, raw) {
+                snapshotFlow { viewsToBuild }.conflate().collect { views ->
                 val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                     val list = mutableListOf<DisplayItem>()
                     for (view in views) {
@@ -287,20 +299,51 @@ fun TranscriptView(
                 }
                 builtItems = out
                 memory.keepItems(session.id, out)
+                }
             }
             // The list built in the background lags the session by a frame or two. Blocks it has not
-            // seen yet (a command just sent, its answer just begun, both small) are shown as they
-            // are at once, so a sent message is in the list in the same frame the composer clears.
+            // seen yet below everything it has (a command just sent, its answer just begun, both
+            // small) are shown as they are at once, so a sent message is in the list in the same
+            // frame the composer clears; ones read from earlier in the history wait for the build,
+            // which puts them at the top, where they belong. A block folded since (the previous
+            // answer as a command goes out) is folded at once too, and one gone is left out.
             val displayItems = remember(builtItems, views) {
                 val builtNow = builtItems ?: return@remember emptyList()
-                val built = builtNow.mapTo(HashSet()) { item ->
-                    when (item) {
-                        is DisplayItem.Block -> item.view.block.id
-                        is DisplayItem.Chunk -> item.blockId
+                val viewOf = HashMap<String, BlockView>(views.size * 2)
+                for (view in views) viewOf[view.block.id] = view
+                val built = HashSet<String>()
+                val out = ArrayList<DisplayItem>(builtNow.size + 2)
+                // Whether anything differs from the list as built; if not, that list is shown as it is.
+                var same = true
+                for (item in builtNow) {
+                    val id = blockIdOf(item)
+                    val view = viewOf[id]
+                    if (view == null) {
+                        same = false
+                        continue
+                    }
+                    val first = built.add(id)
+                    if (!raw && view.collapsed) {
+                        if (!first) {
+                            same = false
+                            continue
+                        }
+                        if (item is DisplayItem.Block && item.view == view) {
+                            out.add(item)
+                        } else {
+                            out.add(DisplayItem.Block(view))
+                            same = false
+                        }
+                    } else {
+                        out.add(item)
                     }
                 }
-                val fresh = views.filter { it.block.id !in built }
-                if (fresh.isEmpty()) builtNow else builtNow + fresh.map { DisplayItem.Block(it) }
+                val lastBuilt = views.indexOfLast { it.block.id in built }
+                for (i in lastBuilt + 1 until views.size) {
+                    out.add(DisplayItem.Block(views[i]))
+                    same = false
+                }
+                if (same) builtNow else out
             }
             // The list runs from the bottom up, newest first, as a chat does: index 0 is the newest
             // item, its end held at the bottom of the room above the composer. So an answer that
@@ -350,6 +393,9 @@ fun TranscriptView(
             // very top) is held where it was instead, once the new items are in.
             val itemHeights = remember(session.id) { HashMap<Any, Int>() }
             val keepTop = remember { arrayOfNulls<KeptTop>(1) }
+            val heldTop = remember { arrayOfNulls<HeldTop>(1) }
+            var heldTopTicket by remember { mutableIntStateOf(0) }
+            val hasEarlierNow = session.hasEarlier
             keepTop[0]?.let { kept ->
                 val holding = listItems.filter { it.holds(kept.blockId) }
                 val openNow = holding.any { it is DisplayItem.Chunk } ||
@@ -366,9 +412,31 @@ fun TranscriptView(
                             listState.requestScrollToItem(above, -kept.top)
                             // Not at the end any more, whatever was below now further down.
                             stickToBottom = false
+                            val aboveKey = when {
+                                above < listItems.size -> listKeyOf(listItems[above])
+                                hasEarlierNow -> EARLIER_KEY
+                                else -> TOP_EDGE_KEY
+                            }
+                            heldTop[0] = HeldTop(aboveKey, kept.top)
+                            heldTopTicket++
                         }
                     }
                 }
+            }
+            // For a moment after, the item above is held where it was put, frame by frame, until
+            // the list stands: a message opened in pieces lays its pieces out over a few frames, and
+            // nothing in them may carry its top away.
+            LaunchedEffect(heldTopTicket) {
+                val hold = heldTop[0] ?: return@LaunchedEffect
+                kotlinx.coroutines.withTimeoutOrNull(HOLD_TOP_MS) {
+                    while (true) {
+                        withFrameNanos { }
+                        if (dragged || listState.isScrollInProgress) break
+                        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == hold.key } ?: continue
+                        if (kotlin.math.abs(info.offset - hold.top) > 1) listState.requestScrollToItem(info.index, -hold.top)
+                    }
+                }
+                heldTop[0] = null
             }
             val toggleKeepingTop: (String) -> Unit = { blockId ->
                 val items = listItems
@@ -402,9 +470,11 @@ fun TranscriptView(
             // message with it, rises as one piece by the new message's height. The list keeps the
             // messages where they were in the layout that first has the new one (it holds its place
             // by the item's key), so the new message is laid out just below the old end, under the
-            // composer; from the next frame the list is set, frame by frame, that much less below
-            // its end, on the flight's beat. A command just sent flies out of the composer on the
-            // same beat, and the composer shrinks on it too, all from the same frame.
+            // composer; from then on the list is set, frame by frame, that much less below its end.
+            // A command just sent flies out of the composer meanwhile, and the composer shrinks:
+            // the chat then rises on the flight's own frames, from the very value the message and
+            // the composer move by, so the three never drift apart by a frame (the chat had risen a
+            // step ahead of the shrinking composer and sunk back after it).
             // A new message means a new block: a block shown in pieces once opened is not one.
             val newest = listItems.firstOrNull()
             val newestKey = newest?.let(::listKeyOf)
@@ -422,6 +492,7 @@ fun TranscriptView(
                     }
                 }
             }
+            val rise = remember(session.id) { arrayOfNulls<ChatRise>(1) }
             when (arrival.note(newestBlock, stickToBottom)) {
                 // Only from the very end: the flight lands just above the composer.
                 true -> {
@@ -433,18 +504,29 @@ fun TranscriptView(
                     } else {
                         flight?.cancelTakeoff()
                     }
+                    // Set here, as the message boards, so the flight's very first frame already
+                    // moves the chat.
+                    val flying = flight != null && newestKey != null && flight.key == newestKey
+                    val next = ChatRise(listState, arrival.count, flying = flying, held = { dragged })
+                    rise[0] = next
+                    if (flying) flight!!.beat = next.beat
                 }
                 false -> flight?.cancelTakeoff()
                 null -> {}
             }
             LaunchedEffect(arrival.count) {
                 if (arrival.count == 0) return@LaunchedEffect
-                val mine = arrival.count
+                val mine = rise[0]?.takeIf { it.arrival == arrival.count } ?: return@LaunchedEffect
                 try {
-                    // A finger on the list stops the rising where it is.
-                    listState.riseToEnd(stop = { dragged })
+                    if (mine.flying && flight != null) {
+                        // On the flight's beat until it lands (or another message takes over).
+                        snapshotFlow { flight.key }.first { it != newestKey }
+                    } else {
+                        animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ -> mine.step(value) }
+                    }
                 } finally {
-                    if (risingFor == mine) risingFor = 0
+                    if (flight != null && flight.beat === mine.beat) flight.beat = null
+                    if (risingFor == mine.arrival) risingFor = 0
                 }
             }
 
@@ -457,9 +539,13 @@ fun TranscriptView(
                 scrollRequests.collect { hit ->
                     onRevealBlock(hit.blockId)
                     // A match found by reading back through the history is in a block the list may
-                    // not have yet (it is built in the background): its item is waited for, briefly.
+                    // not have yet (it is built in the background), and a block just opened is shown
+                    // folded until the list is built again (a huge one then becomes pieces, other
+                    // items than the one folded): the block's items, open, are waited for, briefly.
+                    // Aimed at the folded item, the step lost it the moment the pieces came, and
+                    // the list was left at the end of the message, the match far above.
                     val items = kotlinx.coroutines.withTimeoutOrNull(SEARCH_ITEM_WAIT_MS) {
-                        snapshotFlow { itemsNow }.first { list -> list.any { it.holds(hit.blockId) } }
+                        snapshotFlow { itemsNow }.first { list -> list.any { it.holds(hit.blockId) && it.isOpen(raw) } }
                     } ?: itemsNow
                     val text = viewsNow.firstOrNull { it.block.id == hit.blockId }?.block?.searchText()
                     val at = if (text != null) matchStart(text, queryNow) else -1
@@ -472,8 +558,16 @@ fun TranscriptView(
                     }
                     if (target < 0) return@collect
                     val listIndex = items.size - 1 - target
-                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == listIndex }) {
-                        try { listState.animateScrollToItem(listIndex) } catch (_: Exception) {}
+                    val targetKey = listKeyOf(items[target])
+                    // Opened, the message grows for a moment, from its bottom up, carrying its top
+                    // (where the match often is) out of view: the match is shown once it has
+                    // grown, so it is shown once, where it stays.
+                    listState.awaitSettled(targetKey)
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.key == targetKey }) {
+                        val at = itemsNow.indexOfFirst { listKeyOf(it) == targetKey }
+                        val index = if (at >= 0) itemsNow.size - 1 - at else listIndex
+                        try { listState.animateScrollToItem(index) } catch (_: Exception) {}
+                        listState.awaitSettled(targetKey)
                     }
                     matchTicket.request()
                 }
@@ -692,6 +786,9 @@ fun TranscriptView(
     }
 }
 
+/** How long the chat's size must stand before the shell is told of it. */
+private const val AREA_SETTLE_MS = 150L
+
 /** The circle shown above the chat while earlier history is there to read. */
 internal const val EARLIER_KEY = "earlier-history"
 internal val EARLIER_SPINNER = 22.dp
@@ -802,21 +899,33 @@ internal class Arrival {
 /**
  * Brings the chat to its very end, the newest item's end above the composer, from where the layout
  * that first has a new item put it: below its place, by the new item's height. That distance is
- * read in the first frame of the rise, from the layout before it, and the list is then set, frame
- * by frame on the flight's spring, that much less below its end; so the rise starts in the same
- * frame as the message flying out of the composer and the composer shrinking, and moves as they do.
- * An answer growing meanwhile grows from the bottom, as it does at rest.
+ * read on the first step, from the layout before it; each [step] then sets the list that much less
+ * below its end, by the progress given (0 to 1). Stepped in a frame's animation callback, it moves
+ * the list in that frame's layout. A finger on the list ([held]) stops it where it is.
  */
-internal suspend fun LazyListState.riseToEnd(stop: () -> Boolean) {
-    var from = -1
-    animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ ->
-        if (stop()) throw kotlinx.coroutines.CancellationException("held by a finger")
+internal class ChatRise(
+    private val list: LazyListState,
+    val arrival: Int,
+    val flying: Boolean,
+    private val held: () -> Boolean,
+) {
+    private var from = -1
+    private var stopped = false
+
+    /** The step, as the flight calls it on each of its frames. */
+    val beat: (Float) -> Unit = { step(it) }
+
+    fun step(progress: Float) {
+        if (stopped || held()) {
+            stopped = true
+            return
+        }
         if (from < 0) {
-            val newest = layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }
+            val newest = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == 0 }
             // Too far below to measure: straight to the end.
             from = if (newest == null) 0 else (-newest.offset).coerceAtLeast(0)
         }
-        requestScrollToItem(0, (from * (1f - value)).roundToInt())
+        list.requestScrollToItem(0, (from * (1f - progress)).roundToInt())
     }
 }
 
@@ -831,6 +940,12 @@ private class KeptTop(
     val top: Int,
 )
 
+/** The item above a message just opened or folded by hand, and where it is held: its bottom, up from the list's bottom. */
+private class HeldTop(val key: Any, val top: Int)
+
+/** How long the item above a message opened or folded by hand is held where it was put. */
+private const val HOLD_TOP_MS = 400L
+
 /** The item at the very top of the chat, above its oldest message, when no history is left to read. */
 private const val TOP_EDGE_KEY = "top-edge"
 
@@ -842,6 +957,32 @@ private fun DisplayItem.holds(blockId: String): Boolean = when (this) {
 
 /** How long a search jump waits for the list to have the block it goes to. */
 private const val SEARCH_ITEM_WAIT_MS = 2_000L
+
+/** Whether the item shows its block open: a piece of it, or the block itself unfolded. */
+private fun DisplayItem.isOpen(raw: Boolean): Boolean = raw || when (this) {
+    is DisplayItem.Block -> !view.collapsed
+    is DisplayItem.Chunk -> true
+}
+
+/**
+ * Waits, a frame at a time, until the item [key] keeps its height and the list stands still for a
+ * few frames in a row (a message just opened has stopped growing), or for [SETTLE_WAIT_MS] at most.
+ */
+private suspend fun LazyListState.awaitSettled(key: Any) {
+    kotlinx.coroutines.withTimeoutOrNull(SETTLE_WAIT_MS) {
+        var last = Int.MIN_VALUE
+        var still = 0
+        while (still < SETTLE_FRAMES) {
+            withFrameNanos { }
+            val size = layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.size ?: -1
+            if (size == last && !isScrollInProgress) still++ else still = 0
+            last = size
+        }
+    }
+}
+
+private const val SETTLE_WAIT_MS = 1_500L
+private const val SETTLE_FRAMES = 3
 
 /** The block an item shows, whole or a piece of it. */
 internal fun blockIdOf(item: DisplayItem): String = when (item) {

@@ -228,13 +228,18 @@ internal fun Modifier.hidesKeyboardOnScroll(enabled: Boolean): Modifier {
     }.nestedScroll(connection)
 }
 
-/** The navigation bar's height not already taken by the keyboard's inset. */
+/**
+ * The navigation bar's height not already taken by the keyboard's inset, read when asked (while
+ * laid out): the keyboard changes it on every frame it slides by.
+ */
 @Composable
-internal fun navigationBarTail(): Dp {
+internal fun navigationBarTail(): () -> Dp {
     val density = LocalDensity.current
-    val bar = WindowInsets.navigationBars.getBottom(density)
-    val keyboard = WindowInsets.ime.getBottom(density)
-    return with(density) { (bar - keyboard).coerceAtLeast(0).toDp() }
+    val bars = WindowInsets.navigationBars
+    val ime = WindowInsets.ime
+    return remember(density, bars, ime) {
+        { with(density) { (bars.getBottom(density) - ime.getBottom(density)).coerceAtLeast(0).toDp() } }
+    }
 }
 
 /** Room between the jump-down button and the top of the panel below it. */

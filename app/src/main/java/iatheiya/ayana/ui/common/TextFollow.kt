@@ -16,6 +16,18 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.relocation.BringIntoViewModifierNode
+import androidx.compose.ui.text.input.TextFieldValue
 
 /**
  * Keeps the part of a text field being worked on in view, when the field does not scroll itself
@@ -38,6 +50,8 @@ class TextFollow(val scroll: ScrollState) {
     /** The end that stays put while the other is dragged. */
     internal var anchor = -1
     var textTop = 0f
+    /** Where the text begins across, from where the finger is seen (see [tracksFinger]). */
+    var textLeft = 0f
 
     /**
      * The finger on the field, in the field's own (unscrolled) place, while it is down; null when
@@ -52,6 +66,13 @@ class TextFollow(val scroll: ScrollState) {
     internal var roomAbove = 0f
     internal var roomBelow = 0f
 
+    /**
+     * How far inside the field's view a finger already counts as held past its edge. Nothing for a
+     * field a few lines tall, which has the screen around it to hold the finger on; a band of a few
+     * lines for one as tall as the screen, past whose edges a finger cannot go.
+     */
+    var edge = 0f
+
     /** Called with the new selection while a finger held past an edge carries it on. */
     var onExtend: ((TextRange) -> Unit)? = null
 
@@ -64,8 +85,8 @@ class TextFollow(val scroll: ScrollState) {
         get() {
             val at = finger ?: return false
             if (!selectingPress) return false
-            return (at.y < 0f && scroll.canScrollBackward) ||
-                (at.y > scroll.viewportSize && scroll.canScrollForward)
+            return (at.y < edge && scroll.canScrollBackward) ||
+                (at.y > scroll.viewportSize - edge && scroll.canScrollForward)
         }
 
     fun fingerAt(position: Offset?) {
@@ -80,7 +101,7 @@ class TextFollow(val scroll: ScrollState) {
     fun offsetUnderFinger(): Int? {
         val at = finger ?: return null
         val result = layout ?: return null
-        return result.getOffsetForPosition(Offset(at.x, at.y + scroll.value - textTop))
+        return result.getOffsetForPosition(Offset(at.x - textLeft, at.y + scroll.value - textTop))
     }
 
     /**
@@ -138,6 +159,58 @@ class TextFollow(val scroll: ScrollState) {
 @Composable
 fun rememberTextFollow(scroll: ScrollState): TextFollow = remember(scroll) { TextFollow(scroll) }
 
+/**
+ * A field's new value as [TextFollow] takes it, for a field that holds its own value: null when
+ * the field's own idea is left out (a selection carried on past an edge, or stretched by a finger,
+ * which the finger alone decides). Every change it takes is noted with [TextFollow.changed].
+ */
+fun TextFollow.take(old: TextFieldValue, raw: TextFieldValue): TextFieldValue? {
+    if (carrying && raw.text == old.text) return null
+    if (raw.text == old.text && fingerSelects) {
+        val under = offsetUnderFinger() ?: return null
+        return old.copy(selection = selectionTo(under))
+    }
+    changed(old.text, old.selection, raw.text, raw.selection)
+    return raw
+}
+
+/**
+ * Tells [follow] where a finger on the field is and how much screen lies past it each way. Put it
+ * on the field before its scroll, so the finger is seen where the field's view is, not in the text.
+ */
+fun Modifier.tracksFinger(follow: TextFollow): Modifier = this
+    .onGloballyPositioned {
+        val bounds = it.boundsInRoot()
+        follow.room(bounds.top, it.findRootCoordinates().size.height - bounds.bottom)
+    }
+    .pointerInput(follow) {
+        awaitPointerEventScope {
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull() ?: continue
+                follow.fingerAt(change.position.takeIf { change.pressed })
+            }
+        }
+    }
+
+/**
+ * A field scrolled from outside (see [TextFollow]) is never scrolled by its own requests: the
+ * field asks for its caret to be shown whenever it takes the focus, before a tap has put the caret
+ * where it was made, and the text was carried to its end while the caret stood where the finger
+ * was. Put it right after the field's scroll.
+ */
+fun Modifier.scrolledFromOutside(): Modifier = this then ScrolledFromOutside
+
+private object ScrolledFromOutside : ModifierNodeElement<IgnoreBringIntoView>() {
+    override fun create() = IgnoreBringIntoView()
+    override fun update(node: IgnoreBringIntoView) {}
+    override fun hashCode(): Int = 0x5c011ed
+    override fun equals(other: Any?): Boolean = other === this
+}
+
+private class IgnoreBringIntoView : Modifier.Node(), BringIntoViewModifierNode {
+    override suspend fun bringIntoView(childCoordinates: LayoutCoordinates, boundsProvider: () -> Rect?) {}
+}
+
 /** Runs [follow]: brings what it marks into view, and scrolls on while a dragged end holds at an edge. */
 @Composable
 fun TextFollowEffect(follow: TextFollow) {
@@ -154,9 +227,12 @@ fun TextFollowEffect(follow: TextFollow) {
                 val layout = follow.layout ?: break
                 val scroll = follow.scroll
                 val view = scroll.viewportSize.toFloat()
+                val edge = follow.edge
                 val depth = when {
-                    finger.y < 0f && scroll.canScrollBackward -> finger.y / follow.roomAbove.coerceAtLeast(1f)
-                    finger.y > view && scroll.canScrollForward -> (finger.y - view) / follow.roomBelow.coerceAtLeast(1f)
+                    finger.y < edge && scroll.canScrollBackward ->
+                        (finger.y - edge) / (follow.roomAbove + edge).coerceAtLeast(1f)
+                    finger.y > view - edge && scroll.canScrollForward ->
+                        (finger.y - (view - edge)) / (follow.roomBelow + edge).coerceAtLeast(1f)
                     else -> break
                 }
                 val lineHeight = layout.multiParagraph.height / layout.lineCount.coerceAtLeast(1)
@@ -167,7 +243,7 @@ fun TextFollowEffect(follow: TextFollow) {
                 } else {
                     scroll.value + view - follow.textTop - 1f
                 }
-                val reached = layout.getOffsetForPosition(Offset(finger.x, edgeY))
+                val reached = layout.getOffsetForPosition(Offset(finger.x - follow.textLeft, edgeY))
                 if (reached != reachedLast) {
                     reachedLast = reached
                     follow.onExtend?.invoke(follow.selectionTo(reached))
@@ -229,6 +305,9 @@ fun TextFollowEffect(follow: TextFollow) {
         }
     }
 }
+
+/** How far inside a field as tall as the screen a finger already carries a selection on past its edge. */
+val FIELD_EDGE = 44.dp
 
 /** How near the edge, in lines, a dragged end starts the text scrolling. */
 private const val EDGE_LINES = 1f
