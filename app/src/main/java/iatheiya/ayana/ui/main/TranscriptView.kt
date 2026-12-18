@@ -349,7 +349,17 @@ fun TranscriptView(
             // item, its end held at the bottom of the room above the composer. So an answer that
             // grows, the keyboard rising or falling, and a message folding or opening above all
             // leave the end where it is, with nothing to correct after the fact.
-            val listItems = remember(displayItems) { displayItems.reversed() }
+            val allItems = remember(displayItems) { displayItems.reversed() }
+            // While a message just sent flies to its place, what came after it (an answer that
+            // came at once, an error say) waits below the list until the message has landed, and
+            // then comes in as any answer does. Taken in at once, it went under the flying message
+            // and moved the chat a second way while the first was under way.
+            val flightNow = LocalMessageFlight.current
+            val flyingKey = flightNow?.key
+            val listItems = remember(allItems, flyingKey) {
+                val at = if (flyingKey == null) -1 else allItems.indexOfFirst { listKeyOf(it) == flyingKey }
+                if (at > 0) allItems.subList(at, allItems.size) else allItems
+            }
 
             // At the end means the newest item's end is in view: nothing newer below it.
             // Only the finger lets go of the end; a glide of our own does not count as scrolling away.
@@ -393,9 +403,6 @@ fun TranscriptView(
             // very top) is held where it was instead, once the new items are in.
             val itemHeights = remember(session.id) { HashMap<Any, Int>() }
             val keepTop = remember { arrayOfNulls<KeptTop>(1) }
-            val heldTop = remember { arrayOfNulls<HeldTop>(1) }
-            var heldTopTicket by remember { mutableIntStateOf(0) }
-            val hasEarlierNow = session.hasEarlier
             keepTop[0]?.let { kept ->
                 val holding = listItems.filter { it.holds(kept.blockId) }
                 val openNow = holding.any { it is DisplayItem.Chunk } ||
@@ -412,31 +419,9 @@ fun TranscriptView(
                             listState.requestScrollToItem(above, -kept.top)
                             // Not at the end any more, whatever was below now further down.
                             stickToBottom = false
-                            val aboveKey = when {
-                                above < listItems.size -> listKeyOf(listItems[above])
-                                hasEarlierNow -> EARLIER_KEY
-                                else -> TOP_EDGE_KEY
-                            }
-                            heldTop[0] = HeldTop(aboveKey, kept.top)
-                            heldTopTicket++
                         }
                     }
                 }
-            }
-            // For a moment after, the item above is held where it was put, frame by frame, until
-            // the list stands: a message opened in pieces lays its pieces out over a few frames, and
-            // nothing in them may carry its top away.
-            LaunchedEffect(heldTopTicket) {
-                val hold = heldTop[0] ?: return@LaunchedEffect
-                kotlinx.coroutines.withTimeoutOrNull(HOLD_TOP_MS) {
-                    while (true) {
-                        withFrameNanos { }
-                        if (dragged || listState.isScrollInProgress) break
-                        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == hold.key } ?: continue
-                        if (kotlin.math.abs(info.offset - hold.top) > 1) listState.requestScrollToItem(info.index, -hold.top)
-                    }
-                }
-                heldTop[0] = null
             }
             val toggleKeepingTop: (String) -> Unit = { blockId ->
                 val items = listItems
@@ -506,7 +491,11 @@ fun TranscriptView(
                     }
                     // Set here, as the message boards, so the flight's very first frame already
                     // moves the chat.
-                    val flying = flight != null && newestKey != null && flight.key == newestKey
+                    // So too when the composer is shrinking with nothing flying (a message that
+                    // could not fly): the chat rises on the beat the composer shrinks on.
+                    val flying = flight != null && (
+                        (newestKey != null && flight.key == newestKey) || (flight.key == null && flight.launching)
+                    )
                     val next = ChatRise(listState, arrival.count, flying = flying, held = { dragged })
                     rise[0] = next
                     if (flying) flight!!.beat = next.beat
@@ -520,7 +509,7 @@ fun TranscriptView(
                 try {
                     if (mine.flying && flight != null) {
                         // On the flight's beat until it lands (or another message takes over).
-                        snapshotFlow { flight.key }.first { it != newestKey }
+                        snapshotFlow { flight.launching && flight.beat === mine.beat }.first { !it }
                     } else {
                         animate(0f, 1f, animationSpec = FLIGHT_SPRING) { value, _ -> mine.step(value) }
                     }
@@ -939,12 +928,6 @@ private class KeptTop(
     /** Where the message's top was, up from the list's bottom: where the item above is held. */
     val top: Int,
 )
-
-/** The item above a message just opened or folded by hand, and where it is held: its bottom, up from the list's bottom. */
-private class HeldTop(val key: Any, val top: Int)
-
-/** How long the item above a message opened or folded by hand is held where it was put. */
-private const val HOLD_TOP_MS = 400L
 
 /** The item at the very top of the chat, above its oldest message, when no history is left to read. */
 private const val TOP_EDGE_KEY = "top-edge"
