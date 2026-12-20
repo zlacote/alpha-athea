@@ -87,14 +87,14 @@ int main(void) {
   ayana_patch_encode_b(stub_pc + 60ULL, site_pc + 4ULL, &expected_b);
   check("patch: 16-insn stub encodes header addr 0x7f00800000, dispatch load, blr x17, and b site+4",
         erc == 0 &&
-        stub[0] == 0xd10083ffu &&
+        stub[0] == 0xd10283ffu &&
         stub[3] == (0xd2a00010u | (0x0080u << 5)) &&
         stub[4] == (0xf2c00010u | (0x007fu << 5)) &&
         stub[5] == 0xd349fd1eu &&
         stub[7] == 0xf9400611u &&
         stub[10] == 0xf9401a11u &&
         stub[11] == 0xd63f0220u &&
-        stub[14] == 0x910083ffu &&
+        stub[14] == 0x910283ffu &&
         stub[15] == expected_b);
 
   /* 3. Stub block allocation, nearest-block selection, reverse stub->site lookup, retirement. */
@@ -372,6 +372,19 @@ int main(void) {
     long r_mu = ayana_engine_syscall(&et, 215 /* munmap */, a_mu, 0);
     check("step8b: engine hides stub block from guest mprotect (-ENOMEM) and munmap (0)",
           r_mp == -ENOMEM && r_mu == 0 && ayana_patch_overlaps_block(&ept, 0x5500500000ULL, 4096ULL) == 1);
+    /* 9. Step 8b-fix: patched-page origin cache + unpatchable cache + untrack_range. */
+    ayana_patch_record_page(&ept, 0x5500401000ULL, 0x5500400000ULL, 0x5500420000ULL,
+                            0x1000ULL, 9999ULL, 8u, 1u);
+    struct ayana_patched_page pp;
+    int got_pp = ayana_patch_find_page(&ept, 0x5500401000ULL, &pp);
+    ayana_patch_mark_unpatchable(&ept, 0x5500401200ULL);
+    int is_unp = ayana_patch_is_unpatchable(&ept, 0x5500401200ULL);
+    ayana_patch_untrack_range(&ept, 0x5500400000ULL, 0x20000ULL);
+    int cleared_ok = (ayana_patch_find_page(&ept, 0x5500401000ULL, NULL) == 0 &&
+                      ayana_patch_is_unpatchable(&ept, 0x5500401200ULL) == 0);
+    check("step8b: patched_page origin cache, unpatchable cache, and untrack_range",
+          got_pp == 1 && pp.ino == 9999ULL && pp.vma_start == 0x5500400000ULL &&
+          is_unp == 1 && cleared_ok == 1);
   }
 
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);

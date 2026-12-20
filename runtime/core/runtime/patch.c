@@ -66,7 +66,7 @@ int ayana_patch_emit_stub(uint64_t stub_pc, uint64_t site_pc,
   if (brc < 0) return brc;
 
   /* 16-instruction (64-byte) AArch64 stub preserving all registers + NZCV:
-   *  [0]  sub  sp, sp, #32
+   *  [0]  sub  sp, sp, #160           ; 128 B red-zone margin + 32 B save
    *  [1]  stp  x16, x17, [sp, #0]
    *  [2]  str  x30, [sp, #16]
    *  [3]  movz x16, #0x0080, lsl #16    ; x16 = 0x0000000000800000
@@ -80,13 +80,13 @@ int ayana_patch_emit_stub(uint64_t stub_pc, uint64_t site_pc,
    *  [11] blr  x17                      ; call BTI-marked target
    *  [12] ldp  x16, x17, [sp, #0]
    *  [13] ldr  x30, [sp, #16]
-   *  [14] add  sp, sp, #32
+   *  [14] add  sp, sp, #160
    *  [15] b    <site_pc + 4>
    */
   uint32_t hdr_hw1 = (uint32_t)((AYANA_HEADER_ADDR_64 >> 16) & 0xffffULL);
   uint32_t hdr_hw2 = (uint32_t)((AYANA_HEADER_ADDR_64 >> 32) & 0xffffULL);
 
-  out_insns[0]  = 0xd10083ffu;
+  out_insns[0]  = 0xd10283ffu;
   out_insns[1]  = 0xa90047f0u;
   out_insns[2]  = 0xf9000bfeu;
   out_insns[3]  = 0xd2a00010u | (hdr_hw1 << 5);
@@ -100,7 +100,7 @@ int ayana_patch_emit_stub(uint64_t stub_pc, uint64_t site_pc,
   out_insns[11] = 0xd63f0220u;
   out_insns[12] = 0xa94047f0u;
   out_insns[13] = 0xf9400bfeu;
-  out_insns[14] = 0x910083ffu;
+  out_insns[14] = 0x910283ffu;
   out_insns[15] = b_back;
   return 0;
 }
@@ -221,6 +221,111 @@ int ayana_patch_has_site(const struct ayana_patch_table *pt, uint64_t site_pc) {
     }
   }
   return 0;
+}
+
+void ayana_patch_mark_unpatchable(struct ayana_patch_table *pt, uint64_t site_pc) {
+  if (!pt) return;
+  site_pc = ayana_strip_tag(site_pc);
+  if (site_pc == 0ULL) return;
+  pt_lock(pt);
+  uint32_t n = pt->unpatch_count;
+  if (n > AYANA_PATCH_MAX_UNPATCH) n = AYANA_PATCH_MAX_UNPATCH;
+  for (uint32_t i = 0; i < n; i++) {
+    if (pt->unpatchable[i] == site_pc) {
+      pt_unlock(pt);
+      return;
+    }
+  }
+  uint32_t idx = pt->unpatch_next % AYANA_PATCH_MAX_UNPATCH;
+  __atomic_store_n(&pt->unpatchable[idx], site_pc, __ATOMIC_RELEASE);
+  pt->unpatch_next = (idx + 1u) % AYANA_PATCH_MAX_UNPATCH;
+  if (pt->unpatch_count < AYANA_PATCH_MAX_UNPATCH) {
+    __atomic_store_n(&pt->unpatch_count, pt->unpatch_count + 1u, __ATOMIC_RELEASE);
+  }
+  pt_unlock(pt);
+}
+
+int ayana_patch_is_unpatchable(const struct ayana_patch_table *pt, uint64_t site_pc) {
+  if (!pt) return 0;
+  site_pc = ayana_strip_tag(site_pc);
+  uint32_t n = __atomic_load_n(&pt->unpatch_count, __ATOMIC_ACQUIRE);
+  if (n > AYANA_PATCH_MAX_UNPATCH) n = AYANA_PATCH_MAX_UNPATCH;
+  for (uint32_t i = 0; i < n; i++) {
+    if (__atomic_load_n(&pt->unpatchable[i], __ATOMIC_RELAXED) == site_pc) return 1;
+  }
+  return 0;
+}
+
+void ayana_patch_record_page(struct ayana_patch_table *pt, uint64_t page_addr,
+                             uint64_t vma_start, uint64_t vma_end,
+                             uint64_t file_off, uint64_t ino,
+                             uint32_t dev_maj, uint32_t dev_min) {
+  if (!pt || page_addr == 0ULL) return;
+  page_addr = ayana_strip_tag(page_addr);
+  pt_lock(pt);
+  int free_i = -1;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+    if (pt->pages[i].in_use && pt->pages[i].page_addr == page_addr) {
+      pt_unlock(pt);
+      return;
+    }
+    if (!pt->pages[i].in_use && free_i < 0) free_i = (int)i;
+  }
+  if (free_i >= 0) {
+    struct ayana_patched_page *p = &pt->pages[free_i];
+    p->page_addr = page_addr;
+    p->vma_start = vma_start;
+    p->vma_end = vma_end;
+    p->file_off = file_off;
+    p->ino = ino;
+    p->dev_maj = dev_maj;
+    p->dev_min = dev_min;
+    __atomic_store_n(&p->in_use, 1u, __ATOMIC_RELEASE);
+  }
+  pt_unlock(pt);
+}
+
+int ayana_patch_find_page(const struct ayana_patch_table *pt, uint64_t page_addr,
+                          struct ayana_patched_page *out) {
+  if (!pt || page_addr == 0ULL) return 0;
+  page_addr = ayana_strip_tag(page_addr);
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+    if (__atomic_load_n(&pt->pages[i].in_use, __ATOMIC_ACQUIRE) &&
+        pt->pages[i].page_addr == page_addr) {
+      if (out) *out = pt->pages[i];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+void ayana_patch_untrack_range(struct ayana_patch_table *pt, uint64_t addr, uint64_t len) {
+  if (!pt || len == 0ULL) return;
+  uint64_t lo = ayana_strip_tag(addr);
+  uint64_t hi = lo + len;
+  if (hi < lo) hi = ~0ULL;
+  pt_lock(pt);
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+    if (pt->pages[i].in_use &&
+        pt->pages[i].page_addr >= lo && pt->pages[i].page_addr < hi) {
+      __atomic_store_n(&pt->pages[i].in_use, 0u, __ATOMIC_RELEASE);
+    }
+  }
+  uint32_t n = pt->unpatch_count;
+  if (n > AYANA_PATCH_MAX_UNPATCH) n = AYANA_PATCH_MAX_UNPATCH;
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t pc_v = pt->unpatchable[i];
+    if (pc_v >= lo && pc_v < hi) {
+      __atomic_store_n(&pt->unpatchable[i], 0ULL, __ATOMIC_RELEASE);
+    }
+  }
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+    if (pt->sites[i].in_use &&
+        pt->sites[i].site_pc >= lo && pt->sites[i].site_pc < hi) {
+      pt->sites[i].in_use = 0u;
+    }
+  }
+  pt_unlock(pt);
 }
 
 int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,

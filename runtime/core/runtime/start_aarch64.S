@@ -383,12 +383,12 @@ ayana_stub_c_trampoline:
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
-  sub  x17, sp, #0x2b0
+  sub  x17, sp, #0x2c0
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
 
-  sub sp, sp, #0x2b0
+  sub sp, sp, #0x2c0
   stp x0,  x1,  [sp, #0x00]
   stp x2,  x3,  [sp, #0x10]
   stp x4,  x5,  [sp, #0x20]
@@ -401,28 +401,44 @@ ayana_stub_c_trampoline:
   stp x18, x17, [sp, #0x80]
   stp x29, x30, [sp, #0x90]
   stp x19, x20, [sp, #0xa0]
-  stp q0,  q1,  [sp, #0x0b0]
-  stp q2,  q3,  [sp, #0x0d0]
-  stp q4,  q5,  [sp, #0x0f0]
-  stp q6,  q7,  [sp, #0x110]
-  stp q8,  q9,  [sp, #0x130]
-  stp q10, q11, [sp, #0x150]
-  stp q12, q13, [sp, #0x170]
-  stp q14, q15, [sp, #0x190]
-  stp q16, q17, [sp, #0x1b0]
-  stp q18, q19, [sp, #0x1d0]
-  stp q20, q21, [sp, #0x1f0]
-  stp q22, q23, [sp, #0x210]
-  stp q24, q25, [sp, #0x230]
-  stp q26, q27, [sp, #0x250]
-  stp q28, q29, [sp, #0x270]
-  stp q30, q31, [sp, #0x290]
+  stp x21, x22, [sp, #0xb0]
+  stp q0,  q1,  [sp, #0x0c0]
+  stp q2,  q3,  [sp, #0x0e0]
+  stp q4,  q5,  [sp, #0x100]
+  stp q6,  q7,  [sp, #0x120]
+  stp q8,  q9,  [sp, #0x140]
+  stp q10, q11, [sp, #0x160]
+  stp q12, q13, [sp, #0x180]
+  stp q14, q15, [sp, #0x1a0]
+  stp q16, q17, [sp, #0x1c0]
+  stp q18, q19, [sp, #0x1e0]
+  stp q20, q21, [sp, #0x200]
+  stp q22, q23, [sp, #0x220]
+  stp q24, q25, [sp, #0x240]
+  stp q26, q27, [sp, #0x260]
+  stp q28, q29, [sp, #0x280]
+  stp q30, q31, [sp, #0x2a0]
 
   mov x19, sp
   mov x20, x16
 
-  /* Stackless leaf slot lookup in ayana_g_stack_pool: ZERO C calls and ZERO
-   * stack frames execute on the guest stack before switching to rt_stack_top. */
+  /* Fast stackless slot lookup: when carved == 1 (single-threaded process, no
+   * second thread has ever been created), slot0 is the only live slot -- ZERO
+   * kernel gettid syscall required. Multi-threaded processes fall through. */
+  adrp x1, ayana_g_stack_pool
+  add  x1, x1, :lo12:ayana_g_stack_pool
+  ldr  x2, [x1, #0x00]          /* pool->base */
+  add  x3, x1, #0x14            /* &pool->carved */
+  ldar w3, [x3]                 /* atomic acquire carved count */
+  cmp  w3, #1
+  b.ne .Lstub_multi_slot
+  add  x5, x2, #0x28, lsl #12   /* slot0 = base + AYANA_SLOT_META_OFF */
+  add  x6, x5, #0x0c            /* &slot0->in_use */
+  ldar w6, [x6]
+  cbnz w6, .Lstub_slot_found
+
+.Lstub_multi_slot:
+  /* Multi-threaded stackless leaf lookup: ZERO C calls on guest stack. */
   bl   ayana_gettid_leaf
   cbz  w0, .Lstub_no_slot
   adrp x1, ayana_g_stack_pool
@@ -440,7 +456,7 @@ ayana_stub_c_trampoline:
   add  x6, x5, #0x0c            /* &slot->in_use */
   ldar w6, [x6]
   cbz  w6, .Lstub_slot_next
-  ldr  w6, [x5, #2380]   /* slot->thread.tid_real */
+  ldr  w6, [x5, #2380]          /* slot->thread.tid_real */
   cmp  w6, w0
   b.eq .Lstub_slot_found
 .Lstub_slot_next:
@@ -452,6 +468,7 @@ ayana_stub_c_trampoline:
   b    2f
 
 .Lstub_slot_found:
+  mov  x21, x5                  /* preserve slot across C call */
   mov  x0, x5                   /* slot */
   /* Switch onto this thread's 128 KB runtime stack (slot->rt_stack_top at +0x28). */
   ldr  x9, [x0, #0x28]
@@ -462,32 +479,38 @@ ayana_stub_c_trampoline:
   mov  x2, x19                  /* args6_ptr (&saved x0..x5) */
   ldr  x3, [x19, #0x98]         /* saved x30 (stub_ret_pc) */
   mov  x4, x20                  /* entry kind */
-  add  x5, x19, #0x2d0          /* orig_user_sp (frame 0x2b0 + stub 0x20) */
+  add  x5, x19, #0x360          /* orig_user_sp (frame 0x2c0 + stub 160 B) */
   bl   ayana_stub_dispatch_c
+
+  /* If a shared syscall() site invoked a trap-only syscall (clone/exit/etc.),
+   * dispatch restored `svc #0` at site_pc and stored site_pc in slot->saved_ret_pc. */
+  ldr  x9, [x21, #2552]
+  cbnz x9, .Lstub_retry_site
 
   mov  sp, x19
 
 2:
-  ldp q0,  q1,  [sp, #0x0b0]
-  ldp q2,  q3,  [sp, #0x0d0]
-  ldp q4,  q5,  [sp, #0x0f0]
-  ldp q6,  q7,  [sp, #0x110]
-  ldp q8,  q9,  [sp, #0x130]
-  ldp q10, q11, [sp, #0x150]
-  ldp q12, q13, [sp, #0x170]
-  ldp q14, q15, [sp, #0x190]
-  ldp q16, q17, [sp, #0x1b0]
-  ldp q18, q19, [sp, #0x1d0]
-  ldp q20, q21, [sp, #0x1f0]
-  ldp q22, q23, [sp, #0x210]
-  ldp q24, q25, [sp, #0x230]
-  ldp q26, q27, [sp, #0x250]
-  ldp q28, q29, [sp, #0x270]
-  ldp q30, q31, [sp, #0x290]
+  ldp q0,  q1,  [sp, #0x0c0]
+  ldp q2,  q3,  [sp, #0x0e0]
+  ldp q4,  q5,  [sp, #0x100]
+  ldp q6,  q7,  [sp, #0x120]
+  ldp q8,  q9,  [sp, #0x140]
+  ldp q10, q11, [sp, #0x160]
+  ldp q12, q13, [sp, #0x180]
+  ldp q14, q15, [sp, #0x1a0]
+  ldp q16, q17, [sp, #0x1c0]
+  ldp q18, q19, [sp, #0x1e0]
+  ldp q20, q21, [sp, #0x200]
+  ldp q22, q23, [sp, #0x220]
+  ldp q24, q25, [sp, #0x240]
+  ldp q26, q27, [sp, #0x260]
+  ldp q28, q29, [sp, #0x280]
+  ldp q30, q31, [sp, #0x2a0]
+  ldp x21, x22, [sp, #0xb0]
   ldp x19, x20, [sp, #0xa0]
   ldp x29, x30, [sp, #0x90]
-  /* Guest x16/x17/x30 are saved at [orig_sp-32] by the 64-byte stub and restored
-   * immediately upon ret; restore NZCV via x16 and zero x17 so NZCV never leaks. */
+  /* Guest x16/x17/x30 are saved by the 64-byte stub and restored upon ret;
+   * restore NZCV via x16 and zero x17 so NZCV never leaks. */
   ldp x18, x16, [sp, #0x80]
   msr nzcv, x16
   mov x17, xzr
@@ -499,8 +522,50 @@ ayana_stub_c_trampoline:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
-  add sp, sp, #0x2b0
+  add sp, sp, #0x2c0
   ret
+
+.Lstub_retry_site:
+  /* Unwind both trampoline (0x2c0) and 64-byte stub (160 B) frames, restoring
+   * ALL guest registers including original x0, and jump via BTI-safe `ret x17`
+   * (PSTATE.BTYPE=00) straight to the restored `svc #0` at site_pc. */
+  str xzr, [x21, #2552]
+  mov sp, x19
+  mov x17, x9
+  ldp q0,  q1,  [sp, #0x0c0]
+  ldp q2,  q3,  [sp, #0x0e0]
+  ldp q4,  q5,  [sp, #0x100]
+  ldp q6,  q7,  [sp, #0x120]
+  ldp q8,  q9,  [sp, #0x140]
+  ldp q10, q11, [sp, #0x160]
+  ldp q12, q13, [sp, #0x180]
+  ldp q14, q15, [sp, #0x1a0]
+  ldp q16, q17, [sp, #0x1c0]
+  ldp q18, q19, [sp, #0x1e0]
+  ldp q20, q21, [sp, #0x200]
+  ldp q22, q23, [sp, #0x220]
+  ldp q24, q25, [sp, #0x240]
+  ldp q26, q27, [sp, #0x260]
+  ldp q28, q29, [sp, #0x280]
+  ldp q30, q31, [sp, #0x2a0]
+  ldp x21, x22, [sp, #0xb0]
+  ldp x19, x20, [sp, #0xa0]
+  ldp x29, x30, [sp, #0x90]
+  ldp x18, x16, [sp, #0x80]
+  msr nzcv, x16
+  ldp x14, x15, [sp, #0x70]
+  ldp x12, x13, [sp, #0x60]
+  ldp x10, x11, [sp, #0x50]
+  ldp x8,  x9,  [sp, #0x40]
+  ldp x6,  x7,  [sp, #0x30]
+  ldp x4,  x5,  [sp, #0x20]
+  ldp x2,  x3,  [sp, #0x10]
+  ldp x0,  x1,  [sp, #0x00]
+  add sp, sp, #0x2c0
+  ldr x16, [sp, #0]
+  ldr x30, [sp, #16]
+  add sp, sp, #160
+  ret x17
 
 .Lstub_bad_sp:
   mov  x0, #-14                 /* -EFAULT */

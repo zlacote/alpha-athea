@@ -56,6 +56,8 @@ _Static_assert(offsetof(struct ayana_thread_slot, in_use)         == 0x0c, "slot
 _Static_assert(offsetof(struct ayana_thread_slot, rt_stack_top)   == 0x28, "slot rt_stack_top offset");
 #define AYANA_SLOT_TID_REAL_OFF 2380u
 _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayana_thread, tid_real) == AYANA_SLOT_TID_REAL_OFF, "slot tid_real offset");
+#define AYANA_SLOT_SAVED_RET_PC_OFF 2552u
+_Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");

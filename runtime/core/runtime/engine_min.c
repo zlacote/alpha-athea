@@ -3632,21 +3632,29 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
-  /* Protect active patched-syscall stub blocks from guest visibility (section 4.8). */
+  /* Protect active patched-syscall stub blocks from guest visibility (section 4.8),
+   * and clear stale code-page/site entries when a library mapping is unmapped/replaced. */
   if (ctx && ctx->patch_table) {
     if (nr == NR_MPROTECT || nr == NR_MADVISE || nr == NR_PKEY_MPROTECT) {
       if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
         return -E_NOMEM;
       }
+      if (nr != NR_MADVISE) {
+        ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
+      }
     } else if (nr == NR_MUNMAP) {
       if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
         return 0;
       }
+      ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
     } else if (nr == NR_MMAP) {
       uint64_t fl = (uint64_t)args[3];
-      if ((fl & (MAP_FIXED_BIT | MAP_FIXED_NOREPLACE_BIT)) != 0u &&
-          ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
-        ayana_patch_retire_range(ctx->patch_table, t->header, (uint64_t)args[0], (uint64_t)args[1]);
+      if ((fl & (MAP_FIXED_BIT | MAP_FIXED_NOREPLACE_BIT)) != 0u) {
+        if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+          ayana_patch_retire_range(ctx->patch_table, t->header, (uint64_t)args[0], (uint64_t)args[1]);
+        } else {
+          ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
+        }
       }
     }
   }
