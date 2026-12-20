@@ -77,6 +77,13 @@ ayana_clone_thread_gate:
   b ayana_thread_child_trampoline
 1:
   ret
+/* Fixed-syscall gettid leaf for stackless stub slot lookup (no BTI landing pad,
+ * hardcoded NR_GETTID=178 so it can never be used as an arbitrary syscall gadget). */
+.balign 16
+ayana_gettid_leaf:
+  mov x8, #178            /* __NR_gettid */
+  svc #0
+  ret
 ayana_gate_end:
 
 .text
@@ -370,6 +377,17 @@ ayana_stub_gate_entry:
 
 .balign 16
 ayana_stub_c_trampoline:
+  /* Guard guest sp against runtime window [0x7f00000000, 0x7f40000000) without
+   * clobbering NZCV or touching [sp]. 0x7f00000000 >> 30 == 0x1fc (1 GB aligned). */
+  mov  x17, sp
+  ubfx x17, x17, #30, #26
+  sub  x17, x17, #0x1fc
+  cbz  x17, .Lstub_bad_sp
+  sub  x17, sp, #0x2b0
+  ubfx x17, x17, #30, #26
+  sub  x17, x17, #0x1fc
+  cbz  x17, .Lstub_bad_sp
+
   sub sp, sp, #0x2b0
   stp x0,  x1,  [sp, #0x00]
   stp x2,  x3,  [sp, #0x10]
@@ -403,26 +421,51 @@ ayana_stub_c_trampoline:
   mov x19, sp
   mov x20, x16
 
-  /* Find current thread slot; refuse (-ENOSYS) without running C on user stack if missing. */
-  bl ayana_stub_find_slot_c
-  cbnz x0, 1f
-  mov x0, #-38
-  b 2f
+  /* Stackless leaf slot lookup in ayana_g_stack_pool: ZERO C calls and ZERO
+   * stack frames execute on the guest stack before switching to rt_stack_top. */
+  bl   ayana_gettid_leaf
+  cbz  w0, .Lstub_no_slot
+  adrp x1, ayana_g_stack_pool
+  add  x1, x1, :lo12:ayana_g_stack_pool
+  ldr  x2, [x1, #0x00]          /* pool->base */
+  add  x3, x1, #0x14            /* &pool->carved */
+  ldar w3, [x3]                 /* atomic acquire carved count */
+  mov  w4, wzr                  /* i = 0 */
+.Lstub_slot_loop:
+  cmp  w4, w3
+  b.hs .Lstub_no_slot
+  lsl  x5, x4, #18              /* i << AYANA_SLOT_SHIFT (18) */
+  add  x5, x2, x5
+  add  x5, x5, #0x28, lsl #12   /* slot = base + (i << 18) + AYANA_SLOT_META_OFF */
+  add  x6, x5, #0x0c            /* &slot->in_use */
+  ldar w6, [x6]
+  cbz  w6, .Lstub_slot_next
+  ldr  w6, [x5, #2380]   /* slot->thread.tid_real */
+  cmp  w6, w0
+  b.eq .Lstub_slot_found
+.Lstub_slot_next:
+  add  w4, w4, #1
+  b    .Lstub_slot_loop
 
-1:
+.Lstub_no_slot:
+  mov  x0, #-38                 /* -ENOSYS */
+  b    2f
+
+.Lstub_slot_found:
+  mov  x0, x5                   /* slot */
   /* Switch onto this thread's 128 KB runtime stack (slot->rt_stack_top at +0x28). */
-  ldr x9, [x0, #0x28]
-  mov sp, x9
+  ldr  x9, [x0, #0x28]
+  mov  sp, x9
 
   /* Call long ayana_stub_dispatch_c(slot, nr, args6_ptr, stub_ret_pc, kind, orig_user_sp). */
-  ldr x1, [x19, #0x40]    /* x8 (syscall nr) */
-  mov x2, x19             /* args6_ptr (&saved x0..x5) */
-  ldr x3, [x19, #0x98]    /* saved x30 (stub_ret_pc) */
-  mov x4, x20             /* entry kind */
-  add x5, x19, #0x2d0     /* orig_user_sp (frame 0x2b0 + stub 0x20) */
-  bl ayana_stub_dispatch_c
+  ldr  x1, [x19, #0x40]         /* x8 (syscall nr) */
+  mov  x2, x19                  /* args6_ptr (&saved x0..x5) */
+  ldr  x3, [x19, #0x98]         /* saved x30 (stub_ret_pc) */
+  mov  x4, x20                  /* entry kind */
+  add  x5, x19, #0x2d0          /* orig_user_sp (frame 0x2b0 + stub 0x20) */
+  bl   ayana_stub_dispatch_c
 
-  mov sp, x19
+  mov  sp, x19
 
 2:
   ldp q0,  q1,  [sp, #0x0b0]
@@ -454,4 +497,8 @@ ayana_stub_c_trampoline:
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
   add sp, sp, #0x2b0
+  ret
+
+.Lstub_bad_sp:
+  mov  x0, #-14                 /* -EFAULT */
   ret

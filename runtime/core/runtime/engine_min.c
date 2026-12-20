@@ -297,8 +297,9 @@ struct ayana_min_ctx {
   uint32_t lock_violation_count;
   int32_t  proc_fd_dirs[8];
   int32_t  root_fd_dirs[8];
-  uint32_t protect_dispatch;
-  uint32_t disp_lock;
+  uint32_t  protect_dispatch;
+  uint32_t  disp_lock;
+  uint64_t *disp_table_rw;
 };
 
 static void fmt_fd_proc_path(long fd, char out[32]);
@@ -306,8 +307,22 @@ static void fmt_fd_proc_path(long fd, char out[32]);
 static __attribute__((noinline))
 void update_dispatch_protected(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                                uint32_t old_cond, uint32_t new_cond) {
-  if (!t || !t->dispatch_table || old_cond == new_cond) return;
-  if (!ctx || !ctx->protect_dispatch) {
+  if (!t || !ctx || !t->dispatch_table || old_cond == new_cond) return;
+  if (ctx->disp_table_rw) {
+    /* Double-mapped memfd alias: RO mapping stays permanently PROT_READ (zero TOCTOU). */
+    while (__atomic_exchange_n(&ctx->disp_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+      __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+    ayana_dispatch_update(ctx->disp_table_rw, old_cond, new_cond,
+                          t->platform_blocked, &ctx->disp_targets);
+    __atomic_store_n(&ctx->disp_lock, 0u, __ATOMIC_RELEASE);
+    return;
+  }
+  if (!ctx->protect_dispatch) {
     ayana_dispatch_update(t->dispatch_table, old_cond, new_cond,
                           t->platform_blocked, &ctx->disp_targets);
     return;
@@ -404,6 +419,7 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ctx->shstate_fd = scfg->shstate_fd;
   ctx->protect_dispatch = scfg->protect_dispatch;
   ctx->disp_lock = 0u;
+  ctx->disp_table_rw = scfg->disp_table_rw;
   for (int i = 0; i < 8; i++) { ctx->proc_fd_dirs[i] = -1; ctx->root_fd_dirs[i] = -1; }
   if (scfg->self_rt_path && scfg->self_rt_path[0]) {
     size_t n = ayana_strnlen(scfg->self_rt_path, AYANA_TOKEN_PATH_MAX - 1u);
@@ -472,6 +488,12 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
     t->cond_flags |= AYANA_COND_TIME_OFFSET;
   }
   sync_public_state(t, ctx);
+}
+
+void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw) {
+  if (!t || !t->engine_ctx) return;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  ctx->disp_table_rw = disp_table_rw;
 }
 
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {

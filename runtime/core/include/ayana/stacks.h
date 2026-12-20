@@ -52,7 +52,10 @@ struct ayana_thread_slot {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_base) == 0x18, "slot alt_stack_base offset");
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_size) == 0x20, "slot alt_stack_size offset");
+_Static_assert(offsetof(struct ayana_thread_slot, in_use)         == 0x0c, "slot in_use offset");
 _Static_assert(offsetof(struct ayana_thread_slot, rt_stack_top)   == 0x28, "slot rt_stack_top offset");
+#define AYANA_SLOT_TID_REAL_OFF 2380u
+_Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayana_thread, tid_real) == AYANA_SLOT_TID_REAL_OFF, "slot tid_real offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");
@@ -67,6 +70,11 @@ struct ayana_stack_pool {
   ayana_mprotect_fn mprotect_cb;
   struct ayana_alloc_pool *alloc_pool;
 };
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(struct ayana_stack_pool, base)   == 0x00, "pool base offset");
+_Static_assert(offsetof(struct ayana_stack_pool, carved) == 0x14, "pool carved offset");
+#endif
 
 int ayana_stacks_init(struct ayana_stack_pool *sp,
                       uint64_t base, uint64_t size,

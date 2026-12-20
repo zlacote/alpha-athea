@@ -23,6 +23,7 @@
 #include "ayana/keeper_ipc.h"
 #include "ayana/patch.h"
 #include "ayana/stacks.h"
+#include "ayana/engine_min.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -272,6 +273,31 @@ int main(void) {
           ayana_stacks_find_by_tid(&sp, 4242u) == sl0 &&
           ayana_stacks_find_by_tid(&sp, 9999u) == NULL);
     munmap(sp_mem, AYANA_SLOT_STRIDE * 2u);
+  }
+
+  /* 7. Double-mapped memfd RO/RW dispatch alias: RO view stays permanently
+   *    PROT_READ while engine condition transitions update through RW alias. */
+  {
+    int mfd = (int)syscall(__NR_memfd_create, "ayana-disp-t", 1u /* MFD_CLOEXEC */);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps < 4096) ps = 4096;
+    int alias_ok = 0;
+    if (mfd >= 0 && ftruncate(mfd, (off_t)ps) == 0) {
+      uint64_t *rw_tbl = (uint64_t *)mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+      uint64_t *ro_tbl = (uint64_t *)mmap(NULL, (size_t)ps, PROT_READ, MAP_SHARED, mfd, 0);
+      close(mfd);
+      if (rw_tbl != MAP_FAILED && ro_tbl != MAP_FAILED) {
+        struct ayana_dispatch_targets tgts = { 0x1010ULL, 0x2020ULL, 0x3030ULL, 0x4040ULL, 0x5050ULL, 0x6060ULL };
+        ayana_dispatch_fill(rw_tbl, 0u, NULL, &tgts);
+        uint64_t before_ro = ro_tbl[63 /* read */];
+        ayana_dispatch_update(rw_tbl, 0u, AYANA_COND_VFD, NULL, &tgts);
+        uint64_t after_ro = ro_tbl[63 /* read */];
+        alias_ok = (before_ro == 0x1010ULL && after_ro == 0x5050ULL);
+      }
+      if (rw_tbl != MAP_FAILED) munmap(rw_tbl, (size_t)ps);
+      if (ro_tbl != MAP_FAILED) munmap(ro_tbl, (size_t)ps);
+    }
+    check("dispatch_alias: memfd RO view reflects RW updates with zero mprotect", alias_ok);
   }
 
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);

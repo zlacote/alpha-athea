@@ -50,10 +50,12 @@ struct ayana_min_setup_cfg {
   uint32_t init_dumpable;
   uint32_t generation;
   uint32_t protect_dispatch;
+  uint64_t *disp_table_rw;
 };
 
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
+void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
 void ayana_min_set_vfd_active(struct ayana_thread *t);
