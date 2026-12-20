@@ -10,6 +10,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 import kotlinx.serialization.Serializable
@@ -65,6 +66,13 @@ internal data class OciImageRef(
     }
 }
 
+/** Parsed HTTP `WWW-Authenticate: Bearer ...` challenge from an OCI registry. */
+internal data class BearerChallenge(
+    val realm: String,
+    val service: String?,
+    val scope: String?,
+)
+
 @Serializable
 internal data class InstalledImage(
     val id: String,
@@ -84,7 +92,8 @@ internal data class ContainerImageIndex(
 
 /**
  * Manages installed container rootfs images and pulls arm64 OCI images from
- * OCI Distribution v2 registries (Docker Hub, GHCR, Quay) with SHA-256 layer
+ * OCI Distribution v2 registries (Docker Hub, GHCR, Quay) with universal Bearer
+ * challenge auth, cross-host redirect auth stripping, and strict SHA-256 layer
  * verification (execution-model sections 6 & 7).
  */
 internal class ContainerImageManager(private val imagesDir: File) {
@@ -94,9 +103,15 @@ internal class ContainerImageManager(private val imagesDir: File) {
 
     fun loadIndex(): ContainerImageIndex {
         if (!indexFile.isFile) return ContainerImageIndex()
-        return runCatching {
-            json.decodeFromString(ContainerImageIndex.serializer(), indexFile.readText())
-        }.getOrDefault(ContainerImageIndex())
+        val raw = runCatching { indexFile.readText() }.getOrNull() ?: return ContainerImageIndex()
+        return try {
+            json.decodeFromString(ContainerImageIndex.serializer(), raw)
+        } catch (e: Exception) {
+            val backup = File(imagesDir, "manifest.json.corrupt")
+            runCatching { indexFile.copyTo(backup, overwrite = true) }
+            AyanaLog.error("images", "corrupt image manifest backed up to ${backup.name}", e)
+            ContainerImageIndex()
+        }
     }
 
     fun saveIndex(index: ContainerImageIndex) {
@@ -165,8 +180,8 @@ internal class ContainerImageManager(private val imagesDir: File) {
         val ref = OciImageRef.parse(rawReference)
             ?: throw IllegalArgumentException("invalid OCI image reference: $rawReference")
         onProgress("Resolving ${ref.canonical}")
-        val token = fetchBearerToken(ref)
-        val manifestObj = fetchArm64Manifest(ref, token)
+        val tokenHolder = arrayOf<String?>(null)
+        val manifestObj = fetchArm64Manifest(ref, tokenHolder)
         val layers = extractLayerDigests(manifestObj)
         if (layers.isEmpty()) throw IOException("no layers in OCI manifest for ${ref.canonical}")
 
@@ -176,7 +191,7 @@ internal class ContainerImageManager(private val imagesDir: File) {
             for ((index, layer) in layers.withIndex()) {
                 onProgress("Downloading layer ${index + 1}/${layers.size}")
                 val blobFile = File(tmpDir, "layer_$index.blob")
-                downloadAndVerifyBlob(ref, token, layer.first, blobFile)
+                downloadAndVerifyBlob(ref, tokenHolder, layer.first, blobFile)
                 onProgress("Extracting layer ${index + 1}/${layers.size}")
                 FileInputStream(blobFile).use { fis ->
                     val bis = BufferedInputStream(fis, 65536)
@@ -205,16 +220,7 @@ internal class ContainerImageManager(private val imagesDir: File) {
         return installed
     }
 
-    private fun fetchBearerToken(ref: OciImageRef): String? {
-        if (ref.registry != OciImageRef.DEFAULT_REGISTRY) return null
-        val authUrl = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${ref.repository}:pull"
-        val body = httpGetText(authUrl, null, "application/json")
-        val obj = json.parseToJsonElement(body).jsonObject
-        return obj["token"]?.jsonPrimitive?.contentOrNull
-            ?: obj["access_token"]?.jsonPrimitive?.contentOrNull
-    }
-
-    private fun fetchArm64Manifest(ref: OciImageRef, token: String?): JsonObject {
+    private fun fetchArm64Manifest(ref: OciImageRef, tokenHolder: Array<String?>): JsonObject {
         val accept = listOf(
             "application/vnd.oci.image.index.v1+json",
             "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -222,7 +228,7 @@ internal class ContainerImageManager(private val imagesDir: File) {
             "application/vnd.docker.distribution.manifest.v2+json",
         ).joinToString(", ")
         val url = "https://${ref.registry}/v2/${ref.repository}/manifests/${ref.tag}"
-        val root = json.parseToJsonElement(httpGetText(url, token, accept)).jsonObject
+        val root = json.parseToJsonElement(httpGetTextWithAuth(url, tokenHolder, accept)).jsonObject
         val manifests = root["manifests"] as? JsonArray ?: return root
         val arm64Digest = manifests.firstNotNullOfOrNull { el ->
             val m = el.jsonObject
@@ -234,7 +240,7 @@ internal class ContainerImageManager(private val imagesDir: File) {
 
         val subUrl = "https://${ref.registry}/v2/${ref.repository}/manifests/$arm64Digest"
         val subAccept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
-        return json.parseToJsonElement(httpGetText(subUrl, token, subAccept)).jsonObject
+        return json.parseToJsonElement(httpGetTextWithAuth(subUrl, tokenHolder, subAccept)).jsonObject
     }
 
     private fun extractLayerDigests(manifest: JsonObject): List<Pair<String, String>> {
@@ -249,12 +255,15 @@ internal class ContainerImageManager(private val imagesDir: File) {
 
     private fun downloadAndVerifyBlob(
         ref: OciImageRef,
-        token: String?,
+        tokenHolder: Array<String?>,
         expectedDigest: String,
         target: File,
     ) {
+        if (!expectedDigest.startsWith("sha256:") || expectedDigest.length != 7 + 64) {
+            throw IOException("unsupported or invalid layer digest: $expectedDigest")
+        }
         val url = "https://${ref.registry}/v2/${ref.repository}/blobs/$expectedDigest"
-        val conn = openConnection(url, token, "*/*")
+        val conn = openAuthorizedConnection(url, tokenHolder, "*/*")
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("blob HTTP $code for $expectedDigest")
@@ -270,20 +279,18 @@ internal class ContainerImageManager(private val imagesDir: File) {
                     }
                 }
             }
-            if (expectedDigest.startsWith("sha256:")) {
-                val actual = "sha256:" + sha.digest().joinToString("") { "%02x".format(it) }
-                if (actual != expectedDigest) {
-                    target.delete()
-                    throw IOException("digest mismatch: expected $expectedDigest, got $actual")
-                }
+            val actual = "sha256:" + sha.digest().joinToString("") { "%02x".format(it) }
+            if (actual != expectedDigest) {
+                target.delete()
+                throw IOException("digest mismatch: expected $expectedDigest, got $actual")
             }
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun httpGetText(url: String, token: String?, accept: String): String {
-        val conn = openConnection(url, token, accept)
+    private fun httpGetTextWithAuth(url: String, tokenHolder: Array<String?>, accept: String): String {
+        val conn = openAuthorizedConnection(url, tokenHolder, accept)
         return try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code for $url")
@@ -293,16 +300,81 @@ internal class ContainerImageManager(private val imagesDir: File) {
         }
     }
 
-    private fun openConnection(url: String, token: String?, accept: String): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = HTTP_TIMEOUT_MS
-        conn.readTimeout = HTTP_TIMEOUT_MS
-        conn.instanceFollowRedirects = true
-        conn.setRequestProperty("Accept", accept)
-        if (!token.isNullOrEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer $token")
+    private fun openAuthorizedConnection(
+        initialUrl: String,
+        tokenHolder: Array<String?>,
+        accept: String,
+    ): HttpURLConnection {
+        var authRetried = false
+        while (true) {
+            val conn = openFollowingRedirects(initialUrl, tokenHolder[0], accept)
+            val code = conn.responseCode
+            if (code == 401 && !authRetried) {
+                val hdr = conn.getHeaderField("WWW-Authenticate")
+                conn.disconnect()
+                val challenge = hdr?.let { parseBearerChallenge(it) }
+                    ?: throw IOException("HTTP 401 without supported Bearer challenge for $initialUrl")
+                tokenHolder[0] = requestBearerToken(challenge)
+                authRetried = true
+                continue
+            }
+            return conn
         }
-        return conn
+    }
+
+    private fun openFollowingRedirects(
+        startUrl: String,
+        token: String?,
+        accept: String,
+    ): HttpURLConnection {
+        val originHost = URL(startUrl).host
+        var currentUrl = startUrl
+        for (hop in 0 until MAX_REDIRECTS) {
+            val u = URL(currentUrl)
+            val sendAuth = token != null && u.host.equals(originHost, ignoreCase = true)
+            val conn = u.openConnection() as HttpURLConnection
+            conn.connectTimeout = HTTP_TIMEOUT_MS
+            conn.readTimeout = HTTP_TIMEOUT_MS
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("Accept", accept)
+            if (sendAuth) {
+                conn.setRequestProperty("Authorization", "Bearer $token")
+            }
+            val code = conn.responseCode
+            if (code in 301..303 || code == 307 || code == 308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("HTTP $code redirect without Location")
+                currentUrl = URL(u, loc).toString()
+                continue
+            }
+            return conn
+        }
+        throw IOException("too many redirects for $startUrl")
+    }
+
+    private fun requestBearerToken(challenge: BearerChallenge): String {
+        val params = ArrayList<String>(2)
+        if (!challenge.service.isNullOrEmpty()) {
+            params.add("service=${URLEncoder.encode(challenge.service, "UTF-8")}")
+        }
+        if (!challenge.scope.isNullOrEmpty()) {
+            params.add("scope=${URLEncoder.encode(challenge.scope, "UTF-8")}")
+        }
+        val sep = if ('?' in challenge.realm) "&" else "?"
+        val authUrl = if (params.isEmpty()) challenge.realm else "${challenge.realm}$sep${params.joinToString("&")}"
+        val conn = openFollowingRedirects(authUrl, null, "application/json")
+        val body = try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("token endpoint HTTP $code")
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+        val obj = json.parseToJsonElement(body).jsonObject
+        return obj["token"]?.jsonPrimitive?.contentOrNull
+            ?: obj["access_token"]?.jsonPrimitive?.contentOrNull
+            ?: throw IOException("missing token in OCI auth response")
     }
 
     private fun isGzipStream(stream: BufferedInputStream): Boolean {
@@ -320,5 +392,24 @@ internal class ContainerImageManager(private val imagesDir: File) {
         const val DEFAULT_IMAGE_ID = "debian-trixie-slim"
         const val DEFAULT_IMAGE_REF = "debian:trixie-slim"
         private const val HTTP_TIMEOUT_MS = 15_000
+        private const val MAX_REDIRECTS = 6
+
+        /** Parses `Bearer realm="...",service="...",scope="..."` headers (RFC 6750 / OCI). */
+        fun parseBearerChallenge(header: String): BearerChallenge? {
+            val trimmed = header.trim()
+            if (!trimmed.startsWith("Bearer ", ignoreCase = true)) return null
+            val body = trimmed.substring(7)
+            val attrs = HashMap<String, String>()
+            val regex = Regex("([A-Za-z0-9_-]+)=\"([^\"]*)\"")
+            for (m in regex.findAll(body)) {
+                attrs[m.groupValues[1].lowercase()] = m.groupValues[2]
+            }
+            val realm = attrs["realm"]?.takeIf { it.startsWith("https://") } ?: return null
+            return BearerChallenge(
+                realm = realm,
+                service = attrs["service"],
+                scope = attrs["scope"],
+            )
+        }
     }
 }

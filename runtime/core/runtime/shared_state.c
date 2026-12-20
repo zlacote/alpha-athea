@@ -315,6 +315,97 @@ int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
   return 0;
 }
 
+
+int ayana_shstate_unix_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           const char *virt_name, uint16_t virt_len,
+                           char out_real[AYANA_UNIX_RNAME_MAX], uint16_t *out_real_len) {
+  if (!v || !v->base || !virt_name || virt_len == 0u || virt_len > AYANA_UNIX_VNAME_MAX) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_UNIX >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_UNIX];
+  if (dir->cell_size != sizeof(struct ayana_sh_unix)) return 0;
+
+  for (uint32_t attempt = 0; attempt < 32u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    int found = 0;
+    char rbuf[AYANA_UNIX_RNAME_MAX];
+    uint16_t rlen = 0u;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_unix u;
+        ayana_memcpy(&u, v->base + base_off + (uint64_t)i * sizeof(u), sizeof(u));
+        if (u.ns_net == ns_net && u.virt_len == virt_len && u.real_len > 0u &&
+            u.real_len <= AYANA_UNIX_RNAME_MAX &&
+            ayana_memcmp(u.virt_name, virt_name, virt_len) == 0) {
+          ayana_memcpy(rbuf, u.real_name, u.real_len);
+          rlen = u.real_len;
+          found = 1;
+          break;
+        }
+      }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) {
+      if (found) {
+        if (out_real) ayana_memcpy(out_real, rbuf, rlen);
+        if (out_real_len) *out_real_len = rlen;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+int ayana_shstate_unix_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           const char *real_name, uint16_t real_len,
+                           char out_virt[AYANA_UNIX_VNAME_MAX], uint16_t *out_virt_len) {
+  if (!v || !v->base || !real_name || real_len == 0u || real_len > AYANA_UNIX_RNAME_MAX) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_UNIX >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_UNIX];
+  if (dir->cell_size != sizeof(struct ayana_sh_unix)) return 0;
+
+  for (uint32_t attempt = 0; attempt < 32u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    int found = 0;
+    char vbuf[AYANA_UNIX_VNAME_MAX];
+    uint16_t vlen = 0u;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_unix u;
+        ayana_memcpy(&u, v->base + base_off + (uint64_t)i * sizeof(u), sizeof(u));
+        if (u.ns_net == ns_net && u.real_len == real_len && u.virt_len > 0u &&
+            u.virt_len <= AYANA_UNIX_VNAME_MAX &&
+            ayana_memcmp(u.real_name, real_name, real_len) == 0) {
+          ayana_memcpy(vbuf, u.virt_name, u.virt_len);
+          vlen = u.virt_len;
+          found = 1;
+          break;
+        }
+      }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) {
+      if (found) {
+        if (out_virt) ayana_memcpy(out_virt, vbuf, vlen);
+        if (out_virt_len) *out_virt_len = vlen;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
 void ayana_shstate_writer_init(struct ayana_shstate_header *hdr,
                                uint64_t container_id,
                                uint64_t total_size) {

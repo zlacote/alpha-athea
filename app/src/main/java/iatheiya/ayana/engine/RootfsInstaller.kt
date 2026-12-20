@@ -179,6 +179,23 @@ internal class RootfsInstaller(private val context: Context) {
                 skipBytes(input, size + pad512(size))
                 continue
             }
+            if (cleanName.isNotEmpty()) {
+                val leafName = cleanName.substringAfterLast('/')
+                val parentDir = if ('/' in cleanName) File(dest, cleanName.substringBeforeLast('/')) else dest
+                if (leafName == ".wh..wh..opq") {
+                    parentDir.listFiles()?.forEach { child -> deleteTree(child) }
+                    skipBytes(input, size + pad512(size))
+                    continue
+                }
+                if (leafName.startsWith(".wh.")) {
+                    val victimName = leafName.removePrefix(".wh.")
+                    if (victimName.isNotEmpty() && victimName != "." && victimName != "..") {
+                        deleteTree(File(parentDir, victimName))
+                    }
+                    skipBytes(input, size + pad512(size))
+                    continue
+                }
+            }
             val target = if (cleanName.isEmpty()) dest else File(dest, cleanName)
             val parent = target.parentFile
             if (parent != null && !parent.isDirectory) parent.mkdirs()

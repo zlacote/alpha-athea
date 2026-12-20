@@ -64,7 +64,7 @@ abstract class EngineSlotService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "running_commands"
-        private const val SHARED_NOTIFICATION_ID = 2
+        private const val SHARED_NOTIFICATION_ID = 3
 
         val SLOTS: List<Class<out EngineSlotService>> = listOf(
             Slot0::class.java,

@@ -25,6 +25,7 @@ enum ayana_shstate_table_id {
   AYANA_TBL_NAMESPACES = 2,
   AYANA_TBL_VFDS       = 3,
   AYANA_TBL_PORTS      = 4,
+  AYANA_TBL_UNIX       = 5,
 };
 
 #define AYANA_SHPROC_F_ALIVE      (1u << 0)
@@ -104,6 +105,20 @@ struct ayana_sh_port {
   uint8_t  addr[16];
 };
 
+
+#define AYANA_UNIX_VNAME_MAX 108u
+#define AYANA_UNIX_RNAME_MAX 20u
+
+struct ayana_sh_unix {
+  uint32_t ns_net;
+  uint32_t owner_pid;
+  uint16_t virt_len;
+  uint16_t real_len;
+  uint32_t pad;
+  char     virt_name[AYANA_UNIX_VNAME_MAX];
+  char     real_name[AYANA_UNIX_RNAME_MAX];
+};
+
 struct ayana_shstate_table_dir {
   uint32_t active_idx;
   uint32_t cell_size;
@@ -140,6 +155,7 @@ struct ayana_shstate_syscalls {
 _Static_assert(sizeof(struct ayana_sh_proc) == 64, "sh_proc size");
 _Static_assert(sizeof(struct ayana_sh_vfd) == 152, "sh_vfd size");
 _Static_assert(sizeof(struct ayana_sh_port) == 40, "sh_port size");
+_Static_assert(sizeof(struct ayana_sh_unix) == 144, "sh_unix size");
 _Static_assert(sizeof(struct ayana_shstate_header) <= 4096, "shstate header fits in 4K");
 #endif
 
@@ -180,6 +196,14 @@ int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
 int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
                            uint32_t proto, int is_ipv6, uint16_t real_port,
                            uint16_t *out_virt_port);
+
+
+int ayana_shstate_unix_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           const char *virt_name, uint16_t virt_len,
+                           char out_real[AYANA_UNIX_RNAME_MAX], uint16_t *out_real_len);
+int ayana_shstate_unix_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           const char *real_name, uint16_t real_len,
+                           char out_virt[AYANA_UNIX_VNAME_MAX], uint16_t *out_virt_len);
 
 void ayana_shstate_writer_init(struct ayana_shstate_header *hdr,
                                uint64_t container_id,

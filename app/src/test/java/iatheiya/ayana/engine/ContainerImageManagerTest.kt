@@ -44,6 +44,39 @@ class ContainerImageManagerTest {
     }
 
     @Test
+    fun `parseBearerChallenge parses Docker Hub and GHCR WWW-Authenticate headers`() {
+        val docker = ContainerImageManager.parseBearerChallenge(
+            "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\",scope=\"repository:library/debian:pull\"",
+        )
+        assertNotNull(docker)
+        assertEquals("https://auth.docker.io/token", docker!!.realm)
+        assertEquals("registry.docker.io", docker.service)
+        assertEquals("repository:library/debian:pull", docker.scope)
+
+        val ghcr = ContainerImageManager.parseBearerChallenge(
+            "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:iatheiya/dev:pull\"",
+        )
+        assertNotNull(ghcr)
+        assertEquals("https://ghcr.io/token", ghcr!!.realm)
+
+        assertNull(ContainerImageManager.parseBearerChallenge("Basic realm=\"test\""))
+        assertNull(ContainerImageManager.parseBearerChallenge("Bearer realm=\"http://insecure.local/token\""))
+    }
+
+    @Test
+    fun `corrupt manifest is backed up instead of silently lost`() {
+        val imagesDir = tmp.newFolder("images-corrupt")
+        File(imagesDir, "manifest.json").writeText("{not valid json")
+        val mgr = ContainerImageManager(imagesDir)
+
+        val idx = mgr.loadIndex()
+        assertTrue(idx.items.isEmpty())
+        val backup = File(imagesDir, "manifest.json.corrupt")
+        assertTrue(backup.isFile)
+        assertEquals("{not valid json", backup.readText())
+    }
+
+    @Test
     fun `image catalog registers bundled rootfs, switches active, and protects bundled delete`() {
         val imagesDir = tmp.newFolder("images")
         val rootfsDir = tmp.newFolder("rootfs")

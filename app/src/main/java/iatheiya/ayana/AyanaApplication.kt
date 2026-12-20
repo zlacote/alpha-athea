@@ -20,7 +20,11 @@ class AyanaApplication : Application() {
                 Log.i(LOG_TAG, "[$tag] $message")
             }
         }
-        installCrashLog()
+        // Keep isolated :engineN service slots lightweight and avoid racing on crash.log.
+        val procName = runCatching { getProcessName() }.getOrDefault("")
+        if (!procName.contains(":engine")) {
+            installCrashLog()
+        }
     }
 
     /**

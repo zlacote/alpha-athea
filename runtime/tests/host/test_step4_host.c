@@ -362,6 +362,62 @@ int main(void) {
         ayana_shstate_port_v2r(&view, 1u, AYANA_PORT_PROTO_UDP, 0, other_ip, 53u, &r_wild) == 1 &&
         r_wild == 49999u);
 
+  /* 7. Step 7a: AYANA_KOP_UNIX_BIND + AYANA_TBL_UNIX (100-byte abstract name v2r/r2v). */
+  char long_abs[101];
+  for (int k = 0; k < 100; k++) long_abs[k] = (char)('a' + (k % 26));
+  long_abs[100] = '\0';
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_UNIX_BIND;
+  req.pid_real = (uint32_t)getpid();
+  req.arg0 = 100ULL;
+  req.arg3 = 1ULL;
+  char u_real[AYANA_UNIX_RNAME_MAX];
+  uint32_t u_rlen = 0u;
+  char q_real[AYANA_UNIX_RNAME_MAX];
+  uint16_t q_rlen = 0u;
+  char q_virt[AYANA_UNIX_VNAME_MAX];
+  uint16_t q_vlen = 0u;
+  struct ayana_keeper_msg_syscalls mnrs = { __NR_sendmsg, __NR_recvmsg };
+  long urpc = ayana_keeper_conn_rpc_io(&kc, &req, long_abs, 100u, &rep,
+                                       u_real, sizeof(u_real), &u_rlen, NULL, host_gate, &mnrs);
+  check("unix_tbl: UNIX_BIND registers 100-byte abstract name & v2r/r2v round-trip",
+        urpc == 0 && u_rlen > 0u && u_rlen < 20u &&
+        ayana_shstate_unix_v2r(&view, 1u, long_abs, 100u, q_real, &q_rlen) == 1 &&
+        q_rlen == (uint16_t)u_rlen && memcmp(q_real, u_real, q_rlen) == 0 &&
+        ayana_shstate_unix_r2v(&view, 1u, u_real, (uint16_t)u_rlen, q_virt, &q_vlen) == 1 &&
+        q_vlen == 100u && memcmp(q_virt, long_abs, 100u) == 0);
+
+  /* 8. Step 7a: Expanded generated /proc & /sys observation VFDs. */
+  const char *obs_paths[] = {
+      "/proc/self/limits",
+      "/proc/self/stat",
+      "/proc/self/mountinfo",
+      "/proc/self/maps",
+      "/proc/filesystems",
+      "/proc/version",
+      "/proc/sys/kernel/pid_max",
+      "/sys/devices/system/cpu/online",
+  };
+  int obs_ok = 1;
+  for (size_t oi = 0; oi < sizeof(obs_paths) / sizeof(obs_paths[0]); oi++) {
+    if (!ayana_vfd_is_generated_path(obs_paths[oi])) { obs_ok = 0; break; }
+    long fd_o = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, obs_paths[oi], O_RDONLY, host_gate, &vnrs);
+    if (fd_o < 0) { obs_ok = 0; break; }
+    struct ayana_sh_vfd sv;
+    int lu = ayana_vfd_lookup(&view, (int)fd_o, &sv, host_gate, __NR_getsockopt, __NR_fstat);
+    char obuf[1024];
+    memset(obuf, 0, sizeof(obuf));
+    long rn = lu ? ayana_vfd_read(&kc, sv.cookie, obuf, sizeof(obuf) - 1u, 0, 0, host_gate, &vnrs) : -1;
+    close((int)fd_o);
+    if (!lu || rn <= 0) { obs_ok = 0; break; }
+    if (strcmp(obs_paths[oi], "/proc/self/limits") == 0 && strstr(obuf, "Max open files") == NULL) obs_ok = 0;
+    if (strcmp(obs_paths[oi], "/proc/self/maps") == 0 && strstr(obuf, "7f00000000") != NULL) obs_ok = 0;
+    if (strcmp(obs_paths[oi], "/proc/filesystems") == 0 && strstr(obuf, "ext4") == NULL) obs_ok = 0;
+    if (strcmp(obs_paths[oi], "/sys/devices/system/cpu/online") == 0 && obuf[0] != '0') obs_ok = 0;
+  }
+  check("observation: keeper serves /proc/{limits,stat,mountinfo,maps,filesystems,version,pid_max} & /sys/cpu/online",
+        obs_ok);
+
   /* Clean shutdown of keeper #2. */
   ayana_keeper_conn_close(&kc, host_gate, __NR_close);
   ayana_shstate_detach(&view, host_gate, &snrs);

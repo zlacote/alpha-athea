@@ -162,12 +162,15 @@ internal class AyanaContainerRuntime(private val context: Context) {
             ((hdr[9].toInt() and 0xff) shl 8) or
             ((hdr[10].toInt() and 0xff) shl 16) or
             ((hdr[11].toInt() and 0xff) shl 24)
-        return magic == SHSTATE_MAGIC && tableCount >= 5
+        return magic == SHSTATE_MAGIC && tableCount >= 6
     }
 
     private fun ensureKeeperRunning(keeperBin: File, dns: AndroidDnsProxy.Endpoints) {
         val current = keeperProcess
-        if (current != null && current.isAlive && keeperDnsEndpoints == dns && isKeeperStateReady()) {
+        if (current != null && current.isAlive && keeperDnsEndpoints == dns) {
+            if (!isKeeperStateReady()) {
+                AyanaLog.error("runtime", "live keeper state header check failed; keeping active keeper alive")
+            }
             return
         }
         if (!keeperBin.isFile) {
@@ -190,6 +193,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
             "--dns-ip", dns.bindIp,
             "--dns-udp", dns.udpPort.toString(),
             "--dns-tcp", dns.tcpPort.toString(),
+            "--root", installer.rootfsDir.absolutePath,
         )
             .redirectOutput(ProcessBuilder.Redirect.to(devNull))
             .redirectError(ProcessBuilder.Redirect.to(devNull))
@@ -217,7 +221,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
 
     private companion object {
         const val DEFAULT_HOSTNAME = "ayana"
-        const val MIN_STATE_BYTES = 81920L
+        const val MIN_STATE_BYTES = 98304L
         const val SHSTATE_MAGIC = 0x41595353 // "AYSS"
     }
 }

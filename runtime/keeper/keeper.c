@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <arpa/inet.h>
+#include <sys/utsname.h>
 
 #include "ayana/keeper_ipc.h"
 #include "ayana/shared_state.h"
@@ -88,6 +89,8 @@ static long raw_ptrace(long req, pid_t pid, void *addr, void *data) {
 #define OFF_VFDS_1    55296u
 #define OFF_PORTS_0   65536u
 #define OFF_PORTS_1   69632u
+#define OFF_UNIX_0    73728u
+#define OFF_UNIX_1    81920u
 
 #define EP_KIND_SHIFT 28u
 #define EP_KIND_LISTEN  1u
@@ -152,10 +155,11 @@ struct keeper_vfd_slot {
   int      owner_end_fd;
   uint64_t cookie;
   uint32_t owner_vpid;
+  uint32_t owner_rpid;
   uint32_t open_flags;
   uint64_t offset;
   char     path[128];
-  char     content[AYANA_KEEPER_MAX_IO];
+  char     content[AYANA_KEEPER_VFD_BUF];
   uint32_t content_len;
 };
 
@@ -169,6 +173,11 @@ struct cleanup_waiter {
 struct keeper_port_slot {
   int                  in_use;
   struct ayana_sh_port row;
+};
+
+struct keeper_unix_slot {
+  int                  in_use;
+  struct ayana_sh_unix row;
 };
 
 struct keeper_ctx {
@@ -190,6 +199,10 @@ struct keeper_ctx {
   struct keeper_proc_slot procs[AYANA_KEEPER_MAX_PROCS];
   struct keeper_vfd_slot  vfds[AYANA_KEEPER_MAX_VFDS];
   struct keeper_port_slot ports[AYANA_KEEPER_MAX_PORTS];
+  struct keeper_unix_slot unix_socks[AYANA_KEEPER_MAX_UNIX];
+  uint64_t container_id;
+  uint32_t next_unix_seq;
+  char     root_real[256];
   struct cleanup_waiter   waiters[AYANA_KEEPER_MAX_WAITERS];
 };
 
@@ -513,6 +526,70 @@ static void seed_dns_proxy_ports(struct keeper_ctx *k, const struct ayana_keeper
   }
 }
 
+static void publish_unix_table(struct keeper_ctx *k) {
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_unix *dst = (struct ayana_sh_unix *)ayana_shstate_writer_begin_draft(
+      k->sh_rw, k->sh_size, AYANA_TBL_UNIX, &drf);
+  if (!dst) return;
+  uint32_t cnt = 0u;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX && cnt < AYANA_KEEPER_MAX_UNIX; i++) {
+    if (!k->unix_socks[i].in_use) continue;
+    dst[cnt++] = k->unix_socks[i].row;
+  }
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_UNIX, drf, cnt);
+}
+
+static int upsert_unix_row(struct keeper_ctx *k, uint32_t ns_net, uint32_t owner_pid,
+                           const char *vname, uint16_t vlen,
+                           char out_real[AYANA_UNIX_RNAME_MAX], uint16_t *out_rlen) {
+  if (!vname || vlen == 0u || vlen > AYANA_UNIX_VNAME_MAX) return -EINVAL;
+  int slot = -1;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX; i++) {
+    if (k->unix_socks[i].in_use &&
+        k->unix_socks[i].row.ns_net == ns_net &&
+        k->unix_socks[i].row.virt_len == vlen &&
+        memcmp(k->unix_socks[i].row.virt_name, vname, vlen) == 0) {
+      slot = (int)i;
+      break;
+    }
+    if (!k->unix_socks[i].in_use && slot < 0) slot = (int)i;
+  }
+  if (slot < 0) return -ENOMEM;
+  if (!k->unix_socks[slot].in_use) {
+    memset(&k->unix_socks[slot], 0, sizeof(k->unix_socks[slot]));
+    k->unix_socks[slot].in_use = 1;
+    k->unix_socks[slot].row.ns_net = ns_net;
+    k->unix_socks[slot].row.owner_pid = owner_pid;
+    k->unix_socks[slot].row.virt_len = vlen;
+    memcpy(k->unix_socks[slot].row.virt_name, vname, vlen);
+    uint32_t seq = ++k->next_unix_seq;
+    int rn = snprintf(k->unix_socks[slot].row.real_name, AYANA_UNIX_RNAME_MAX,
+                      "ay%llu_%u", (unsigned long long)(k->container_id & 0xffffULL), seq);
+    if (rn <= 0 || rn >= (int)AYANA_UNIX_RNAME_MAX) rn = (int)AYANA_UNIX_RNAME_MAX - 1;
+    k->unix_socks[slot].row.real_len = (uint16_t)rn;
+    publish_unix_table(k);
+  } else {
+    k->unix_socks[slot].row.owner_pid = owner_pid;
+    publish_unix_table(k);
+  }
+  if (out_real) memcpy(out_real, k->unix_socks[slot].row.real_name, k->unix_socks[slot].row.real_len);
+  if (out_rlen) *out_rlen = k->unix_socks[slot].row.real_len;
+  return 0;
+}
+
+static void remove_unix_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
+  if (owner_pid == 0u) return;
+  int removed = 0;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX; i++) {
+    if (k->unix_socks[i].in_use && k->unix_socks[i].row.owner_pid == owner_pid) {
+      k->unix_socks[i].in_use = 0;
+      removed = 1;
+    }
+  }
+  if (removed) publish_unix_table(k);
+}
+
 static void publish_default_mounts(struct keeper_ctx *k) {
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
   uint32_t drf = 0u;
@@ -599,6 +676,7 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
     }
     publish_procs_table(k);
     remove_ports_for_pid(k, pid_real);
+    remove_unix_for_pid(k, pid_real);
     if ((k->procs[i].flags & AYANA_SHPROC_F_CLEANED) != 0u) {
       wake_cleanup_waiters(k, pid_real);
     }
@@ -688,49 +766,157 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   }
   if (alive == 0u) alive = 1u;
 
+  uint32_t want_vpid = vs->owner_vpid;
+  if (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9') {
+    want_vpid = (uint32_t)strtoul(vs->path + 6, NULL, 10);
+  }
+  uint32_t target_rpid = vs->owner_rpid;
+  uint32_t ppid = 0u, pgid = want_vpid, sid = want_vpid, uid = 0u, gid = 0u;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+    if (k->procs[i].in_use && k->procs[i].pid_virt == want_vpid) {
+      target_rpid = k->procs[i].pid_real;
+      ppid = k->procs[i].ppid_virt;
+      pgid = k->procs[i].pgid_virt ? k->procs[i].pgid_virt : want_vpid;
+      sid = k->procs[i].sid_virt ? k->procs[i].sid_virt : want_vpid;
+      uid = k->procs[i].uid;
+      gid = k->procs[i].gid;
+      break;
+    }
+  }
+
   int n = 0;
   if (strcmp(vs->path, "/proc/uptime") == 0) {
     n = snprintf(vs->content, sizeof(vs->content), "%.2f %.2f\n", up, up * 2.0);
   } else if (strcmp(vs->path, "/proc/loadavg") == 0) {
     n = snprintf(vs->content, sizeof(vs->content), "0.05 0.03 0.01 1/%u %u\n", alive, vs->owner_vpid);
   } else if (strcmp(vs->path, "/proc/stat") == 0) {
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 32) ncpu = 32;
+    size_t pos = 0;
+    pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
+                            "cpu  10 0 10 1000 0 0 0 0 0 0\n");
+    for (long c = 0; c < ncpu && pos + 64u < sizeof(vs->content); c++) {
+      pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
+                              "cpu%ld 2 0 2 200 0 0 0 0 0 0\n", c);
+    }
+    pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
+                            "btime %lld\nprocesses %u\nprocs_running 1\nprocs_blocked 0\n",
+                            (long long)time(NULL) - (long long)up, alive);
+    n = (int)pos;
+  } else if (strcmp(vs->path, "/proc/filesystems") == 0) {
     n = snprintf(vs->content, sizeof(vs->content),
-                 "cpu  10 0 10 1000 0 0 0 0 0 0\n"
-                 "cpu0 10 0 10 1000 0 0 0 0 0 0\n"
-                 "btime %lld\n"
-                 "processes %u\n"
-                 "procs_running 1\n"
-                 "procs_blocked 0\n",
-                 (long long)time(NULL) - (long long)up, alive);
-  } else if (strcmp(vs->path, "/proc/mounts") == 0 || strcmp(vs->path, "/proc/self/mounts") == 0) {
+                 "\text4\nnodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n"
+                 "nodev\tpipefs\nnodev\tsockfs\nnodev\tanon_inodefs\n");
+  } else if (strcmp(vs->path, "/proc/version") == 0) {
+    struct utsname u;
+    if (uname(&u) == 0) {
+      n = snprintf(vs->content, sizeof(vs->content), "Linux version %s %s\n", u.release, u.version);
+    } else {
+      n = snprintf(vs->content, sizeof(vs->content), "Linux version 5.15.0 (ayana)\n");
+    }
+  } else if (strcmp(vs->path, "/proc/sys/kernel/hostname") == 0) {
+    n = snprintf(vs->content, sizeof(vs->content), "ayana\n");
+  } else if (strcmp(vs->path, "/proc/sys/kernel/osrelease") == 0) {
+    struct utsname u;
+    n = snprintf(vs->content, sizeof(vs->content), "%s\n", (uname(&u) == 0) ? u.release : "5.15.0");
+  } else if (strcmp(vs->path, "/proc/sys/kernel/pid_max") == 0) {
+    n = snprintf(vs->content, sizeof(vs->content), "4194304\n");
+  } else if (strcmp(vs->path, "/sys/devices/system/cpu/online") == 0 ||
+             strcmp(vs->path, "/sys/devices/system/cpu/possible") == 0 ||
+             strcmp(vs->path, "/sys/devices/system/cpu/present") == 0) {
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu <= 1) n = snprintf(vs->content, sizeof(vs->content), "0\n");
+    else n = snprintf(vs->content, sizeof(vs->content), "0-%ld\n", ncpu - 1);
+  } else if (strcmp(vs->path, "/proc/mounts") == 0 || strstr(vs->path, "/mounts") != NULL) {
     n = snprintf(vs->content, sizeof(vs->content),
                  "ayana-rootfs / ext4 rw,relatime 0 0\n"
-                 "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+                 "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+                 "sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n"
+                 "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+  } else if (strstr(vs->path, "/mountinfo") != NULL) {
+    n = snprintf(vs->content, sizeof(vs->content),
+                 "1 1 0:1 / / rw,relatime - ext4 ayana-rootfs rw\n"
+                 "2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
+                 "3 1 0:3 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n");
   } else if (strstr(vs->path, "/status") != NULL) {
-    uint32_t want_vpid = vs->owner_vpid;
-    if (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9') {
-      want_vpid = (uint32_t)strtoul(vs->path + 6, NULL, 10);
-    }
-    uint32_t ppid = 0u, uid = 0u, gid = 0u;
-    for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
-      if (k->procs[i].in_use && k->procs[i].pid_virt == want_vpid) {
-        ppid = k->procs[i].ppid_virt;
-        uid = k->procs[i].uid;
-        gid = k->procs[i].gid;
-        break;
+    char comm[32] = "ayana-proc";
+    if (target_rpid > 0u) {
+      char cpath[64];
+      snprintf(cpath, sizeof(cpath), "/proc/%u/comm", target_rpid);
+      int cfd2 = open(cpath, O_RDONLY | O_CLOEXEC);
+      if (cfd2 >= 0) {
+        ssize_t cn = read(cfd2, comm, sizeof(comm) - 1u);
+        close(cfd2);
+        if (cn > 0) {
+          while (cn > 0 && (comm[cn - 1] == '\n' || comm[cn - 1] == '\0')) cn--;
+          comm[cn] = '\0';
+          if (cn == 0) snprintf(comm, sizeof(comm), "ayana-proc");
+        }
       }
     }
     n = snprintf(vs->content, sizeof(vs->content),
-                 "Name:\tayana-proc\n"
+                 "Name:\t%s\n"
                  "State:\tR (running)\n"
                  "Tgid:\t%u\n"
                  "Pid:\t%u\n"
                  "PPid:\t%u\n"
+                 "TracerPid:\t0\n"
                  "Uid:\t%u\t%u\t%u\t%u\n"
                  "Gid:\t%u\t%u\t%u\t%u\n"
+                 "NStgid:\t%u\n"
+                 "NSpid:\t%u\n"
+                 "NSpgid:\t%u\n"
+                 "NSsid:\t%u\n"
                  "NoNewPrivs:\t0\n"
-                 "Seccomp:\t0\n",
-                 want_vpid, want_vpid, ppid, uid, uid, uid, uid, gid, gid, gid, gid);
+                 "Seccomp:\t0\n"
+                 "Seccomp_filters:\t0\n",
+                 comm, want_vpid, want_vpid, ppid,
+                 uid, uid, uid, uid, gid, gid, gid, gid,
+                 want_vpid, want_vpid, pgid, sid);
+  } else if (strstr(vs->path, "/limits") != NULL) {
+    n = snprintf(vs->content, sizeof(vs->content),
+                 "Limit                     Soft Limit           Hard Limit           Units     \n"
+                 "Max cpu time              unlimited            unlimited            seconds   \n"
+                 "Max file size             unlimited            unlimited            bytes     \n"
+                 "Max data size             unlimited            unlimited            bytes     \n"
+                 "Max stack size            8388608              unlimited            bytes     \n"
+                 "Max open files            1024                 4032                 files     \n"
+                 "Max address space         unlimited            unlimited            bytes     \n");
+  } else if (strstr(vs->path, "/maps") != NULL) {
+    size_t pos = 0;
+    if (target_rpid > 0u) {
+      char mpath[64];
+      snprintf(mpath, sizeof(mpath), "/proc/%u/maps", target_rpid);
+      FILE *fp = fopen(mpath, "r");
+      if (fp) {
+        char line[512];
+        size_t rlen = strlen(k->root_real);
+        while (fgets(line, sizeof(line), fp)) {
+          unsigned long long lo = 0, hi = 0;
+          if (sscanf(line, "%llx-%llx", &lo, &hi) == 2) {
+            if (lo < 0x7f40000000ULL && hi > 0x7f00000000ULL) continue;
+          }
+          if (rlen > 1u) {
+            char *hit = strstr(line, k->root_real);
+            if (hit && (hit[rlen] == '/' || hit[rlen] == '\n' || hit[rlen] == '\0')) {
+              memmove(hit, hit + rlen, strlen(hit + rlen) + 1u);
+            }
+          }
+          size_t ll = strlen(line);
+          if (pos + ll >= sizeof(vs->content)) break;
+          memcpy(vs->content + pos, line, ll);
+          pos += ll;
+        }
+        fclose(fp);
+      }
+    }
+    vs->content[pos] = '\0';
+    n = (int)pos;
+  } else if (strstr(vs->path, "/stat") != NULL) {
+    n = snprintf(vs->content, sizeof(vs->content),
+                 "%u (ayana-proc) R %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 want_vpid, ppid, pgid, sid);
   } else if (strstr(vs->path, "/cmdline") != NULL) {
     n = snprintf(vs->content, sizeof(vs->content), "ayana-proc");
     if (n >= 0 && (size_t)n + 1u < sizeof(vs->content)) n++;
@@ -964,6 +1150,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       vs->owner_end_fd = sv[0];
       vs->cookie = ck;
       vs->owner_vpid = req.pid_virt ? req.pid_virt : req.pid_real;
+      vs->owner_rpid = req.pid_real;
       vs->open_flags = (uint32_t)req.arg0;
       snprintf(vs->path, sizeof(vs->path), "%.127s", pay);
       generate_vfd_content(k, vs);
@@ -1079,6 +1266,24 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       break;
     }
 
+    case AYANA_KOP_UNIX_BIND: {
+      uint32_t ns_net = (req.arg3 != 0ULL) ? (uint32_t)req.arg3 : 1u;
+      uint16_t vlen = (uint16_t)req.arg0;
+      if (vlen == 0u || vlen > AYANA_UNIX_VNAME_MAX || vlen > pay_len) {
+        rep.status = -EINVAL;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
+      char rname[AYANA_UNIX_RNAME_MAX];
+      uint16_t rlen = 0u;
+      int urc = upsert_unix_row(k, ns_net, req.pid_real, pay, vlen, rname, &rlen);
+      rep.status = urc;
+      rep.val0 = rlen;
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, (urc == 0) ? rname : NULL, (urc == 0) ? rlen : 0u, -1);
+      break;
+    }
+
     default:
       rep.status = -ENOSYS;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -1130,6 +1335,11 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     }
     publish_ports_table(k);
     seed_dns_proxy_ports(k, cfg);
+    if (hdr->table_count <= AYANA_TBL_UNIX) {
+      ayana_shstate_writer_config_table(hdr, AYANA_TBL_UNIX, sizeof(struct ayana_sh_unix),
+                                        AYANA_KEEPER_MAX_UNIX, OFF_UNIX_0, OFF_UNIX_1);
+    }
+    publish_unix_table(k);
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
     __atomic_store_n(&hdr->magic, 0u, __ATOMIC_RELAXED);
@@ -1143,10 +1353,13 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
                                       AYANA_KEEPER_MAX_VFDS, OFF_VFDS_0, OFF_VFDS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port),
                                       AYANA_KEEPER_MAX_PORTS, OFF_PORTS_0, OFF_PORTS_1);
+    ayana_shstate_writer_config_table(hdr, AYANA_TBL_UNIX, sizeof(struct ayana_sh_unix),
+                                      AYANA_KEEPER_MAX_UNIX, OFF_UNIX_0, OFF_UNIX_1);
     publish_default_mounts(k);
     publish_procs_table(k);
     publish_vfds_table(k);
     publish_ports_table(k);
+    publish_unix_table(k);
     seed_dns_proxy_ports(k, cfg);
     __atomic_store_n(&hdr->magic, AYANA_SHSTATE_MAGIC, __ATOMIC_RELEASE);
   }
@@ -1200,24 +1413,32 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
 
-  struct keeper_ctx k;
-  memset(&k, 0, sizeof(k));
+  struct keeper_ctx *kp = (struct keeper_ctx *)calloc(1u, sizeof(*kp));
+  if (!kp) return -ENOMEM;
+  #define k (*kp)
   k.lock_fd = k.state_fd = k.listen_fd = k.ep_fd = -1;
   k.tcmd_pipe[0] = k.tcmd_pipe[1] = k.tack_pipe[0] = k.tack_pipe[1] = -1;
   k.tdone_pipe[0] = k.tdone_pipe[1] = -1;
+  k.container_id = cfg->container_id ? cfg->container_id : 1ULL;
+  if (cfg->root_path && cfg->root_path[0] != '\0') {
+    snprintf(k.root_real, sizeof(k.root_real), "%s", cfg->root_path);
+    size_t rl = strlen(k.root_real);
+    while (rl > 1u && k.root_real[rl - 1u] == '/') k.root_real[--rl] = '\0';
+  }
   clock_gettime(CLOCK_MONOTONIC, &k.start_ts);
 
   k.lock_fd = open(cfg->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (k.lock_fd < 0) return -errno;
+  if (k.lock_fd < 0) { int e = -errno; free(kp); return e; }
 
   int fl_op = LOCK_EX | (cfg->nonblock_lock ? LOCK_NB : 0);
   while (flock(k.lock_fd, fl_op) != 0) {
     if (errno == EINTR && !g_stop) continue;
     int err = -errno;
     close(k.lock_fd);
+    free(kp);
     return err;
   }
-  if (g_stop) { close(k.lock_fd); return 0; }
+  if (g_stop) { close(k.lock_fd); free(kp); return 0; }
 
   if (ftruncate(k.lock_fd, 0) == 0) {
     char pbuf[32];
@@ -1226,7 +1447,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   }
 
   k.ep_fd = epoll_create1(EPOLL_CLOEXEC);
-  if (k.ep_fd < 0) { close(k.lock_fd); return -errno; }
+  if (k.ep_fd < 0) { int e = -errno; close(k.lock_fd); free(kp); return e; }
 
   int rc = init_or_recover_shstate(&k, cfg);
   if (rc < 0) goto out;
@@ -1314,5 +1535,7 @@ out:
   if (k.sh_rw) munmap(k.sh_rw, k.sh_size);
   if (k.state_fd >= 0) close(k.state_fd);
   if (k.lock_fd >= 0) close(k.lock_fd);
+  #undef k
+  free(kp);
   return rc;
 }

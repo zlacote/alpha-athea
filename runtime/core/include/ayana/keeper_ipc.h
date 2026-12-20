@@ -32,6 +32,7 @@ enum ayana_keeper_op {
   AYANA_KOP_VFD_CLOSE    = 13,
   AYANA_KOP_PORT_BIND    = 14,
   AYANA_KOP_PORT_UNBIND  = 15,
+  AYANA_KOP_UNIX_BIND    = 16,
 };
 
 struct ayana_keeper_req {

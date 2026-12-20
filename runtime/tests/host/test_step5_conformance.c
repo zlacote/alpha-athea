@@ -29,6 +29,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/socket.h>
@@ -89,6 +90,7 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
     case 53:  h = __NR_fchmodat; break;
     case 56:  h = __NR_openat; break;
     case 57:  h = __NR_close; break;
+    case 61:  h = __NR_getdents64; break;
     case 59:  h = __NR_pipe2; break;
     case 62:  h = __NR_lseek; break;
     case 63:  h = __NR_read; break;
@@ -107,6 +109,8 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
     case 215: h = __NR_munmap; break;
     case 198: h = __NR_socket; break;
     case 200: h = __NR_bind; break;
+    case 201: h = __NR_listen; break;
+    case 202: h = __NR_accept; break;
     case 203: h = __NR_connect; break;
     case 204: h = __NR_getsockname; break;
     case 205: h = __NR_getpeername; break;
@@ -209,6 +213,7 @@ int main(void) {
   scfg.real_nofile_max = 4096u;
   scfg.init_nofile_cur = 64u;
   scfg.init_nofile_max = 128u;
+  scfg.vexec_path = "/usr/bin/bash";
   scfg.root_real = rootdir;
   scfg.root_kreal = rootdir;
   scfg.root_fd = root_fd;
@@ -702,6 +707,95 @@ int main(void) {
     }
     if (shfd >= 0) close(shfd);
     if (srv >= 0) close(srv);
+  }
+
+  /* ------------------------------------------------------------------
+   * 8. Step 7a: Long-path AF_UNIX socket (>115 bytes real path via
+   *    /proc/self/fd/<dir>/<base>), /proc/<vpid>/exe readlinkat,
+   *    and /proc/self/fd reserved fd hiding.
+   * ------------------------------------------------------------------ */
+  {
+    char deep_a[256], deep_b[320];
+    snprintf(deep_a, sizeof(deep_a), "%s/long_unix_dir_alpha_0123456789_0123456789", rootdir);
+    mkdir(deep_a, 0755);
+    snprintf(deep_b, sizeof(deep_b), "%s/sub_beta_0123456789_0123456789_0123456789_extra", deep_a);
+    mkdir(deep_b, 0755);
+    const char *v_sock = "/long_unix_dir_alpha_0123456789_0123456789/sub_beta_0123456789_0123456789_0123456789_extra/bus.sock";
+    int lsrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int lcli = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (lsrv >= 0 && lcli >= 0) {
+      struct sockaddr_un lsa;
+      memset(&lsa, 0, sizeof(lsa));
+      lsa.sun_family = AF_UNIX;
+      snprintf(lsa.sun_path, sizeof(lsa.sun_path), "%s", v_sock);
+      socklen_t llen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(v_sock) + 1u);
+      long a_lb[6] = { lsrv, (long)(uintptr_t)&lsa, (long)llen, 0, 0, 0 };
+      long lbr = ayana_engine_syscall(&t, 200 /* bind */, a_lb, 0);
+      int llr = (lbr == 0) ? listen(lsrv, 4) : -1;
+      long a_lc[6] = { lcli, (long)(uintptr_t)&lsa, (long)llen, 0, 0, 0 };
+      long lcr = (llr == 0) ? ayana_engine_syscall(&t, 203 /* connect */, a_lc, 0) : -1;
+      int lacc = (lcr == 0) ? accept(lsrv, NULL, NULL) : -1;
+      check("unix_longpath: real path >115 bytes binds & connects via /proc/self/fd/<dir>/<base>",
+            strlen(rootdir) + strlen(v_sock) > 115u && lbr == 0 && llr == 0 && lcr == 0 && lacc >= 0);
+      if (lacc >= 0) close(lacc);
+    }
+    if (lsrv >= 0) close(lsrv);
+    if (lcli >= 0) close(lcli);
+    char real_sock[400];
+    snprintf(real_sock, sizeof(real_sock), "%s/bus.sock", deep_b);
+    unlink(real_sock);
+    rmdir(deep_b);
+    rmdir(deep_a);
+
+    /* /proc/1/exe readlinkat returns vexec_path ("/usr/bin/bash"). */
+    char exebuf[64];
+    memset(exebuf, 0, sizeof(exebuf));
+    long a_rl1[6] = { AT_FDCWD, (long)(uintptr_t)"/proc/1/exe", (long)(uintptr_t)exebuf, sizeof(exebuf) - 1u, 0, 0 };
+    long rlen1 = ayana_engine_syscall(&t, 78 /* readlinkat */, a_rl1, 0);
+    check("observation: readlinkat(/proc/1/exe) returns virtual vexec_path",
+          rlen1 > 0 && strcmp(exebuf, "/usr/bin/bash") == 0);
+
+    /* /proc/self/fd getdents64 hides reserved runtime fds (>= reserved_floor). */
+    struct ayana_thread t_fd = t;
+    struct ayana_min_setup_cfg scfg_fd = scfg;
+    scfg_fd.real_nofile_max = 256u; /* reserved_floor = 256 - 64 = 192 (safe under any ulimit -n) */
+    scfg_fd.init_nofile_cur = 128u;
+    scfg_fd.init_nofile_max = 192u;
+    ayana_engine_init(&t_fd, -1);
+    ayana_min_engine_setup(&t_fd, &scfg_fd);
+    int res_fd = 192;
+    int tmp_r = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int dup_res_ok = (tmp_r >= 0 && dup3(tmp_r, res_fd, O_CLOEXEC) == res_fd);
+    if (tmp_r >= 0) close(tmp_r);
+    long a_opfd[6] = { AT_FDCWD, (long)(uintptr_t)"/proc/self/fd", O_RDONLY | O_DIRECTORY, 0, 0, 0 };
+    long pfd_dir = ayana_engine_syscall(&t_fd, 56 /* openat */, a_opfd, 0);
+    int saw_reserved = 0, saw_normal = 0;
+    if (pfd_dir >= 0) {
+      char dbuf[4096];
+      for (;;) {
+        long a_gd[6] = { pfd_dir, (long)(uintptr_t)dbuf, (long)sizeof(dbuf), 0, 0, 0 };
+        long gn = ayana_engine_syscall(&t_fd, 61 /* getdents64 */, a_gd, 0);
+        if (gn <= 0) break;
+        size_t off = 0;
+        while (off + 19u <= (size_t)gn) {
+          uint16_t rl = 0;
+          memcpy(&rl, dbuf + off + 16u, 2u);
+          if (rl < 19u || off + rl > (size_t)gn) break;
+          const char *nm = dbuf + off + 19u;
+          if (nm[0] >= '0' && nm[0] <= '9') {
+            unsigned long fn = strtoul(nm, NULL, 10);
+            if (fn >= 192u) saw_reserved = 1;
+            else saw_normal = 1;
+          }
+          off += rl;
+        }
+      }
+      long a_cpfd[6] = { pfd_dir, 0, 0, 0, 0, 0 };
+      ayana_engine_syscall(&t_fd, 57 /* close */, a_cpfd, 0);
+    }
+    if (dup_res_ok) close(res_fd);
+    check("observation: /proc/self/fd getdents64 hides reserved runtime fds",
+          dup_res_ok && pfd_dir >= 0 && saw_normal && !saw_reserved);
   }
 
   /* Clean up temporary rootfs. */
