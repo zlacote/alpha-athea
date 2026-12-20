@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.flow.first
@@ -537,10 +536,10 @@ class WorkspaceTest {
             defaultSessionName = { "Session $it" },
             dispatcher = StandardTestDispatcher(testScheduler),
             virtualHome = "/root",
-        )
-        advanceUntilIdle()
+        ).also { runCurrent() } // the shell's event collector subscribes
         firstEngines.single().printOutput("\u001B]133;D;0\u0007\u001B]7;/etc/apt\u0007")
-        advanceUntilIdle()
+        runCurrent() // the batch worker takes the output and records the directory
+        advanceTimeBy(200) // the refresh loop publishes it
         ws1.persistTransientState()
         ws1.close()
 
@@ -556,8 +555,7 @@ class WorkspaceTest {
                 restoredDirs.add(initialDir)
                 FakeEngine()
             },
-        )
-        advanceUntilIdle()
+        ).also { runCurrent() }
         assertEquals(listOf("/etc/apt"), restoredDirs)
         ws2.close()
     }
