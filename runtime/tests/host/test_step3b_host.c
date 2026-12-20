@@ -489,6 +489,17 @@ static void test_step3b_anomalies_ab(void) {
   int32_t pg_after = 0;
   long a_gp2[6] = { 0, 0x540fL, (long)(uintptr_t)&pg_after, 0, 0, 0 };
   long a_gpg0[6] = { 0, 0, 0, 0, 0, 0 };
+  uint8_t a64_st[128];
+  memset(a64_st, 0, sizeof(a64_st));
+  struct ayana_xattr_meta nlm;
+  memset(&nlm, 0, sizeof(nlm));
+  nlm.magic = AYANA_XATTR_META_MAGIC;
+  nlm.flags = AYANA_META_F_HAS_NLINK;
+  nlm.nlink = 3u;
+  ayana_stat_patch_aarch64(a64_st, 10515u, 10515u, &nlm, 0);
+  uint32_t patched_nl = 0u;
+  memcpy(&patched_nl, a64_st + 20u, 4u);
+  check("stat_patch: aarch64 nlink offset 20 patched to 3", patched_nl == 3u);
   check("pid_reassign: vpid 1->2 updates pgid/sid and matches TIOCGPGRP",
         ayana_engine_syscall(&tp, 172 /* getpid */, a_gpg0, 0) == 2 &&
         ayana_engine_syscall(&tp, 155 /* getpgid(0) */, a_gpg0, 0) == 2 &&

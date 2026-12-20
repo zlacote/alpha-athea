@@ -5,6 +5,7 @@
  * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
  */
 #include "ayana/ns_user.h"
+#define STATX_NLINK_OFF 16u
 #include "ayana/util.h"
 
 #define E_PERM  1
@@ -22,8 +23,9 @@
 #define S_ISGID_V  0002000u
 
 /* Linux aarch64 struct stat offsets (asm-generic/stat.h). */
-#define STAT64_MODE_OFF 16u
-#define STAT64_UID_OFF  24u
+#define STAT64_MODE_OFF  16u
+#define STAT64_NLINK_OFF 20u
+#define STAT64_UID_OFF   24u
 #define STAT64_GID_OFF  28u
 #define STAT64_RDEV_OFF 32u
 
@@ -482,6 +484,10 @@ void ayana_stat_patch_aarch64(void *stat_buf, uint32_t real_uid, uint32_t real_g
         uint64_t rdev = make_kdev(meta_opt->rdev_major, meta_opt->rdev_minor);
         ayana_memcpy(b + STAT64_RDEV_OFF, &rdev, 8u);
       }
+      if ((meta_opt->flags & AYANA_META_F_HAS_NLINK) && meta_opt->nlink > 0u) {
+        uint32_t nl = meta_opt->nlink;
+        ayana_memcpy(b + STAT64_NLINK_OFF, &nl, 4u);
+      }
     }
   }
   ayana_memcpy(b + STAT64_UID_OFF, &uid, 4u);
@@ -519,6 +525,10 @@ void ayana_statx_patch(void *statx_buf, uint32_t real_uid, uint32_t real_gid,
         uint32_t maj = meta_opt->rdev_major, min = meta_opt->rdev_minor;
         ayana_memcpy(b + STATX_RDEV_MAJ_OFF, &maj, 4u);
         ayana_memcpy(b + STATX_RDEV_MIN_OFF, &min, 4u);
+      }
+      if ((meta_opt->flags & AYANA_META_F_HAS_NLINK) && meta_opt->nlink > 0u) {
+        uint32_t nl = meta_opt->nlink;
+        ayana_memcpy(b + STATX_NLINK_OFF, &nl, 4u);
       }
     }
   }

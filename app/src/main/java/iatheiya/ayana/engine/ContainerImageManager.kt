@@ -259,7 +259,7 @@ internal class ContainerImageManager(private val imagesDir: File) {
         expectedDigest: String,
         target: File,
     ) {
-        if (!expectedDigest.startsWith("sha256:") || expectedDigest.length != 7 + 64) {
+        if (!isValidSha256Digest(expectedDigest)) {
             throw IOException("unsupported or invalid layer digest: $expectedDigest")
         }
         val url = "https://${ref.registry}/v2/${ref.repository}/blobs/$expectedDigest"
@@ -394,15 +394,25 @@ internal class ContainerImageManager(private val imagesDir: File) {
         private const val HTTP_TIMEOUT_MS = 15_000
         private const val MAX_REDIRECTS = 6
 
-        /** Parses `Bearer realm="...",service="...",scope="..."` headers (RFC 6750 / OCI). */
+        fun isValidSha256Digest(digest: String): Boolean {
+            if (!digest.startsWith("sha256:") || digest.length != 71) return false
+            for (i in 7 until 71) {
+                val c = digest[i]
+                if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F') return false
+            }
+            return true
+        }
+
+        /** Parses `Bearer realm="...",service="...",scope="..."` headers (RFC 6750 / RFC 7235). */
         fun parseBearerChallenge(header: String): BearerChallenge? {
             val trimmed = header.trim()
             if (!trimmed.startsWith("Bearer ", ignoreCase = true)) return null
             val body = trimmed.substring(7)
             val attrs = HashMap<String, String>()
-            val regex = Regex("([A-Za-z0-9_-]+)=\"([^\"]*)\"")
+            val regex = Regex("([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|([^,\\s]+))")
             for (m in regex.findAll(body)) {
-                attrs[m.groupValues[1].lowercase()] = m.groupValues[2]
+                val v = m.groupValues[2].ifEmpty { m.groupValues[3] }
+                attrs[m.groupValues[1].lowercase()] = v
             }
             val realm = attrs["realm"]?.takeIf { it.startsWith("https://") } ?: return null
             return BearerChallenge(

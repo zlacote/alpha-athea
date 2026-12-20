@@ -54,6 +54,7 @@ struct ayana_cap_data {
 #define AYANA_META_F_HAS_GID      (1u << 1)
 #define AYANA_META_F_HAS_MODE     (1u << 2)
 #define AYANA_META_F_HAS_RDEV     (1u << 3)
+#define AYANA_META_F_HAS_NLINK (1u << 4)
 
 struct ayana_xattr_meta {
   uint32_t magic;
@@ -63,7 +64,7 @@ struct ayana_xattr_meta {
   uint32_t mode;
   uint32_t rdev_major;
   uint32_t rdev_minor;
-  uint32_t pad;
+  uint32_t nlink;
 };
 
 struct ayana_creds {

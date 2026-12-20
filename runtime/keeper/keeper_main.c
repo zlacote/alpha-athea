@@ -29,13 +29,15 @@ int main(int argc, char **argv) {
       cfg.dns_tcp_port = (uint16_t)atoi(argv[++i]);
     } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
       cfg.root_path = argv[++i];
+    } else if (strcmp(argv[i], "--container-id") == 0 && i + 1 < argc) {
+      cfg.container_id = strtoull(argv[++i], NULL, 0);
     } else {
-      fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT] [--root DIR]\n");
+      fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT] [--root DIR] [--container-id N]\n");
       return 2;
     }
   }
   if (!cfg.lock_path || !cfg.state_path || !cfg.sock_path) {
-    fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT] [--root DIR]\n");
+    fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT] [--root DIR] [--container-id N]\n");
     return 2;
   }
   int rc = ayana_keeper_run(&cfg);

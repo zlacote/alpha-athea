@@ -181,16 +181,21 @@ internal class RootfsInstaller(private val context: Context) {
             }
             if (cleanName.isNotEmpty()) {
                 val leafName = cleanName.substringAfterLast('/')
-                val parentDir = if ('/' in cleanName) File(dest, cleanName.substringBeforeLast('/')) else dest
-                if (leafName == ".wh..wh..opq") {
-                    parentDir.listFiles()?.forEach { child -> deleteTree(child) }
-                    skipBytes(input, size + pad512(size))
-                    continue
-                }
-                if (leafName.startsWith(".wh.")) {
-                    val victimName = leafName.removePrefix(".wh.")
-                    if (victimName.isNotEmpty() && victimName != "." && victimName != "..") {
-                        deleteTree(File(parentDir, victimName))
+                if (leafName == ".wh..wh..opq" || leafName.startsWith(".wh.")) {
+                    val parentDir = if ('/' in cleanName) File(dest, cleanName.substringBeforeLast('/')) else dest
+                    val destCanon = runCatching { dest.canonicalPath }.getOrNull()
+                    val parentCanon = runCatching { parentDir.canonicalPath }.getOrNull()
+                    val safeParent = destCanon != null && parentCanon != null &&
+                        (parentCanon == destCanon || parentCanon.startsWith("$destCanon/"))
+                    if (safeParent) {
+                        if (leafName == ".wh..wh..opq") {
+                            parentDir.listFiles()?.forEach { child -> deleteTree(child) }
+                        } else {
+                            val victimName = leafName.removePrefix(".wh.")
+                            if (victimName.isNotEmpty() && victimName != "." && victimName != "..") {
+                                deleteTree(File(parentDir, victimName))
+                            }
+                        }
                     }
                     skipBytes(input, size + pad512(size))
                     continue

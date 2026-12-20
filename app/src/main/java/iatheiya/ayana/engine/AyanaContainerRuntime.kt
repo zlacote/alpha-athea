@@ -167,11 +167,11 @@ internal class AyanaContainerRuntime(private val context: Context) {
 
     private fun ensureKeeperRunning(keeperBin: File, dns: AndroidDnsProxy.Endpoints) {
         val current = keeperProcess
-        if (current != null && current.isAlive && keeperDnsEndpoints == dns) {
-            if (!isKeeperStateReady()) {
-                AyanaLog.error("runtime", "live keeper state header check failed; keeping active keeper alive")
-            }
+        if (current != null && current.isAlive && keeperDnsEndpoints == dns && isKeeperStateReady()) {
             return
+        }
+        if (current != null && current.isAlive) {
+            AyanaLog.log("runtime", "restarting keeper due to updated state schema or DNS endpoints")
         }
         if (!keeperBin.isFile) {
             AyanaLog.error("runtime", "missing keeper binary: ${keeperBin.absolutePath}")
@@ -194,6 +194,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
             "--dns-udp", dns.udpPort.toString(),
             "--dns-tcp", dns.tcpPort.toString(),
             "--root", installer.rootfsDir.absolutePath,
+            "--container-id", containerIdFor(installer.rootfsDir).toString(),
         )
             .redirectOutput(ProcessBuilder.Redirect.to(devNull))
             .redirectError(ProcessBuilder.Redirect.to(devNull))
@@ -217,6 +218,11 @@ internal class AyanaContainerRuntime(private val context: Context) {
         }
         AyanaLog.error("runtime", "timed out waiting for keeper shared state")
         throw IOException("keeper did not become ready within 3 seconds")
+    }
+
+    private fun containerIdFor(rootDir: File): Long {
+        val h = rootDir.absolutePath.hashCode().toLong() and 0xffffL
+        return if (h == 0L) 1L else h
     }
 
     private companion object {

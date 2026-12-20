@@ -59,8 +59,23 @@ class ContainerImageManagerTest {
         assertNotNull(ghcr)
         assertEquals("https://ghcr.io/token", ghcr!!.realm)
 
+        val unquoted = ContainerImageManager.parseBearerChallenge(
+            "Bearer realm=https://quay.io/v2/auth,service=quay.io,scope=repository:org/app:pull",
+        )
+        assertNotNull(unquoted)
+        assertEquals("https://quay.io/v2/auth", unquoted!!.realm)
+        assertEquals("quay.io", unquoted.service)
+
         assertNull(ContainerImageManager.parseBearerChallenge("Basic realm=\"test\""))
         assertNull(ContainerImageManager.parseBearerChallenge("Bearer realm=\"http://insecure.local/token\""))
+    }
+
+    @Test
+    fun `isValidSha256Digest enforces prefix, length, and hex characters`() {
+        assertTrue(ContainerImageManager.isValidSha256Digest("sha256:" + "0123456789abcdef".repeat(4)))
+        assertFalse(ContainerImageManager.isValidSha256Digest("sha512:" + "a".repeat(64)))
+        assertFalse(ContainerImageManager.isValidSha256Digest("sha256:" + "g".repeat(64)))
+        assertFalse(ContainerImageManager.isValidSha256Digest("sha256:short"))
     }
 
     @Test

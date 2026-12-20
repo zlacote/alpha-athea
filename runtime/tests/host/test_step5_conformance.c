@@ -30,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/socket.h>
@@ -48,6 +49,7 @@
 #include "ayana/ns_uts_time.h"
 #include "ayana/prog_seccomp.h"
 #include "ayana/shared_state.h"
+#include "ayana/keeper_ipc.h"
 #include "ayana/signals.h"
 
 static int g_checks = 0;
@@ -68,7 +70,9 @@ static long linux_raw(long nr, long a0, long a1, long a2, long a3, long a4, long
 
 /* Translate aarch64 syscall numbers used inside engine_min.c to host x86_64
  * syscall numbers so we execute the REAL Linux kernel underneath Ayana! */
+static int g_force_linkat_eacces = 0;
 static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  if (g_force_linkat_eacces && nr == 37) return -EACCES;
   long h = -1;
   switch (nr) {
     case 6:   h = __NR_lsetxattr; break;
@@ -796,6 +800,158 @@ int main(void) {
     if (dup_res_ok) close(res_fd);
     check("observation: /proc/self/fd getdents64 hides reserved runtime fds",
           dup_res_ok && pfd_dir >= 0 && saw_normal && !saw_reserved);
+  }
+
+  /* ------------------------------------------------------------------
+   * 9. Step 7b: End-to-end Hard-Link Store (/.ayana/hl/) with simulated
+   *    Android SELinux EACCES on linkat, real keeper, shared inode I/O,
+   *    lstat nlink=2, readlink=-EINVAL, O_NOFOLLOW open, getdents64
+   *    hiding /.ayana & DT_REG, and unlinkat cleanup (2->1->0).
+   * ------------------------------------------------------------------ */
+  {
+    char hl_lock[320], hl_state[320], hl_sock[108];
+    snprintf(hl_lock, sizeof(hl_lock), "%s/tmp/hlk.lock", rootdir);
+    snprintf(hl_state, sizeof(hl_state), "%s/tmp/hlk.state", rootdir);
+    snprintf(hl_sock, sizeof(hl_sock), "/tmp/ayana-hl5-%d.sock", (int)getpid());
+    unlink(hl_sock);
+    pid_t kp = fork();
+    if (kp == 0) {
+      execl("./build/bin/ayana-keeper", "ayana-keeper",
+            "--lock", hl_lock, "--state", hl_state, "--sock", hl_sock,
+            "--root", rootdir, "--container-id", "7", (char *)NULL);
+      _exit(127);
+    }
+    struct ayana_keeper_conn hkc;
+    ayana_keeper_conn_init(&hkc);
+    struct ayana_keeper_syscalls hknrs = { 198, 203, 206, 207, 57 };
+    int conn_ok = 0;
+    for (int w = 0; w < 60; w++) {
+      if (ayana_keeper_conn_connect(&hkc, hl_sock, (uint32_t)strlen(hl_sock),
+                                    aarch64_to_host_gate, &hknrs) == 0) {
+        conn_ok = 1;
+        break;
+      }
+      usleep(25000);
+    }
+    t.keeper_conn = conn_ok ? &hkc : NULL;
+
+    long a_cr[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", O_CREAT | O_RDWR | O_TRUNC, 0644, 0, 0 };
+    long fd1 = ayana_engine_syscall(&t, 56, a_cr, 0);
+    if (fd1 >= 0) {
+      ssize_t w = write((int)fd1, "orig", 4);
+      (void)w;
+      close((int)fd1);
+    }
+    g_force_linkat_eacces = 1;
+    long a_lnk[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", 0, 0 };
+    long lr_hl = ayana_engine_syscall(&t, 37 /* linkat */, a_lnk, 0);
+    g_force_linkat_eacces = 0;
+
+    uint8_t sx1[256], sx2[256];
+    memset(sx1, 0, sizeof(sx1));
+    memset(sx2, 0, sizeof(sx2));
+    long a_s1[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", AT_SYMLINK_NOFOLLOW, 0x7ff, (long)(uintptr_t)sx1, 0 };
+    long a_s2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", AT_SYMLINK_NOFOLLOW, 0x7ff, (long)(uintptr_t)sx2, 0 };
+    long sr1 = ayana_engine_syscall(&t, 291 /* statx */, a_s1, 0);
+    long sr2 = ayana_engine_syscall(&t, 291 /* statx */, a_s2, 0);
+    uint16_t mode1 = 0, mode2 = 0;
+    uint32_t nl1 = 0, nl2 = 0;
+    uint64_t ino1 = 0, ino2 = 0;
+    memcpy(&nl1, sx1 + 16, 4); memcpy(&mode1, sx1 + 28, 2); memcpy(&ino1, sx1 + 64, 8);
+    memcpy(&nl2, sx2 + 16, 4); memcpy(&mode2, sx2 + 28, 2); memcpy(&ino2, sx2 + 64, 8);
+
+    char rlb[64];
+    long a_rlh[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", (long)(uintptr_t)rlb, sizeof(rlb), 0, 0 };
+    long rlh = ayana_engine_syscall(&t, 78 /* readlinkat */, a_rlh, 0);
+
+    long a_o2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", O_RDWR | O_NOFOLLOW, 0, 0, 0 };
+    long fd2 = ayana_engine_syscall(&t, 56, a_o2, 0);
+    if (fd2 >= 0) {
+      ssize_t w = write((int)fd2, "SHRD", 4);
+      (void)w;
+      close((int)fd2);
+    }
+    char rdata[8] = {0};
+    long a_o1[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", O_RDONLY | O_NOFOLLOW, 0, 0, 0 };
+    long fd1r = ayana_engine_syscall(&t, 56, a_o1, 0);
+    if (fd1r >= 0) {
+      ssize_t rr = read((int)fd1r, rdata, 4);
+      (void)rr;
+      close((int)fd1r);
+    }
+
+    int saw_ayana_root = 0, hl1_dt_reg = 0;
+    long a_oroot[6] = { AT_FDCWD, (long)(uintptr_t)"/", O_RDONLY | O_DIRECTORY, 0, 0, 0 };
+    long rdfd = ayana_engine_syscall(&t, 56, a_oroot, 0);
+    if (rdfd >= 0) {
+      char dbuf[4096];
+      for (;;) {
+        long a_gd[6] = { rdfd, (long)(uintptr_t)dbuf, sizeof(dbuf), 0, 0, 0 };
+        long gn = ayana_engine_syscall(&t, 61, a_gd, 0);
+        if (gn <= 0) break;
+        size_t off = 0;
+        while (off + 19u <= (size_t)gn) {
+          uint16_t rl = 0;
+          memcpy(&rl, dbuf + off + 16u, 2u);
+          if (rl < 19u || off + rl > (size_t)gn) break;
+          if (strcmp(dbuf + off + 19u, ".ayana") == 0) saw_ayana_root = 1;
+          off += rl;
+        }
+      }
+      long a_cr2[6] = { rdfd, 0, 0, 0, 0, 0 };
+      ayana_engine_syscall(&t, 57, a_cr2, 0);
+    }
+    long a_otmp[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp", O_RDONLY | O_DIRECTORY, 0, 0, 0 };
+    long tdfd = ayana_engine_syscall(&t, 56, a_otmp, 0);
+    if (tdfd >= 0) {
+      char dbuf[4096];
+      for (;;) {
+        long a_gd[6] = { tdfd, (long)(uintptr_t)dbuf, sizeof(dbuf), 0, 0, 0 };
+        long gn = ayana_engine_syscall(&t, 61, a_gd, 0);
+        if (gn <= 0) break;
+        size_t off = 0;
+        while (off + 19u <= (size_t)gn) {
+          uint16_t rl = 0;
+          memcpy(&rl, dbuf + off + 16u, 2u);
+          if (rl < 19u || off + rl > (size_t)gn) break;
+          if (strcmp(dbuf + off + 19u, "hl1") == 0 && (uint8_t)dbuf[off + 18u] == 8u) hl1_dt_reg = 1;
+          off += rl;
+        }
+      }
+      long a_ct2[6] = { tdfd, 0, 0, 0, 0, 0 };
+      ayana_engine_syscall(&t, 57, a_ct2, 0);
+    }
+
+    long a_u1[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl1", 0, 0, 0, 0 };
+    long u1r = ayana_engine_syscall(&t, 35 /* unlinkat */, a_u1, 0);
+    uint8_t sx2a[256];
+    memset(sx2a, 0, sizeof(sx2a));
+    long a_s2a[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", AT_SYMLINK_NOFOLLOW, 0x7ff, (long)(uintptr_t)sx2a, 0 };
+    long s2ar = ayana_engine_syscall(&t, 291 /* statx */, a_s2a, 0);
+    uint32_t nl2_after = 0;
+    memcpy(&nl2_after, sx2a + 16, 4);
+    long a_u2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", 0, 0, 0, 0 };
+    long u2r = ayana_engine_syscall(&t, 35, a_u2, 0);
+
+    check("hl_store_e2e: shared inode, lstat nlink 2->1, readlink EINVAL, O_NOFOLLOW, getdents DT_REG & hide .ayana",
+          conn_ok && lr_hl == 0 && sr1 == 0 && sr2 == 0 &&
+          S_ISREG(mode1) && S_ISREG(mode2) &&
+          ino1 == ino2 && nl1 == 2u && nl2 == 2u &&
+          rlh == -EINVAL && fd2 >= 0 && fd1r >= 0 && memcmp(rdata, "SHRD", 4) == 0 &&
+          !saw_ayana_root && hl1_dt_reg &&
+          u1r == 0 && s2ar == 0 && nl2_after == 1u && u2r == 0);
+
+    t.keeper_conn = NULL;
+    ayana_keeper_conn_close(&hkc, aarch64_to_host_gate, 57);
+    if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+    unlink(hl_sock);
+    unlink(hl_lock);
+    unlink(hl_state);
+    char d_hl[320], d_ay[300];
+    snprintf(d_hl, sizeof(d_hl), "%s/.ayana/hl", rootdir);
+    snprintf(d_ay, sizeof(d_ay), "%s/.ayana", rootdir);
+    rmdir(d_hl);
+    rmdir(d_ay);
   }
 
   /* Clean up temporary rootfs. */

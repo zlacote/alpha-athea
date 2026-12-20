@@ -64,22 +64,28 @@ static long host_gate(long nr, long a0, long a1, long a2, long a3, long a4, long
   return (r == -1) ? -errno : r;
 }
 
-static pid_t spawn_keeper(const char *bin, const char *lock_p, const char *state_p,
-                          const char *sock_p, int nonblock) {
+static pid_t spawn_keeper_ex(const char *kbin, const char *lock_p, const char *state_p,
+                             const char *sock_p, int nonblock, const char *root_p) {
   pid_t p = fork();
   if (p == 0) {
-    const char *argv[9];
-    int k = 0;
-    argv[k++] = bin;
-    argv[k++] = "--lock";  argv[k++] = lock_p;
-    argv[k++] = "--state"; argv[k++] = state_p;
-    argv[k++] = "--sock";  argv[k++] = sock_p;
-    if (nonblock) argv[k++] = "--nonblock";
-    argv[k] = NULL;
-    execv(bin, (char *const *)argv);
+    if (nonblock) {
+      execl(kbin, "ayana-keeper", "--lock", lock_p, "--state", state_p,
+            "--sock", sock_p, "--nonblock", (char *)NULL);
+    } else if (root_p) {
+      execl(kbin, "ayana-keeper", "--lock", lock_p, "--state", state_p,
+            "--sock", sock_p, "--root", root_p, "--container-id", "42", (char *)NULL);
+    } else {
+      execl(kbin, "ayana-keeper", "--lock", lock_p, "--state", state_p,
+            "--sock", sock_p, (char *)NULL);
+    }
     _exit(127);
   }
   return p;
+}
+
+static pid_t spawn_keeper(const char *kbin, const char *lock_p, const char *state_p,
+                          const char *sock_p, int nonblock) {
+  return spawn_keeper_ex(kbin, lock_p, state_p, sock_p, nonblock, NULL);
 }
 
 static int connect_with_retry(struct ayana_keeper_conn *c, const char *sock_abs, uint32_t slen,
@@ -124,7 +130,7 @@ int main(void) {
   };
 
   /* 1. Start active keeper #1 and verify nonblock contender fails immediately. */
-  pid_t k1 = spawn_keeper(kbin, lock_p, state_p, sock_arg, 0);
+  pid_t k1 = spawn_keeper_ex(kbin, lock_p, state_p, sock_arg, 0, tmpdir);
   check("keeper: spawn k1", k1 > 0);
 
   struct ayana_keeper_conn kc;
@@ -165,7 +171,7 @@ int main(void) {
   check("shstate: self visible as vpid 1",
         ayana_shstate_find_proc_by_vpid(&view, 1u, &sp) == 1 && sp.pid_real == (uint32_t)getpid());
 
-  pid_t k2 = spawn_keeper(kbin, lock_p, state_p, sock_arg, 0);
+  pid_t k2 = spawn_keeper_ex(kbin, lock_p, state_p, sock_arg, 0, tmpdir);
   check("keeper: spawn standby k2", k2 > 0);
   struct timespec nap50 = { 0, 50000000 };
   nanosleep(&nap50, NULL);
@@ -417,6 +423,70 @@ int main(void) {
   }
   check("observation: keeper serves /proc/{limits,stat,mountinfo,maps,filesystems,version,pid_max} & /sys/cpu/online",
         obs_ok);
+
+  /* 9. Step 7b: Keeper hard-link store (atomic RENAME_EXCHANGE, nlink 2->3->2->1->0). */
+  char hl_a[256], hl_b[256], hl_c[256];
+  snprintf(hl_a, sizeof(hl_a), "%s/hl_a.txt", tmpdir);
+  snprintf(hl_b, sizeof(hl_b), "%s/hl_b.txt", tmpdir);
+  snprintf(hl_c, sizeof(hl_c), "%s/hl_c.txt", tmpdir);
+  int hfd = open(hl_a, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (hfd >= 0) { ssize_t w = write(hfd, "hello-hl", 8); (void)w; close(hfd); }
+
+  char hl_pay[600];
+  size_t la = strlen(hl_a), lb = strlen(hl_b), lc = strlen(hl_c);
+  memcpy(hl_pay, hl_a, la + 1u);
+  memcpy(hl_pay + la + 1u, hl_b, lb + 1u);
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_HL_LINK;
+  req.pid_real = (uint32_t)getpid();
+  req.arg0 = la;
+  req.arg1 = lb;
+  long hr1 = ayana_keeper_conn_rpc_io(&kc, &req, hl_pay, (uint32_t)(la + lb + 2u), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t nl1 = rep.val0;
+
+  char hl_tgt[128] = {0};
+  ssize_t tlen = readlink(hl_a, hl_tgt, sizeof(hl_tgt) - 1u);
+  if (tlen > 0) hl_tgt[tlen] = '\0';
+
+  memcpy(hl_pay, hl_b, lb + 1u);
+  memcpy(hl_pay + lb + 1u, hl_c, lc + 1u);
+  req.arg0 = lb;
+  req.arg1 = lc;
+  long hr2 = ayana_keeper_conn_rpc_io(&kc, &req, hl_pay, (uint32_t)(lb + lc + 2u), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t nl2 = rep.val0;
+
+  char store_real[384];
+  snprintf(store_real, sizeof(store_real), "%s%s", tmpdir, hl_tgt);
+  struct stat st_store;
+  int store_exists_before = (tlen > 11 && strncmp(hl_tgt, "/.ayana/hl/", 11) == 0 &&
+                             lstat(store_real, &st_store) == 0 && S_ISREG(st_store.st_mode));
+  unlink(hl_a);
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_HL_UNLINK;
+  long hu1 = ayana_keeper_conn_rpc_io(&kc, &req, hl_tgt, (uint32_t)(strlen(hl_tgt) + 1u), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t nlu1 = rep.val0;
+  unlink(hl_b);
+  long hu2 = ayana_keeper_conn_rpc_io(&kc, &req, hl_tgt, (uint32_t)(strlen(hl_tgt) + 1u), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t nlu2 = rep.val0;
+  unlink(hl_c);
+  long hu3 = ayana_keeper_conn_rpc_io(&kc, &req, hl_tgt, (uint32_t)(strlen(hl_tgt) + 1u), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t nlu3 = rep.val0;
+  int store_gone_after = (lstat(store_real, &st_store) != 0 && errno == ENOENT);
+  check("hl_store: RENAME_EXCHANGE promotion, nlink 2->3->2->1->0, backing file removed",
+        hr1 == 0 && nl1 == 2u && hr2 == 0 && nl2 == 3u && store_exists_before &&
+        hu1 == 0 && nlu1 == 2u && hu2 == 0 && nlu2 == 1u && hu3 == 0 && nlu3 == 0u &&
+        store_gone_after);
+
+  char hl_dir[300], ay_dir[280];
+  snprintf(hl_dir, sizeof(hl_dir), "%s/.ayana/hl", tmpdir);
+  snprintf(ay_dir, sizeof(ay_dir), "%s/.ayana", tmpdir);
+  rmdir(hl_dir);
+  rmdir(ay_dir);
 
   /* Clean shutdown of keeper #2. */
   ayana_keeper_conn_close(&kc, host_gate, __NR_close);
