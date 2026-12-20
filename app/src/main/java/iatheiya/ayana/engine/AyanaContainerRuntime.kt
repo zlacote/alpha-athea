@@ -6,6 +6,7 @@ import android.os.Process
 import android.system.Os
 import iatheiya.ayana.util.AyanaLog
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +47,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
     val health: StateFlow<BridgeHealth> get() = monitors.health
 
     @Volatile private var keeperProcess: java.lang.Process? = null
+    @Volatile private var keeperDnsEndpoints: AndroidDnsProxy.Endpoints? = null
     @Volatile private var cachedCensus: String? = null
 
     @Synchronized
@@ -90,6 +92,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
         dnsProxy.stop()
         val kp = keeperProcess
         keeperProcess = null
+        keeperDnsEndpoints = null
         if (kp != null) {
             runCatching { kp.destroy() }
         }
@@ -137,19 +140,40 @@ internal class AyanaContainerRuntime(private val context: Context) {
         return measured
     }
 
+    private fun isKeeperStateReady(): Boolean {
+        if (!stateFile.isFile || stateFile.length() < MIN_STATE_BYTES) return false
+        val hdr = ByteArray(12)
+        val n = runCatching {
+            FileInputStream(stateFile).use { it.read(hdr) }
+        }.getOrDefault(-1)
+        if (n < 12) return false
+        val magic = (hdr[0].toInt() and 0xff) or
+            ((hdr[1].toInt() and 0xff) shl 8) or
+            ((hdr[2].toInt() and 0xff) shl 16) or
+            ((hdr[3].toInt() and 0xff) shl 24)
+        val tableCount = (hdr[8].toInt() and 0xff) or
+            ((hdr[9].toInt() and 0xff) shl 8) or
+            ((hdr[10].toInt() and 0xff) shl 16) or
+            ((hdr[11].toInt() and 0xff) shl 24)
+        return magic == SHSTATE_MAGIC && tableCount >= 5
+    }
+
     private fun ensureKeeperRunning(keeperBin: File, dns: AndroidDnsProxy.Endpoints) {
         val current = keeperProcess
-        if (current != null && current.isAlive && stateFile.length() > 0L) return
+        if (current != null && current.isAlive && keeperDnsEndpoints == dns && isKeeperStateReady()) {
+            return
+        }
         if (!keeperBin.isFile) {
             AyanaLog.error("runtime", "missing keeper binary: ${keeperBin.absolutePath}")
             return
         }
-        if (current != null && !current.isAlive) {
+        if (current != null) {
+            runCatching { current.destroy() }
+            runCatching { current.waitFor(1, TimeUnit.SECONDS) }
             keeperProcess = null
+            keeperDnsEndpoints = null
         }
-        if (keeperProcess == null) {
-            stateFile.delete()
-        }
+        stateFile.delete()
         val devNull = File("/dev/null")
         val proc = ProcessBuilder(
             keeperBin.absolutePath,
@@ -164,15 +188,17 @@ internal class AyanaContainerRuntime(private val context: Context) {
             .redirectError(ProcessBuilder.Redirect.to(devNull))
             .start()
         keeperProcess = proc
+        keeperDnsEndpoints = dns
 
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
         while (System.nanoTime() < deadline) {
             if (!proc.isAlive) {
                 AyanaLog.error("runtime", "keeper exited prematurely with code ${proc.exitValue()}")
                 keeperProcess = null
+                keeperDnsEndpoints = null
                 return
             }
-            if (stateFile.length() > 0L) {
+            if (isKeeperStateReady()) {
                 AyanaLog.log("runtime", "keeper ready on $keeperSock (dns ${dns.bindIp}:53 -> udp=${dns.udpPort}/tcp=${dns.tcpPort})")
                 return
             }
@@ -183,5 +209,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
 
     private companion object {
         const val DEFAULT_HOSTNAME = "ayana"
+        const val MIN_STATE_BYTES = 81920L
+        const val SHSTATE_MAGIC = 0x41595353 // "AYSS"
     }
 }

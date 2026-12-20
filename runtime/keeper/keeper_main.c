@@ -28,12 +28,12 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "--dns-tcp") == 0 && i + 1 < argc) {
       cfg.dns_tcp_port = (uint16_t)atoi(argv[++i]);
     } else {
-      fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock]\n");
+      fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT]\n");
       return 2;
     }
   }
   if (!cfg.lock_path || !cfg.state_path || !cfg.sock_path) {
-    fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock]\n");
+    fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT]\n");
     return 2;
   }
   int rc = ayana_keeper_run(&cfg);

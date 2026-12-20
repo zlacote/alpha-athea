@@ -116,6 +116,8 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
     case 211: h = __NR_sendmsg; break;
     case 212: h = __NR_recvmsg; break;
     case 222: h = __NR_mmap; break;
+    case 243: h = __NR_recvmmsg; break;
+    case 269: h = __NR_sendmmsg; break;
     case 291: h = __NR_statx; break;
     case 436: h = __NR_close_range; break;
     case 437: h = __NR_openat2; break;
@@ -631,6 +633,35 @@ int main(void) {
       check("port_remap: sendmsg/recvmsg translate virtual port 53 bidirectionally",
             msent == 4 && mgot == 4 && memcmp(rbuf, "MSGQ", 4) == 0 &&
             mrgot == 4 && memcmp(cbuf, "MSGA", 4) == 0 && ntohs(rfrom.sin_port) == 53u);
+
+      /* sendmmsg/recvmmsg round-trip with virtual port 53! */
+      struct iovec msiov = { (void *)"MMGQ", 4 };
+      struct mmsghdr smm;
+      memset(&smm, 0, sizeof(smm));
+      smm.msg_hdr.msg_name = &dst_v;
+      smm.msg_hdr.msg_namelen = sizeof(dst_v);
+      smm.msg_hdr.msg_iov = &msiov;
+      smm.msg_hdr.msg_iovlen = 1;
+      long a_smm[6] = { cli, (long)(uintptr_t)&smm, 1, 0, 0, 0 };
+      long mm_sent = ayana_engine_syscall(&t, 269, a_smm, 0);
+      memset(rbuf, 0, sizeof(rbuf));
+      cflen = sizeof(cli_from);
+      ssize_t mm_got = (mm_sent == 1) ? recvfrom(srv, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&cli_from, &cflen) : -1;
+      ssize_t mm_s2 = (mm_got == 4) ? sendto(srv, "MMGA", 4, 0, (struct sockaddr *)&cli_from, cflen) : -1;
+      memset(cbuf, 0, sizeof(cbuf));
+      memset(&rfrom, 0, sizeof(rfrom));
+      struct iovec mriov = { cbuf, sizeof(cbuf) };
+      struct mmsghdr rmm;
+      memset(&rmm, 0, sizeof(rmm));
+      rmm.msg_hdr.msg_name = &rfrom;
+      rmm.msg_hdr.msg_namelen = sizeof(rfrom);
+      rmm.msg_hdr.msg_iov = &mriov;
+      rmm.msg_hdr.msg_iovlen = 1;
+      long a_rmm[6] = { cli, (long)(uintptr_t)&rmm, 1, 0, 0, 0 };
+      long mm_rgot = (mm_s2 == 4) ? ayana_engine_syscall(&t, 243, a_rmm, 0) : -1;
+      check("port_remap: sendmmsg/recvmmsg translate virtual port 53 bidirectionally",
+            mm_sent == 1 && smm.msg_len == 4 && mm_got == 4 && memcmp(rbuf, "MMGQ", 4) == 0 &&
+            mm_rgot == 1 && rmm.msg_len == 4 && memcmp(cbuf, "MMGA", 4) == 0 && ntohs(rfrom.sin_port) == 53u);
 
       long a_con[6] = { cli, (long)(uintptr_t)&dst_v, sizeof(dst_v), 0, 0, 0 };
       struct sockaddr_in peer;

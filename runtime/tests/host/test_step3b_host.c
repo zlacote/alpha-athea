@@ -482,6 +482,18 @@ static void test_step3b_anomalies_ab(void) {
         ayana_engine_syscall(&tp, 289, a_z, 0) == -ENOSYS &&
         ayana_engine_syscall(&tp, 451, a_z, 0) == -ENOSYS);
   tp.platform_blocked = NULL;
+
+  /* Regression: when keeper reassigns vpid 1 -> 2 for a second session,
+   * pgid_virt and sid_virt MUST follow so bash's getpgrp() == tcgetpgrp()! */
+  ayana_min_update_pid_virt(&tp, 2u);
+  int32_t pg_after = 0;
+  long a_gp2[6] = { 0, 0x540fL, (long)(uintptr_t)&pg_after, 0, 0, 0 };
+  long a_gpg0[6] = { 0, 0, 0, 0, 0, 0 };
+  check("pid_reassign: vpid 1->2 updates pgid/sid and matches TIOCGPGRP",
+        ayana_engine_syscall(&tp, 172 /* getpid */, a_gpg0, 0) == 2 &&
+        ayana_engine_syscall(&tp, 155 /* getpgid(0) */, a_gpg0, 0) == 2 &&
+        ayana_engine_syscall(&tp, 156 /* getsid(0) */, a_gpg0, 0) == 2 &&
+        ayana_engine_syscall(&tp, 29, a_gp2, 0) == 0 && pg_after == 2);
 }
 
 int main(void) {

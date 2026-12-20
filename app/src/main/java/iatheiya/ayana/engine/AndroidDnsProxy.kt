@@ -17,6 +17,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -24,10 +25,13 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Listens on [PREFERRED_DNS_IP] (127.0.0.35, falling back to 127.0.0.1 if
  * unavailable) on ephemeral high UDP and TCP ports, which the keeper publishes
- * at virtual port 53 in AYANA_TBL_PORTS. Every wire query is forwarded verbatim
- * through Android's [DnsResolver.rawQuery] on the active network, so container
- * processes transparently follow Private DNS (DoT/DoH), VPNs, and network
- * switches without ever rewriting /etc/resolv.conf.
+ * at virtual port 53 in AYANA_TBL_PORTS.
+ *
+ * Standard queries are parsed and forwarded through Android's
+ * [DnsResolver.rawQuery] (domain, qclass, qtype) overload on the default active
+ * network so Private DNS (DoT/DoH), VPNs, and network switches work cleanly
+ * without rejecting glibc's EDNS0/AD flags; raw wire rawQuery and active-network
+ * UDP forwarding act as fallbacks.
  */
 internal class AndroidDnsProxy(private val context: Context) {
 
@@ -38,6 +42,8 @@ internal class AndroidDnsProxy(private val context: Context) {
     )
 
     private val running = AtomicBoolean(false)
+    private val loggedSuccess = AtomicBoolean(false)
+    private val loggedErrors = AtomicInteger(0)
     private var udpSocket: DatagramSocket? = null
     private var tcpSocket: ServerSocket? = null
     private var workers: ExecutorService? = null
@@ -168,14 +174,75 @@ internal class AndroidDnsProxy(private val context: Context) {
             return DnsPacketHelper.buildServFail(query)
         }
         val pool = workers ?: return DnsPacketHelper.buildServFail(query)
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val net = runCatching { cm?.activeNetwork }.getOrNull()
+
+        // 1. Primary path: parsed (domain, qclass, qtype) via Android DnsResolver.rawQuery.
+        val q = DnsPacketHelper.parseQuestion(query)
+        if (q != null) {
+            val ans = queryByName(pool, query, q)
+            if (ans != null) {
+                if (loggedSuccess.compareAndSet(false, true)) {
+                    AyanaLog.log("dns", "resolved ${q.name} type=${q.qtype} (${ans.size} bytes) via DnsResolver")
+                }
+                return ans
+            }
+        }
+
+        // 2. Fallback: raw wire query through Android DnsResolver.
+        val wireAns = queryByWire(pool, query)
+        if (wireAns != null) return wireAns
+
+        // 3. Emergency fallback: direct UDP to active network DNS servers or public resolvers.
+        val udpAns = forwardUdpFallback(query)
+        if (udpAns != null) return udpAns
+
+        return DnsPacketHelper.buildServFail(query)
+    }
+
+    private fun queryByName(
+        pool: ExecutorService,
+        query: ByteArray,
+        q: DnsPacketHelper.Question,
+    ): ByteArray? {
         val latch = CountDownLatch(1)
         val answerRef = AtomicReference<ByteArray?>(null)
-
         try {
             DnsResolver.getInstance().rawQuery(
-                net,
+                null,
+                q.name,
+                q.qclass,
+                q.qtype,
+                DnsResolver.FLAG_EMPTY,
+                pool,
+                null,
+                object : DnsResolver.Callback<ByteArray> {
+                    override fun onAnswer(answer: ByteArray, rcode: Int) {
+                        answerRef.set(DnsPacketHelper.patchTransactionId(query, answer))
+                        latch.countDown()
+                    }
+
+                    override fun onError(error: DnsResolver.DnsException) {
+                        if (loggedErrors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                            AyanaLog.error("dns", "rawQuery(${q.name}, type=${q.qtype}) error", error)
+                        }
+                        latch.countDown()
+                    }
+                },
+            )
+            latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            if (loggedErrors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                AyanaLog.error("dns", "rawQuery(${q.name}) threw", e)
+            }
+        }
+        return answerRef.get()
+    }
+
+    private fun queryByWire(pool: ExecutorService, query: ByteArray): ByteArray? {
+        val latch = CountDownLatch(1)
+        val answerRef = AtomicReference<ByteArray?>(null)
+        try {
+            DnsResolver.getInstance().rawQuery(
+                null,
                 query,
                 DnsResolver.FLAG_EMPTY,
                 pool,
@@ -192,10 +259,42 @@ internal class AndroidDnsProxy(private val context: Context) {
                 },
             )
             latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
-            AyanaLog.error("dns", "DnsResolver.rawQuery failed", e)
+        } catch (_: Exception) {
         }
-        return answerRef.get() ?: DnsPacketHelper.buildServFail(query)
+        return answerRef.get()
+    }
+
+    private fun forwardUdpFallback(query: ByteArray): ByteArray? {
+        val upstreams = ArrayList<InetAddress>(4)
+        runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            val lp = cm?.getLinkProperties(cm.activeNetwork)
+            if (lp != null) {
+                for (a in lp.dnsServers) {
+                    upstreams.add(a)
+                    if (upstreams.size >= 2) break
+                }
+            }
+        }
+        runCatching { upstreams.add(InetAddress.getByName("8.8.8.8")) }
+        runCatching { upstreams.add(InetAddress.getByName("1.1.1.1")) }
+
+        val buf = ByteArray(MAX_UDP_QUERY)
+        for (server in upstreams) {
+            try {
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = FALLBACK_UDP_TIMEOUT_MS
+                    sock.send(DatagramPacket(query, query.size, server, 53))
+                    val reply = DatagramPacket(buf, buf.size)
+                    sock.receive(reply)
+                    if (reply.length >= DnsPacketHelper.MIN_HEADER_BYTES) {
+                        return DnsPacketHelper.patchTransactionId(query, buf.copyOf(reply.length))
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     private companion object {
@@ -204,5 +303,7 @@ internal class AndroidDnsProxy(private val context: Context) {
         const val MAX_UDP_QUERY = 4096
         const val MAX_TCP_QUERY = 65535
         const val QUERY_TIMEOUT_MS = 5000L
+        const val FALLBACK_UDP_TIMEOUT_MS = 2500
+        const val MAX_LOGGED_ERRORS = 8
     }
 }

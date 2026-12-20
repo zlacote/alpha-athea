@@ -1132,6 +1132,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     seed_dns_proxy_ports(k, cfg);
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
+    __atomic_store_n(&hdr->magic, 0u, __ATOMIC_RELAXED);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_PROCS, sizeof(struct ayana_sh_proc),
                                       AYANA_KEEPER_MAX_PROCS, OFF_PROCS_0, OFF_PROCS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_MOUNTS, sizeof(struct ayana_sh_mount),
@@ -1147,6 +1148,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     publish_vfds_table(k);
     publish_ports_table(k);
     seed_dns_proxy_ports(k, cfg);
+    __atomic_store_n(&hdr->magic, AYANA_SHSTATE_MAGIC, __ATOMIC_RELEASE);
   }
   return 0;
 }

@@ -96,19 +96,22 @@ int ayana_shstate_read_cell(const struct ayana_shstate_view *v,
     uint64_t base_off = dir->offset[active];
 
     if (index >= cnt) {
-      uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
       if (seq1 == seq2) return 0;
       continue;
     }
 
     uint64_t cell_off = base_off + (uint64_t)index * (uint64_t)expected_cell_size;
     if (cell_off < base_off || cell_off + expected_cell_size > v->mapped_size) {
-      uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
       if (seq1 == seq2) return -E_NOMEM;
       continue;
     }
 
     ayana_memcpy(out_buf, v->base + cell_off, expected_cell_size);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) return 1;
   }
@@ -144,6 +147,7 @@ static int find_proc_scan(const struct ayana_shstate_view *v,
       }
     }
 
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) return found;
   }
@@ -191,6 +195,7 @@ int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t vir
         if (p.virt_port == virt_port) { found = 1; break; }
       }
     }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) return found;
   }
@@ -216,6 +221,7 @@ int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t rea
         if (p.real_port == real_port) { found = 1; break; }
       }
     }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) return found;
   }
@@ -255,6 +261,7 @@ int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
         }
       }
     }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) {
       uint16_t chosen = exact ? exact : wild;
@@ -295,6 +302,7 @@ int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
         }
       }
     }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
     if (seq1 == seq2) {
       if (found != 0u) {
