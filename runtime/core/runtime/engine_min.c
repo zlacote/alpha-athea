@@ -138,7 +138,16 @@
 #define NR_MREMAP         216
 #define NR_EXECVE         221
 #define NR_MMAP           222
+#define NR_SOCKET         198
+#define NR_BIND           200
+#define NR_ACCEPT         202
+#define NR_CONNECT        203
+#define NR_GETSOCKNAME    204
+#define NR_GETPEERNAME    205
+#define NR_SENDTO         206
+#define NR_RECVFROM       207
 #define NR_GETSOCKOPT     209
+#define NR_ACCEPT4        242
 #define NR_SENDMSG        211
 #define NR_RECVMSG        212
 #define NR_MPROTECT       226
@@ -410,7 +419,8 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   /* PID namespace state (3.3). */
   ayana_pid_init(&ctx->pid_ns, t->pid_real, t->pid_virt,
                  scfg->ppid_virt, scfg->pgid_virt, scfg->sid_virt);
-  if (ctx->pid_ns.is_translated) {
+  if (ctx->pid_ns.is_translated || ctx->pid_ns.ppid_virt == 1u ||
+      ctx->pid_ns.pgid_virt == 1u || ctx->pid_ns.sid_virt == 1u) {
     t->cond_flags |= AYANA_COND_PID_TRANS;
   }
 
@@ -525,6 +535,13 @@ void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *u
 long ayana_engine_restore(struct ayana_thread *t, int reader_fd) {
   (void)t; (void)reader_fd;
   return -E_NOSYS;
+}
+
+static inline int is_platform_blocked(const struct ayana_thread *t, long nr) {
+  return (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR &&
+          t->platform_blocked && ayana_mask_test(t->platform_blocked, (uint32_t)nr))
+             ? 1
+             : 0;
 }
 
 static inline struct ayana_arena *thread_arena(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
@@ -2089,6 +2106,8 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     r = handle_path_meta_ops(t, ctx, nr, p0, ss0, args);
   } else if (nr == NR_NEWFSTATAT || nr == NR_STATX) {
     r = handle_stat_path(t, ctx, nr, p0, ss0, args);
+  } else if (is_platform_blocked(t, nr)) {
+    r = -E_NOSYS;
   } else {
     r = t->ops->gate(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
     if (nr == NR_LINKAT && (r == -E_ACCES || r == -E_PERM)) {
@@ -2261,15 +2280,279 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
   return r;
 }
 
+struct ayana_user_msghdr {
+  void    *msg_name;
+  uint32_t msg_namelen;
+  uint32_t pad0;
+  void    *msg_iov;
+  uint64_t msg_iovlen;
+  void    *msg_control;
+  uint64_t msg_controllen;
+  int32_t  msg_flags;
+  uint32_t pad1;
+};
+
+static inline uint16_t read_be16(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline void write_be16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)((v >> 8) & 0xffu);
+  p[1] = (uint8_t)(v & 0xffu);
+}
+
+static int parse_inet_sockaddr(const uint8_t *sa, uint32_t len,
+                               int *out_is_v6, uint16_t *out_port,
+                               uint8_t out_addr[16], int *out_wildcard) {
+  if (len < 16u) return 0;
+  uint16_t fam = 0u;
+  ayana_memcpy(&fam, sa, 2u);
+  ayana_memset(out_addr, 0, 16u);
+  if (fam == 2u /* AF_INET */) {
+    *out_is_v6 = 0;
+    *out_port = read_be16(sa + 2u);
+    ayana_memcpy(out_addr, sa + 4u, 4u);
+    *out_wildcard = (out_addr[0] == 0u && out_addr[1] == 0u &&
+                     out_addr[2] == 0u && out_addr[3] == 0u) ? 1 : 0;
+    return 1;
+  }
+  if (fam == 10u /* AF_INET6 */ && len >= 28u) {
+    *out_is_v6 = 1;
+    *out_port = read_be16(sa + 2u);
+    ayana_memcpy(out_addr, sa + 8u, 16u);
+    int all_zero = 1;
+    for (int i = 0; i < 16; i++) if (out_addr[i] != 0u) { all_zero = 0; break; }
+    *out_wildcard = all_zero;
+    return 1;
+  }
+  return 0;
+}
+
+static uint32_t query_socket_proto(struct ayana_thread *t, long fd) {
+  int32_t stype = 0;
+  uint32_t slen = (uint32_t)sizeof(stype);
+  if (t->ops->gate(NR_GETSOCKOPT, fd, 1 /* SOL_SOCKET */, 3 /* SO_TYPE */,
+                   (long)(uintptr_t)&stype, (long)(uintptr_t)&slen, 0) != 0) {
+    return 0u;
+  }
+  if (stype == 1 /* SOCK_STREAM */) return AYANA_PORT_PROTO_TCP;
+  if (stype == 2 /* SOCK_DGRAM */) return AYANA_PORT_PROTO_UDP;
+  return 0u;
+}
+
+static void register_port_with_keeper(struct ayana_thread *t, uint32_t proto,
+                                      int is_v6, int wildcard,
+                                      uint16_t virt_port, uint16_t real_port,
+                                      const uint8_t addr[16]) {
+  if (!t->keeper_conn) return;
+  struct ayana_keeper_conn *kc = (struct ayana_keeper_conn *)t->keeper_conn;
+  if (kc->fd < 0) return;
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  uint32_t flags = (is_v6 ? AYANA_PORT_F_IPV6 : 0u) | (wildcard ? AYANA_PORT_F_WILDCARD : 0u);
+  req.op = AYANA_KOP_PORT_BIND;
+  req.pid_real = t->pid_real;
+  req.tid_real = t->tid_real;
+  req.pid_virt = t->pid_virt;
+  req.arg0 = (uint64_t)(proto & 0xffu) |
+             ((uint64_t)(flags & 0xffu) << 8) |
+             ((uint64_t)virt_port << 16) |
+             ((uint64_t)real_port << 32);
+  ayana_memcpy(&req.arg1, addr, 8u);
+  ayana_memcpy(&req.arg2, addr + 8u, 8u);
+  req.arg3 = 1ULL;
+  struct ayana_keeper_syscalls knrs = {
+      NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE
+  };
+  (void)ayana_keeper_conn_rpc(kc, &req, &rep, t->ops->gate, &knrs);
+}
+
+static void maybe_reverse_user_sockaddr_len(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                                            long fd, void *user_sa, uint32_t ulen) {
+  if (!user_sa || ulen < 16u || !ayana_shstate_ports_nonempty(&ctx->shstate)) return;
+  uint32_t clen = (ulen > 32u) ? 32u : ulen;
+  uint8_t sa[32];
+  if (t->ops->copy_from_user(sa, user_sa, clen) < 0) return;
+  int is_v6 = 0, wild = 0;
+  uint16_t rport = 0u;
+  uint8_t addr[16];
+  if (!parse_inet_sockaddr(sa, clen, &is_v6, &rport, addr, &wild) || rport == 0u) return;
+  if (!ayana_shstate_port_has_real(&ctx->shstate, rport)) return;
+  uint32_t proto = query_socket_proto(t, fd);
+  if (proto == 0u) return;
+  uint16_t vport = 0u;
+  if (ayana_shstate_port_r2v(&ctx->shstate, 1u, proto, is_v6, rport, &vport) && vport != rport) {
+    uint8_t be[2];
+    write_be16(be, vport);
+    t->ops->copy_to_user((uint8_t *)user_sa + 2u, be, 2u);
+  }
+}
+
+static void maybe_reverse_user_sockaddr(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                                        long fd, void *user_sa, uint32_t *user_len_ptr) {
+  if (!user_sa || !user_len_ptr || !ayana_shstate_ports_nonempty(&ctx->shstate)) return;
+  uint32_t ulen = 0u;
+  if (t->ops->copy_from_user(&ulen, user_len_ptr, sizeof(ulen)) < 0 || ulen < 16u) return;
+  maybe_reverse_user_sockaddr_len(t, ctx, fd, user_sa, ulen);
+}
+
+/* Container-wide port table translation (execution-model 3.5):
+ * remaps platform-refused bind() ports (<1024) onto high ports and translates
+ * both outbound (connect/sendto/sendmsg) and inbound (getsockname/getpeername/
+ * recvfrom/recvmsg/accept/accept4) addresses transparently. */
+static __attribute__((noinline))
+long handle_socket_port_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                            long nr, const long args[6], int *handled) {
+  *handled = 0;
+  long fd = (long)(int32_t)args[0];
+  if (ayana_fd_is_reserved(&ctx->fd_policy, fd)) {
+    *handled = 1;
+    return -E_BADF;
+  }
+
+  if (nr == NR_BIND) {
+    *handled = 1;
+    long r = t->ops->gate(NR_BIND, fd, args[1], args[2], 0, 0, 0);
+    if (r != -E_ACCES || !ctx->shstate.base || args[1] == 0L) return r;
+    uint32_t alen = (uint32_t)args[2];
+    if (alen < 16u || alen > 32u) return r;
+    uint8_t sa[32];
+    if (t->ops->copy_from_user(sa, (const void *)(uintptr_t)args[1], alen) < 0) return r;
+    int is_v6 = 0, wild = 0;
+    uint16_t vport = 0u;
+    uint8_t addr[16];
+    if (!parse_inet_sockaddr(sa, alen, &is_v6, &vport, addr, &wild) || vport == 0u) return r;
+    uint32_t proto = query_socket_proto(t, fd);
+    if (proto == 0u) return r;
+    write_be16(sa + 2u, 0u);
+    long r2 = t->ops->gate(NR_BIND, fd, (long)(uintptr_t)sa, (long)alen, 0, 0, 0);
+    if (r2 < 0) return r;
+    uint8_t got_sa[32];
+    uint32_t got_len = sizeof(got_sa);
+    if (t->ops->gate(NR_GETSOCKNAME, fd, (long)(uintptr_t)got_sa, (long)(uintptr_t)&got_len, 0, 0, 0) == 0) {
+      int g_v6 = 0, g_wild = 0;
+      uint16_t rport = 0u;
+      uint8_t g_addr[16];
+      if (parse_inet_sockaddr(got_sa, got_len, &g_v6, &rport, g_addr, &g_wild) && rport != 0u) {
+        register_port_with_keeper(t, proto, is_v6, wild, vport, rport, addr);
+      }
+    }
+    return 0;
+  }
+
+  if (nr == NR_CONNECT || nr == NR_SENDTO) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate)) return 0;
+    long sa_ptr = (nr == NR_CONNECT) ? args[1] : args[4];
+    uint32_t alen = (uint32_t)((nr == NR_CONNECT) ? args[2] : args[5]);
+    if (sa_ptr == 0L || alen < 16u || alen > 32u) return 0;
+    uint8_t sa[32];
+    if (t->ops->copy_from_user(sa, (const void *)(uintptr_t)sa_ptr, alen) < 0) return 0;
+    int is_v6 = 0, wild = 0;
+    uint16_t vport = 0u;
+    uint8_t addr[16];
+    if (!parse_inet_sockaddr(sa, alen, &is_v6, &vport, addr, &wild) || vport == 0u) return 0;
+    if (!ayana_shstate_port_has_virt(&ctx->shstate, vport)) return 0;
+    uint32_t proto = query_socket_proto(t, fd);
+    uint16_t rport = 0u;
+    if (proto != 0u && ayana_shstate_port_v2r(&ctx->shstate, 1u, proto, is_v6, addr, vport, &rport) &&
+        rport != vport) {
+      *handled = 1;
+      write_be16(sa + 2u, rport);
+      if (nr == NR_CONNECT) {
+        return t->ops->gate(NR_CONNECT, fd, (long)(uintptr_t)sa, (long)alen, 0, 0, 0);
+      }
+      return t->ops->gate(NR_SENDTO, fd, args[1], args[2], args[3],
+                          (long)(uintptr_t)sa, (long)alen);
+    }
+    return 0;
+  }
+
+  if (nr == NR_SENDMSG) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate) || args[1] == 0L) return 0;
+    struct ayana_user_msghdr mh;
+    if (t->ops->copy_from_user(&mh, (const void *)(uintptr_t)args[1], sizeof(mh)) < 0) return 0;
+    if (!mh.msg_name || mh.msg_namelen < 16u || mh.msg_namelen > 32u) return 0;
+    uint8_t sa[32];
+    if (t->ops->copy_from_user(sa, mh.msg_name, mh.msg_namelen) < 0) return 0;
+    int is_v6 = 0, wild = 0;
+    uint16_t vport = 0u;
+    uint8_t addr[16];
+    if (!parse_inet_sockaddr(sa, mh.msg_namelen, &is_v6, &vport, addr, &wild) || vport == 0u) return 0;
+    if (!ayana_shstate_port_has_virt(&ctx->shstate, vport)) return 0;
+    uint32_t proto = query_socket_proto(t, fd);
+    uint16_t rport = 0u;
+    if (proto != 0u && ayana_shstate_port_v2r(&ctx->shstate, 1u, proto, is_v6, addr, vport, &rport) &&
+        rport != vport) {
+      *handled = 1;
+      write_be16(sa + 2u, rport);
+      mh.msg_name = sa;
+      return t->ops->gate(NR_SENDMSG, fd, (long)(uintptr_t)&mh, args[2], 0, 0, 0);
+    }
+    return 0;
+  }
+
+  if (nr == NR_RECVMSG) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate) || args[1] == 0L) return 0;
+    *handled = 1;
+    long r = t->ops->gate(NR_RECVMSG, fd, args[1], args[2], 0, 0, 0);
+    if (r >= 0) {
+      struct ayana_user_msghdr mh;
+      if (t->ops->copy_from_user(&mh, (const void *)(uintptr_t)args[1], sizeof(mh)) == 0 &&
+          mh.msg_name && mh.msg_namelen >= 16u) {
+        maybe_reverse_user_sockaddr_len(t, ctx, fd, mh.msg_name, mh.msg_namelen);
+      }
+    }
+    return r;
+  }
+
+  if (nr == NR_GETSOCKNAME || nr == NR_GETPEERNAME) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate)) return 0;
+    *handled = 1;
+    long r = t->ops->gate(nr, fd, args[1], args[2], 0, 0, 0);
+    if (r == 0) {
+      maybe_reverse_user_sockaddr(t, ctx, fd, (void *)(uintptr_t)args[1],
+                                  (uint32_t *)(uintptr_t)args[2]);
+    }
+    return r;
+  }
+
+  if (nr == NR_RECVFROM) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate) || args[4] == 0L || args[5] == 0L) return 0;
+    *handled = 1;
+    long r = t->ops->gate(NR_RECVFROM, fd, args[1], args[2], args[3], args[4], args[5]);
+    if (r >= 0) {
+      maybe_reverse_user_sockaddr(t, ctx, fd, (void *)(uintptr_t)args[4],
+                                  (uint32_t *)(uintptr_t)args[5]);
+    }
+    return r;
+  }
+
+  if (nr == NR_ACCEPT || nr == NR_ACCEPT4) {
+    if (!ayana_shstate_ports_nonempty(&ctx->shstate)) return 0;
+    *handled = 1;
+    long nfd = t->ops->gate(nr, fd, args[1], args[2], (nr == NR_ACCEPT4) ? args[3] : 0, 0, 0);
+    if (nfd >= 0) {
+      if (ayana_fd_check_new(&ctx->fd_policy, nfd) < 0) {
+        t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
+        return -E_MFILE;
+      }
+      if (args[1] != 0L && args[2] != 0L) {
+        maybe_reverse_user_sockaddr(t, ctx, nfd, (void *)(uintptr_t)args[1],
+                                    (uint32_t *)(uintptr_t)args[2]);
+      }
+    }
+    return nfd;
+  }
+
+  return 0;
+}
+
 long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigned long site) {
   (void)site;
   if (!t || !t->ops || !t->ops->gate) return -E_NOSYS;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
-
-  if (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR &&
-      t->platform_blocked && ayana_mask_test(t->platform_blocked, (uint32_t)nr)) {
-    return -E_NOSYS;
-  }
 
   const struct ayana_syscall_desc *d =
       (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR && ayana_syscalls_aarch64[nr].valid)
@@ -2473,10 +2756,24 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
+  /* Container-wide port table translation (bind/connect/sendto/sendmsg/
+   * getsockname/getpeername/recvfrom/recvmsg/accept/accept4, section 3.5). */
+  if (ctx && (nr == NR_BIND || nr == NR_CONNECT || nr == NR_SENDTO ||
+              nr == NR_SENDMSG || nr == NR_RECVMSG ||
+              nr == NR_GETSOCKNAME || nr == NR_GETPEERNAME || nr == NR_RECVFROM ||
+              nr == NR_ACCEPT || nr == NR_ACCEPT4)) {
+    int sh = 0;
+    long sr = handle_socket_port_ops(t, ctx, nr, args, &sh);
+    if (sh) return sr;
+  }
+
   /* Table-driven path translation for all remaining path syscalls. */
   if (ctx && d && (d->path_arg[0] >= 0 || d->path_arg[1] >= 0)) {
     return handle_path_syscall(t, ctx, nr, d, args);
   }
+
+  /* Never forward an unemulated platform-killed syscall to the Android kernel. */
+  if (is_platform_blocked(t, nr)) return -E_NOSYS;
 
   long r = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
 

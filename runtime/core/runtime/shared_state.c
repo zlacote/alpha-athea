@@ -162,6 +162,151 @@ int ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
   return find_proc_scan(v, pid_real, 1, out_proc);
 }
 
+
+int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v) {
+  if (!v || !v->base) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
+  uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+  return (__atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE) > 0u) ? 1 : 0;
+}
+
+int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port) {
+  if (!v || !v->base || virt_port == 0u) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
+  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
+  for (uint32_t attempt = 0; attempt < 16u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    int found = 0;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_port p;
+        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
+        if (p.virt_port == virt_port) { found = 1; break; }
+      }
+    }
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) return found;
+  }
+  return 0;
+}
+
+int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t real_port) {
+  if (!v || !v->base || real_port == 0u) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
+  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
+  for (uint32_t attempt = 0; attempt < 16u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    int found = 0;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_port p;
+        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
+        if (p.real_port == real_port) { found = 1; break; }
+      }
+    }
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) return found;
+  }
+  return 0;
+}
+
+int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           uint32_t proto, int is_ipv6, const uint8_t *addr,
+                           uint16_t virt_port, uint16_t *out_real_port) {
+  if (!v || !v->base || !addr || virt_port == 0u) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
+  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
+  size_t alen = is_ipv6 ? 16u : 4u;
+
+  for (uint32_t attempt = 0; attempt < 32u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    uint16_t exact = 0u;
+    uint16_t wild = 0u;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_port p;
+        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
+        if (p.ns_net != ns_net || p.proto != proto || p.virt_port != virt_port) continue;
+        int row_v6 = (p.flags & AYANA_PORT_F_IPV6) ? 1 : 0;
+        if (row_v6 == is_ipv6 && (p.flags & AYANA_PORT_F_WILDCARD) == 0u &&
+            ayana_memcmp(p.addr, addr, alen) == 0) {
+          exact = p.real_port;
+          break;
+        }
+        if ((p.flags & AYANA_PORT_F_WILDCARD) != 0u && (row_v6 == is_ipv6 || row_v6 == 1)) {
+          wild = p.real_port;
+        }
+      }
+    }
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) {
+      uint16_t chosen = exact ? exact : wild;
+      if (chosen != 0u) {
+        if (out_real_port) *out_real_port = chosen;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           uint32_t proto, int is_ipv6, uint16_t real_port,
+                           uint16_t *out_virt_port) {
+  if (!v || !v->base || real_port == 0u) return 0;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
+  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
+
+  for (uint32_t attempt = 0; attempt < 32u; attempt++) {
+    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
+    uint64_t base_off = dir->offset[active];
+    uint16_t found = 0u;
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+      for (uint32_t i = 0; i < cnt; i++) {
+        struct ayana_sh_port p;
+        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
+        if (p.ns_net != ns_net || p.proto != proto || p.real_port != real_port) continue;
+        int row_v6 = (p.flags & AYANA_PORT_F_IPV6) ? 1 : 0;
+        if (row_v6 == is_ipv6 || ((p.flags & AYANA_PORT_F_WILDCARD) != 0u && row_v6 == 1)) {
+          found = p.virt_port;
+          break;
+        }
+      }
+    }
+    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == seq2) {
+      if (found != 0u) {
+        if (out_virt_port) *out_virt_port = found;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
 void ayana_shstate_writer_init(struct ayana_shstate_header *hdr,
                                uint64_t container_id,
                                uint64_t total_size) {

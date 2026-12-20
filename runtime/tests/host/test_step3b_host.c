@@ -454,6 +454,34 @@ static void test_step3b_anomalies_ab(void) {
   check("ioctl: TIOCSPGRP translates virt 1 -> real 4200, rejects unknown with -EPERM",
         ayana_engine_syscall(&tp, 29, a_sp, 0) == 0 && g_last_ioctl_spgrp == 4200 &&
         ayana_engine_syscall(&tp, 29, a_bp, 0) == -EPERM);
+
+  /* Regression: Android census marks setgroups(159)/setresgid(149)/setuid(146)/sethostname(161)
+   * as platform-killed, yet our userspace emulators MUST still run instead of returning -ENOSYS,
+   * while unemulated platform-blocked syscalls (pkey_alloc=289, cachestat=451) still return -ENOSYS! */
+  struct ayana_syscall_mask pb;
+  ayana_mask_zero(&pb);
+  ayana_mask_set(&pb, 159u);
+  ayana_mask_set(&pb, 149u);
+  ayana_mask_set(&pb, 146u);
+  ayana_mask_set(&pb, 161u);
+  ayana_mask_set(&pb, 289u);
+  ayana_mask_set(&pb, 451u);
+  tp.platform_blocked = &pb;
+  uint32_t g_list[1] = { 65534u };
+  long a_sg[6]  = { 1, (long)(uintptr_t)g_list, 0, 0, 0, 0 };
+  long a_rg[6]  = { -1, 65534, -1, 0, 0, 0 };
+  long a_rg0[6] = { -1, 0, -1, 0, 0, 0 };
+  long a_sh[6]  = { (long)(uintptr_t)"apt-ok", 6, 0, 0, 0, 0 };
+  long a_z[6]   = { 0, 0, 0, 0, 0, 0 };
+  check("census+emu: setgroups/setresgid/sethostname succeed even when in platform_blocked",
+        ayana_engine_syscall(&tp, 159, a_sg, 0) == 0 &&
+        ayana_engine_syscall(&tp, 149, a_rg, 0) == 0 &&
+        ayana_engine_syscall(&tp, 149, a_rg0, 0) == 0 &&
+        ayana_engine_syscall(&tp, 161, a_sh, 0) == 0);
+  check("census+emu: unemulated platform_blocked 289 & 451 still return -ENOSYS",
+        ayana_engine_syscall(&tp, 289, a_z, 0) == -ENOSYS &&
+        ayana_engine_syscall(&tp, 451, a_z, 0) == -ENOSYS);
+  tp.platform_blocked = NULL;
 }
 
 int main(void) {

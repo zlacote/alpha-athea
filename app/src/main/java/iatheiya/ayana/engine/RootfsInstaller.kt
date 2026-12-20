@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets
 
 /**
  * Extracts the bundled Debian rootfs archive from assets into private app
- * storage on first launch and keeps shell integration files up to date.
+ * storage on first launch and keeps shell/bridge integration files up to date.
  *
  * Symlinks are preserved verbatim (unprefixed) because libayanart.so resolves
  * them strictly inside the container root via openat2(RESOLVE_IN_ROOT).
@@ -51,6 +51,12 @@ internal class RootfsInstaller(private val context: Context) {
             ensureStandardDirs()
         }
         syncBashrc()
+        syncAptSpaceHook()
+    }
+
+    fun writeResolvConf(nameserverIp: String) {
+        val content = "# Managed by Ayana (Android DnsResolver proxy)\nnameserver $nameserverIp\n"
+        writeTextAtomic(File(rootfsDir, "etc/resolv.conf"), content)
     }
 
     private fun ensureStandardDirs() {
@@ -58,6 +64,8 @@ internal class RootfsInstaller(private val context: Context) {
             File(rootfsDir, "root"),
             attachmentsDir,
             File(rootfsDir, "etc/ayana"),
+            File(rootfsDir, "etc/apt/apt.conf.d"),
+            File(rootfsDir, "usr/local/libexec"),
             File(rootfsDir, "tmp"),
             File(rootfsDir, "var/lib/apt/lists/partial"),
             File(rootfsDir, "var/cache/apt/archives/partial"),
@@ -71,13 +79,41 @@ internal class RootfsInstaller(private val context: Context) {
     private fun syncBashrc() {
         val bytes = context.assets.open(BASHRC_ASSET).use { it.readBytes() }
         val target = File(rootfsDir, "etc/ayana/bashrc")
+        writeBytesIfChanged(target, bytes, 0x1a4) // 0644
+    }
+
+    /**
+     * Installs an apt pre-invoke storage guard (execution-model section 6)
+     * without modifying any Debian package file.
+     */
+    private fun syncAptSpaceHook() {
+        val hookScript = (
+            "#!/bin/sh\n" +
+                "avail_kb=\$(df -Pk / 2>/dev/null | awk 'NR==2 {print \$4}')\n" +
+                "if [ -n \"\$avail_kb\" ] && [ \"\$avail_kb\" -lt 65536 ]; then\n" +
+                "  echo \"Ayana: low storage (\${avail_kb} KB free); free space before installing packages.\" >&2\n" +
+                "  exit 1\n" +
+                "fi\n" +
+                "exit 0\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        val scriptFile = File(rootfsDir, "usr/local/libexec/ayana-space-check")
+        writeBytesIfChanged(scriptFile, hookScript, 0x1ed) // 0755
+
+        val conf = "DPkg::Pre-Invoke { \"/usr/local/libexec/ayana-space-check\"; };\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        val confFile = File(rootfsDir, "etc/apt/apt.conf.d/99ayana-space")
+        writeBytesIfChanged(confFile, conf, 0x1a4) // 0644
+    }
+
+    private fun writeBytesIfChanged(target: File, bytes: ByteArray, mode: Int) {
         target.parentFile?.mkdirs()
         if (!target.exists() || !target.readBytes().contentEquals(bytes)) {
-            val tmp = File(target.parentFile, ".bashrc.tmp")
+            val tmp = File(target.parentFile, ".${target.name}.tmp")
             tmp.writeBytes(bytes)
-            runCatching { Os.chmod(tmp.path, 0x1a4) } // 0644
+            runCatching { Os.chmod(tmp.path, mode) }
             if (!tmp.renameTo(target)) {
                 target.writeBytes(bytes)
+                runCatching { Os.chmod(target.path, mode) }
                 tmp.delete()
             }
         }
@@ -175,7 +211,6 @@ internal class RootfsInstaller(private val context: Context) {
                     runCatching { Os.chmod(target.path, (mode and 0x1ff) or 0x180) } // | 0600
                 }
                 else -> {
-                    // Device nodes and FIFOs are skipped in unprivileged app storage.
                     skipBytes(input, size + pad512(size))
                 }
             }

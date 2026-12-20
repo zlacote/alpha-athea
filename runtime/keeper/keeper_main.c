@@ -21,6 +21,12 @@ int main(int argc, char **argv) {
       cfg.sock_path = argv[++i];
     } else if (strcmp(argv[i], "--nonblock") == 0) {
       cfg.nonblock_lock = 1;
+    } else if (strcmp(argv[i], "--dns-ip") == 0 && i + 1 < argc) {
+      cfg.dns_ip = argv[++i];
+    } else if (strcmp(argv[i], "--dns-udp") == 0 && i + 1 < argc) {
+      cfg.dns_udp_port = (uint16_t)atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--dns-tcp") == 0 && i + 1 < argc) {
+      cfg.dns_tcp_port = (uint16_t)atoi(argv[++i]);
     } else {
       fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock]\n");
       return 2;

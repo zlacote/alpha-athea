@@ -17,9 +17,10 @@
 
 #include <stdint.h>
 
-#define AYANA_KEEPER_STATE_SIZE  65536u
+#define AYANA_KEEPER_STATE_SIZE  81920u
 #define AYANA_KEEPER_MAX_PROCS   128u
 #define AYANA_KEEPER_MAX_VFDS    64u
+#define AYANA_KEEPER_MAX_PORTS   64u
 #define AYANA_KEEPER_MAX_CLIENTS 128u
 #define AYANA_KEEPER_MAX_WAITERS 32u
 
@@ -29,6 +30,9 @@ struct ayana_keeper_cfg {
   const char *sock_path;
   uint64_t    container_id;
   int         nonblock_lock;
+  const char *dns_ip;
+  uint16_t    dns_udp_port;
+  uint16_t    dns_tcp_port;
 };
 
 int ayana_keeper_run(const struct ayana_keeper_cfg *cfg);

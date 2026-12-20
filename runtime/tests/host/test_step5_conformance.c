@@ -31,6 +31,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include "ayana/abi.h"
 #include "ayana/alloc.h"
@@ -43,6 +46,7 @@
 #include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/prog_seccomp.h"
+#include "ayana/shared_state.h"
 #include "ayana/signals.h"
 
 static int g_checks = 0;
@@ -101,6 +105,16 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
     case 172: h = __NR_getpid; break;
     case 178: h = __NR_gettid; break;
     case 215: h = __NR_munmap; break;
+    case 198: h = __NR_socket; break;
+    case 200: h = __NR_bind; break;
+    case 203: h = __NR_connect; break;
+    case 204: h = __NR_getsockname; break;
+    case 205: h = __NR_getpeername; break;
+    case 206: h = __NR_sendto; break;
+    case 207: h = __NR_recvfrom; break;
+    case 209: h = __NR_getsockopt; break;
+    case 211: h = __NR_sendmsg; break;
+    case 212: h = __NR_recvmsg; break;
     case 222: h = __NR_mmap; break;
     case 291: h = __NR_statx; break;
     case 436: h = __NR_close_range; break;
@@ -523,6 +537,116 @@ int main(void) {
           ayana_engine_syscall(&t, 129, a_k1, 0) == -ESRCH &&
           ayana_engine_syscall(&t, 129, a_kf, 0) == -ESRCH &&
           ayana_engine_syscall(&t, 130, a_tk, 0) == -ESRCH);
+  }
+
+  /* 7. Live loopback UDP port-remap test (127.0.0.35:53 -> ephemeral port):
+   *    verifies sendto/recvfrom + sendmsg/recvmsg + connect/getpeername! */
+  {
+    int srv = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in saddr;
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sin_family = AF_INET;
+    saddr.sin_addr.s_addr = htonl(0x7f000023u); /* 127.0.0.35 */
+    saddr.sin_port = 0;
+    socklen_t slen = sizeof(saddr);
+    int b_ok = (srv >= 0 && bind(srv, (struct sockaddr *)&saddr, sizeof(saddr)) == 0 &&
+                getsockname(srv, (struct sockaddr *)&saddr, &slen) == 0);
+    uint16_t real_udp_port = b_ok ? ntohs(saddr.sin_port) : 0u;
+    check("port_remap: bind real loopback UDP server on 127.0.0.35", b_ok && real_udp_port > 0u);
+
+    int shfd = (int)syscall(__NR_memfd_create, "ayana-port-conf", 0);
+    uint64_t shsz = 16384u;
+    int ftok = (shfd >= 0 && ftruncate(shfd, (off_t)shsz) == 0);
+    uint8_t *shrw = ftok ? (uint8_t *)mmap(NULL, shsz, PROT_READ | PROT_WRITE, MAP_SHARED, shfd, 0) : MAP_FAILED;
+    if (shrw != MAP_FAILED) {
+      struct ayana_shstate_header *shh = (struct ayana_shstate_header *)shrw;
+      ayana_shstate_writer_init(shh, 1ULL, shsz);
+      ayana_shstate_writer_config_table(shh, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port), 16u, 4096u, 8192u);
+      uint32_t drf = 0u;
+      struct ayana_sh_port *prow = (struct ayana_sh_port *)ayana_shstate_writer_begin_draft(
+          shrw, shsz, AYANA_TBL_PORTS, &drf);
+      memset(prow, 0, sizeof(*prow));
+      prow->ns_net = 1u;
+      prow->proto = AYANA_PORT_PROTO_UDP;
+      prow->flags = AYANA_PORT_F_SYSTEM;
+      prow->virt_port = 53u;
+      prow->real_port = real_udp_port;
+      prow->addr[0] = 127u; prow->addr[1] = 0u; prow->addr[2] = 0u; prow->addr[3] = 35u;
+      ayana_shstate_writer_commit_draft(shh, AYANA_TBL_PORTS, drf, 1u);
+      check("port_remap: attach shstate to engine", ayana_min_attach_shstate(&t, shfd, shsz) == 0);
+
+      int cli = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      struct sockaddr_in dst_v;
+      memset(&dst_v, 0, sizeof(dst_v));
+      dst_v.sin_family = AF_INET;
+      dst_v.sin_addr.s_addr = htonl(0x7f000023u);
+      dst_v.sin_port = htons(53u);
+      const char *ping = "DNSQ";
+      long a_st[6] = { cli, (long)(uintptr_t)ping, 4, 0, (long)(uintptr_t)&dst_v, sizeof(dst_v) };
+      long sent = ayana_engine_syscall(&t, 206, a_st, 0);
+
+      char rbuf[16] = {0};
+      struct sockaddr_in cli_from;
+      socklen_t cflen = sizeof(cli_from);
+      ssize_t got = (sent == 4) ? recvfrom(srv, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&cli_from, &cflen) : -1;
+      check("port_remap: sendto 127.0.0.35:53 delivered to real ephemeral port",
+            sent == 4 && got == 4 && memcmp(rbuf, "DNSQ", 4) == 0);
+
+      const char *pong = "DNSA";
+      ssize_t s2 = (got == 4) ? sendto(srv, pong, 4, 0, (struct sockaddr *)&cli_from, cflen) : -1;
+      char cbuf[16] = {0};
+      struct sockaddr_in rfrom;
+      memset(&rfrom, 0, sizeof(rfrom));
+      uint32_t rflen = sizeof(rfrom);
+      long a_rf[6] = { cli, (long)(uintptr_t)cbuf, sizeof(cbuf), 0, (long)(uintptr_t)&rfrom, (long)(uintptr_t)&rflen };
+      long rgot = (s2 == 4) ? ayana_engine_syscall(&t, 207, a_rf, 0) : -1;
+      check("port_remap: recvfrom reverses real port back to virtual port 53",
+            rgot == 4 && memcmp(cbuf, "DNSA", 4) == 0 && ntohs(rfrom.sin_port) == 53u);
+
+      /* sendmsg/recvmsg round-trip with virtual port 53! */
+      struct iovec siov = { (void *)"MSGQ", 4 };
+      struct msghdr smsg;
+      memset(&smsg, 0, sizeof(smsg));
+      smsg.msg_name = &dst_v;
+      smsg.msg_namelen = sizeof(dst_v);
+      smsg.msg_iov = &siov;
+      smsg.msg_iovlen = 1;
+      long a_sm[6] = { cli, (long)(uintptr_t)&smsg, 0, 0, 0, 0 };
+      long msent = ayana_engine_syscall(&t, 211, a_sm, 0);
+      memset(rbuf, 0, sizeof(rbuf));
+      cflen = sizeof(cli_from);
+      ssize_t mgot = (msent == 4) ? recvfrom(srv, rbuf, sizeof(rbuf), 0, (struct sockaddr *)&cli_from, &cflen) : -1;
+      ssize_t ms2 = (mgot == 4) ? sendto(srv, "MSGA", 4, 0, (struct sockaddr *)&cli_from, cflen) : -1;
+      memset(cbuf, 0, sizeof(cbuf));
+      memset(&rfrom, 0, sizeof(rfrom));
+      struct iovec riov = { cbuf, sizeof(cbuf) };
+      struct msghdr rmsg;
+      memset(&rmsg, 0, sizeof(rmsg));
+      rmsg.msg_name = &rfrom;
+      rmsg.msg_namelen = sizeof(rfrom);
+      rmsg.msg_iov = &riov;
+      rmsg.msg_iovlen = 1;
+      long a_rm[6] = { cli, (long)(uintptr_t)&rmsg, 0, 0, 0, 0 };
+      long mrgot = (ms2 == 4) ? ayana_engine_syscall(&t, 212, a_rm, 0) : -1;
+      check("port_remap: sendmsg/recvmsg translate virtual port 53 bidirectionally",
+            msent == 4 && mgot == 4 && memcmp(rbuf, "MSGQ", 4) == 0 &&
+            mrgot == 4 && memcmp(cbuf, "MSGA", 4) == 0 && ntohs(rfrom.sin_port) == 53u);
+
+      long a_con[6] = { cli, (long)(uintptr_t)&dst_v, sizeof(dst_v), 0, 0, 0 };
+      struct sockaddr_in peer;
+      memset(&peer, 0, sizeof(peer));
+      uint32_t plen = sizeof(peer);
+      long a_gp[6] = { cli, (long)(uintptr_t)&peer, (long)(uintptr_t)&plen, 0, 0, 0 };
+      check("port_remap: connect(127.0.0.35:53) + getpeername reports virtual port 53",
+            ayana_engine_syscall(&t, 203, a_con, 0) == 0 &&
+            ayana_engine_syscall(&t, 205, a_gp, 0) == 0 &&
+            ntohs(peer.sin_port) == 53u);
+
+      if (cli >= 0) close(cli);
+      munmap(shrw, shsz);
+    }
+    if (shfd >= 0) close(shfd);
+    if (srv >= 0) close(srv);
   }
 
   /* Clean up temporary rootfs. */

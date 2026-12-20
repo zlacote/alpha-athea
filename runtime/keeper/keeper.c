@@ -24,6 +24,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
 
 #include "ayana/keeper_ipc.h"
 #include "ayana/shared_state.h"
@@ -85,6 +86,8 @@ static long raw_ptrace(long req, pid_t pid, void *addr, void *data) {
 #define OFF_NS_1      40960u
 #define OFF_VFDS_0    45056u
 #define OFF_VFDS_1    55296u
+#define OFF_PORTS_0   65536u
+#define OFF_PORTS_1   69632u
 
 #define EP_KIND_SHIFT 28u
 #define EP_KIND_LISTEN  1u
@@ -163,6 +166,11 @@ struct cleanup_waiter {
   uint32_t wait_pid_real;
 };
 
+struct keeper_port_slot {
+  int                  in_use;
+  struct ayana_sh_port row;
+};
+
 struct keeper_ctx {
   int      lock_fd;
   int      state_fd;
@@ -181,6 +189,7 @@ struct keeper_ctx {
 
   struct keeper_proc_slot procs[AYANA_KEEPER_MAX_PROCS];
   struct keeper_vfd_slot  vfds[AYANA_KEEPER_MAX_VFDS];
+  struct keeper_port_slot ports[AYANA_KEEPER_MAX_PORTS];
   struct cleanup_waiter   waiters[AYANA_KEEPER_MAX_WAITERS];
 };
 
@@ -422,6 +431,88 @@ static void publish_vfds_table(struct keeper_ctx *k) {
   ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_VFDS, drf, cnt);
 }
 
+static void publish_ports_table(struct keeper_ctx *k) {
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_port *dst = (struct ayana_sh_port *)ayana_shstate_writer_begin_draft(
+      k->sh_rw, k->sh_size, AYANA_TBL_PORTS, &drf);
+  if (!dst) return;
+  uint32_t cnt = 0u;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS && cnt < AYANA_KEEPER_MAX_PORTS; i++) {
+    if (!k->ports[i].in_use) continue;
+    dst[cnt++] = k->ports[i].row;
+  }
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_PORTS, drf, cnt);
+}
+
+static int upsert_port_row(struct keeper_ctx *k, const struct ayana_sh_port *row) {
+  if (!row || row->virt_port == 0u || row->real_port == 0u) return -EINVAL;
+  int slot = -1;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+    if (k->ports[i].in_use &&
+        k->ports[i].row.ns_net == row->ns_net &&
+        k->ports[i].row.proto == row->proto &&
+        k->ports[i].row.virt_port == row->virt_port &&
+        ((k->ports[i].row.flags & (AYANA_PORT_F_IPV6 | AYANA_PORT_F_WILDCARD)) ==
+         (row->flags & (AYANA_PORT_F_IPV6 | AYANA_PORT_F_WILDCARD))) &&
+        memcmp(k->ports[i].row.addr, row->addr, 16u) == 0) {
+      slot = (int)i;
+      break;
+    }
+    if (!k->ports[i].in_use && slot < 0) slot = (int)i;
+  }
+  if (slot < 0) return -ENOMEM;
+  k->ports[slot].in_use = 1;
+  k->ports[slot].row = *row;
+  publish_ports_table(k);
+  return 0;
+}
+
+static void remove_ports_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
+  if (owner_pid == 0u) return;
+  int removed = 0;
+  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+    if (k->ports[i].in_use &&
+        (k->ports[i].row.flags & AYANA_PORT_F_SYSTEM) == 0u &&
+        k->ports[i].row.owner_pid == owner_pid) {
+      k->ports[i].in_use = 0;
+      removed = 1;
+    }
+  }
+  if (removed) publish_ports_table(k);
+}
+
+static void seed_dns_proxy_ports(struct keeper_ctx *k, const struct ayana_keeper_cfg *cfg) {
+  if (!cfg || (cfg->dns_udp_port == 0u && cfg->dns_tcp_port == 0u)) return;
+  const char *ip_str = (cfg->dns_ip && cfg->dns_ip[0] != '\0') ? cfg->dns_ip : "127.0.0.35";
+  uint8_t ip4[4] = { 127, 0, 0, 35 };
+  if (inet_pton(AF_INET, ip_str, ip4) != 1) {
+    ip4[0] = 127; ip4[1] = 0; ip4[2] = 0; ip4[3] = 35;
+  }
+  if (cfg->dns_udp_port != 0u) {
+    struct ayana_sh_port p;
+    memset(&p, 0, sizeof(p));
+    p.ns_net = 1u;
+    p.proto = AYANA_PORT_PROTO_UDP;
+    p.flags = AYANA_PORT_F_SYSTEM;
+    p.virt_port = 53u;
+    p.real_port = cfg->dns_udp_port;
+    memcpy(p.addr, ip4, 4u);
+    upsert_port_row(k, &p);
+  }
+  if (cfg->dns_tcp_port != 0u) {
+    struct ayana_sh_port p;
+    memset(&p, 0, sizeof(p));
+    p.ns_net = 1u;
+    p.proto = AYANA_PORT_PROTO_TCP;
+    p.flags = AYANA_PORT_F_SYSTEM;
+    p.virt_port = 53u;
+    p.real_port = cfg->dns_tcp_port;
+    memcpy(p.addr, ip4, 4u);
+    upsert_port_row(k, &p);
+  }
+}
+
 static void publish_default_mounts(struct keeper_ctx *k) {
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
   uint32_t drf = 0u;
@@ -507,6 +598,7 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
       k->procs[i].flags |= AYANA_SHPROC_F_CLEANED;
     }
     publish_procs_table(k);
+    remove_ports_for_pid(k, pid_real);
     if ((k->procs[i].flags & AYANA_SHPROC_F_CLEANED) != 0u) {
       wake_cleanup_waiters(k, pid_real);
     }
@@ -947,6 +1039,46 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       break;
     }
 
+    case AYANA_KOP_PORT_BIND: {
+      struct ayana_sh_port row;
+      memset(&row, 0, sizeof(row));
+      row.ns_net = (req.arg3 != 0ULL) ? (uint32_t)req.arg3 : 1u;
+      row.proto = (uint32_t)(req.arg0 & 0xffULL);
+      row.flags = (uint32_t)((req.arg0 >> 8) & 0xffULL);
+      row.virt_port = (uint16_t)((req.arg0 >> 16) & 0xffffULL);
+      row.real_port = (uint16_t)((req.arg0 >> 32) & 0xffffULL);
+      row.owner_pid = (row.flags & AYANA_PORT_F_SYSTEM) ? 0u : req.pid_real;
+      memcpy(row.addr, &req.arg1, 8u);
+      memcpy(row.addr + 8, &req.arg2, 8u);
+      rep.status = upsert_port_row(k, &row);
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
+    case AYANA_KOP_PORT_UNBIND: {
+      uint32_t proto = (uint32_t)(req.arg0 & 0xffULL);
+      uint16_t vport = (uint16_t)((req.arg0 >> 16) & 0xffffULL);
+      uint16_t rport = (uint16_t)((req.arg0 >> 32) & 0xffffULL);
+      int removed = 0;
+      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+        if (!k->ports[i].in_use) continue;
+        if (proto != 0u && k->ports[i].row.proto != proto) continue;
+        if ((vport != 0u && k->ports[i].row.virt_port == vport) ||
+            (rport != 0u && k->ports[i].row.real_port == rport)) {
+          if ((k->ports[i].row.flags & AYANA_PORT_F_SYSTEM) == 0u &&
+              (req.pid_real == 0u || k->ports[i].row.owner_pid == req.pid_real)) {
+            k->ports[i].in_use = 0;
+            removed = 1;
+          }
+        }
+      }
+      if (removed) publish_ports_table(k);
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
     default:
       rep.status = -ENOSYS;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -983,6 +1115,21 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
       }
     }
     publish_vfds_table(k);
+    if (hdr->table_count <= AYANA_TBL_PORTS) {
+      ayana_shstate_writer_config_table(hdr, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port),
+                                        AYANA_KEEPER_MAX_PORTS, OFF_PORTS_0, OFF_PORTS_1);
+    } else {
+      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+        struct ayana_sh_port pcell;
+        if (ayana_shstate_read_cell(&view, AYANA_TBL_PORTS, i, &pcell, sizeof(pcell)) <= 0) break;
+        if ((pcell.flags & AYANA_PORT_F_SYSTEM) != 0u || !proc_is_gone_esrch(pcell.owner_pid)) {
+          k->ports[i].in_use = 1;
+          k->ports[i].row = pcell;
+        }
+      }
+    }
+    publish_ports_table(k);
+    seed_dns_proxy_ports(k, cfg);
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_PROCS, sizeof(struct ayana_sh_proc),
@@ -993,9 +1140,13 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
                                       16u, OFF_NS_0, OFF_NS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_VFDS, sizeof(struct ayana_sh_vfd),
                                       AYANA_KEEPER_MAX_VFDS, OFF_VFDS_0, OFF_VFDS_1);
+    ayana_shstate_writer_config_table(hdr, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port),
+                                      AYANA_KEEPER_MAX_PORTS, OFF_PORTS_0, OFF_PORTS_1);
     publish_default_mounts(k);
     publish_procs_table(k);
     publish_vfds_table(k);
+    publish_ports_table(k);
+    seed_dns_proxy_ports(k, cfg);
   }
   return 0;
 }

@@ -326,6 +326,42 @@ int main(void) {
   }
   check("vfd: last close triggers EPOLLHUP release in keeper", released);
 
+  /* 6. Port remap table (AYANA_TBL_PORTS, section 3.5): PORT_BIND + v2r/r2v + wildcard precedence. */
+  uint8_t dns_ip[16] = { 127, 0, 0, 35 };
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_PORT_BIND;
+  req.pid_real = (uint32_t)getpid();
+  req.arg0 = (uint64_t)AYANA_PORT_PROTO_UDP | ((uint64_t)AYANA_PORT_F_SYSTEM << 8) |
+             (53ULL << 16) | (45353ULL << 32);
+  memcpy(&req.arg1, dns_ip, 8u);
+  memcpy(&req.arg2, dns_ip + 8u, 8u);
+  req.arg3 = 1ULL;
+  uint16_t got_rport = 0u, got_vport = 0u;
+  check("ports: PORT_BIND 127.0.0.35:53 -> 45353 + v2r/r2v round-trip",
+        ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0 &&
+        ayana_shstate_ports_nonempty(&view) == 1 &&
+        ayana_shstate_port_v2r(&view, 1u, AYANA_PORT_PROTO_UDP, 0, dns_ip, 53u, &got_rport) == 1 &&
+        got_rport == 45353u &&
+        ayana_shstate_port_r2v(&view, 1u, AYANA_PORT_PROTO_UDP, 0, 45353u, &got_vport) == 1 &&
+        got_vport == 53u);
+
+  uint8_t zero_ip[16] = {0};
+  uint8_t other_ip[16] = { 127, 0, 0, 1 };
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_PORT_BIND;
+  req.pid_real = (uint32_t)getpid();
+  req.arg0 = (uint64_t)AYANA_PORT_PROTO_UDP | ((uint64_t)AYANA_PORT_F_WILDCARD << 8) |
+             (53ULL << 16) | (49999ULL << 32);
+  memcpy(&req.arg1, zero_ip, 8u);
+  req.arg3 = 1ULL;
+  uint16_t r_spec = 0u, r_wild = 0u;
+  check("ports: exact address beats wildcard (127.0.0.35->45353, 127.0.0.1->49999)",
+        ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0 &&
+        ayana_shstate_port_v2r(&view, 1u, AYANA_PORT_PROTO_UDP, 0, dns_ip, 53u, &r_spec) == 1 &&
+        r_spec == 45353u &&
+        ayana_shstate_port_v2r(&view, 1u, AYANA_PORT_PROTO_UDP, 0, other_ip, 53u, &r_wild) == 1 &&
+        r_wild == 49999u);
+
   /* Clean shutdown of keeper #2. */
   ayana_keeper_conn_close(&kc, host_gate, __NR_close);
   ayana_shstate_detach(&view, host_gate, &snrs);

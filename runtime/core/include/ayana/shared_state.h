@@ -24,6 +24,7 @@ enum ayana_shstate_table_id {
   AYANA_TBL_MOUNTS     = 1,
   AYANA_TBL_NAMESPACES = 2,
   AYANA_TBL_VFDS       = 3,
+  AYANA_TBL_PORTS      = 4,
 };
 
 #define AYANA_SHPROC_F_ALIVE      (1u << 0)
@@ -85,6 +86,24 @@ struct ayana_sh_vfd {
   char     path[128];
 };
 
+
+#define AYANA_PORT_PROTO_TCP  1u
+#define AYANA_PORT_PROTO_UDP  2u
+#define AYANA_PORT_F_IPV6     (1u << 0)
+#define AYANA_PORT_F_WILDCARD (1u << 1)
+#define AYANA_PORT_F_SYSTEM   (1u << 2)
+
+struct ayana_sh_port {
+  uint32_t ns_net;
+  uint32_t proto;
+  uint32_t flags;
+  uint32_t owner_pid;
+  uint16_t virt_port;
+  uint16_t real_port;
+  uint32_t pad;
+  uint8_t  addr[16];
+};
+
 struct ayana_shstate_table_dir {
   uint32_t active_idx;
   uint32_t cell_size;
@@ -120,6 +139,7 @@ struct ayana_shstate_syscalls {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ayana_sh_proc) == 64, "sh_proc size");
 _Static_assert(sizeof(struct ayana_sh_vfd) == 152, "sh_vfd size");
+_Static_assert(sizeof(struct ayana_sh_port) == 40, "sh_port size");
 _Static_assert(sizeof(struct ayana_shstate_header) <= 4096, "shstate header fits in 4K");
 #endif
 
@@ -149,6 +169,17 @@ int  ayana_shstate_find_proc_by_vpid(const struct ayana_shstate_view *v,
 int  ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
                                      uint32_t pid_real,
                                      struct ayana_sh_proc *out_proc);
+
+
+int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v);
+int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port);
+int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t real_port);
+int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           uint32_t proto, int is_ipv6, const uint8_t *addr,
+                           uint16_t virt_port, uint16_t *out_real_port);
+int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
+                           uint32_t proto, int is_ipv6, uint16_t real_port,
+                           uint16_t *out_virt_port);
 
 void ayana_shstate_writer_init(struct ayana_shstate_header *hdr,
                                uint64_t container_id,

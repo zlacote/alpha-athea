@@ -8,6 +8,7 @@ import iatheiya.ayana.util.AyanaLog
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.StateFlow
 
 /** Immutable parameters required by a session to spawn libayanart.so. */
 internal data class ContainerLaunchSpec(
@@ -23,15 +24,18 @@ internal data class ContainerLaunchSpec(
 /**
  * Coordinates the native Ayana container infrastructure for the whole app:
  *   1. First-run Debian rootfs extraction ([RootfsInstaller]).
- *   2. Active network DNS synchronization ([NetworkDnsBridge]).
- *   3. Cached per-device platform seccomp census (libayanacensus.so).
- *   4. Single container keeper daemon (libayanakeeper.so) owning shared state,
- *      generated /proc virtual descriptors, and ptrace death cleanup.
+ *   2. Android DNS proxy ([AndroidDnsProxy]) via DnsResolver.rawQuery on
+ *      127.0.0.35:53 (Private DNS & VPN transparent, execution-model 3.5).
+ *   3. Storage & memory-pressure monitors ([AyanaBridgeMonitors]).
+ *   4. Cached per-device platform seccomp census (libayanacensus.so).
+ *   5. Single container keeper daemon (libayanakeeper.so) owning shared state,
+ *      port remap table (AYANA_TBL_PORTS), generated /proc VFDs, and ptrace cleanup.
  */
 internal class AyanaContainerRuntime(private val context: Context) {
 
     val installer = RootfsInstaller(context)
-    private val dnsBridge = NetworkDnsBridge(context, installer.rootfsDir)
+    private val dnsProxy = AndroidDnsProxy(context)
+    private val monitors = AyanaBridgeMonitors(context, context.filesDir)
     private val runtimeDir = File(context.filesDir, "runtime")
     private val lockFile = File(runtimeDir, "keeper.lock")
     private val stateFile = File(runtimeDir, "state")
@@ -39,13 +43,18 @@ internal class AyanaContainerRuntime(private val context: Context) {
     private val rtLinkFile = File(runtimeDir, "ayana-rt")
     private val keeperSock = "@ayana-keeper-${Process.myPid()}"
 
+    val health: StateFlow<BridgeHealth> get() = monitors.health
+
     @Volatile private var keeperProcess: java.lang.Process? = null
     @Volatile private var cachedCensus: String? = null
 
     @Synchronized
     fun ensureReady(): ContainerLaunchSpec {
         installer.ensureReady()
-        dnsBridge.start()
+        monitors.start()
+        val dnsEndpoints = dnsProxy.start()
+        installer.writeResolvConf(dnsEndpoints.bindIp)
+
         if (!runtimeDir.isDirectory && !runtimeDir.mkdirs()) {
             throw IOException("cannot create runtime dir: ${runtimeDir.absolutePath}")
         }
@@ -60,7 +69,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
 
         val rtExec = ensureRuntimeSymlink(rtBin)
         val censusCsv = loadOrMeasureCensus(censusBin)
-        ensureKeeperRunning(keeperBin)
+        ensureKeeperRunning(keeperBin, dnsEndpoints)
 
         return ContainerLaunchSpec(
             rtExecPath = rtExec,
@@ -77,7 +86,8 @@ internal class AyanaContainerRuntime(private val context: Context) {
 
     @Synchronized
     fun shutdown() {
-        dnsBridge.stop()
+        monitors.stop()
+        dnsProxy.stop()
         val kp = keeperProcess
         keeperProcess = null
         if (kp != null) {
@@ -127,7 +137,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
         return measured
     }
 
-    private fun ensureKeeperRunning(keeperBin: File) {
+    private fun ensureKeeperRunning(keeperBin: File, dns: AndroidDnsProxy.Endpoints) {
         val current = keeperProcess
         if (current != null && current.isAlive && stateFile.length() > 0L) return
         if (!keeperBin.isFile) {
@@ -137,7 +147,6 @@ internal class AyanaContainerRuntime(private val context: Context) {
         if (current != null && !current.isAlive) {
             keeperProcess = null
         }
-        // Remove stale state file only when no keeper is running for this process.
         if (keeperProcess == null) {
             stateFile.delete()
         }
@@ -147,6 +156,9 @@ internal class AyanaContainerRuntime(private val context: Context) {
             "--lock", lockFile.absolutePath,
             "--state", stateFile.absolutePath,
             "--sock", keeperSock,
+            "--dns-ip", dns.bindIp,
+            "--dns-udp", dns.udpPort.toString(),
+            "--dns-tcp", dns.tcpPort.toString(),
         )
             .redirectOutput(ProcessBuilder.Redirect.to(devNull))
             .redirectError(ProcessBuilder.Redirect.to(devNull))
@@ -161,7 +173,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
                 return
             }
             if (stateFile.length() > 0L) {
-                AyanaLog.log("runtime", "keeper ready on $keeperSock")
+                AyanaLog.log("runtime", "keeper ready on $keeperSock (dns ${dns.bindIp}:53 -> udp=${dns.udpPort}/tcp=${dns.tcpPort})")
                 return
             }
             Thread.sleep(25)
