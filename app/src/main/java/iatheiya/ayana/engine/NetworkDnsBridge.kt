@@ -64,14 +64,11 @@ internal class NetworkDnsBridge(
         if (lp != null) {
             for (addr in lp.dnsServers) {
                 val host = addr.hostAddress ?: continue
-                sb.append("nameserver ").append(host).append('
-')
+                sb.append("nameserver ").append(host).append('\n')
                 if (++added >= 2) break
             }
         }
-        sb.append("nameserver 8.8.8.8
-nameserver 1.1.1.1
-")
+        sb.append("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
         writeResolvConf(sb.toString())
     }
 

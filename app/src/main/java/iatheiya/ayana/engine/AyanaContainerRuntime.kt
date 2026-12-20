@@ -121,9 +121,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
             AyanaLog.error("runtime", "platform seccomp census failed", e)
         }.getOrDefault("")
 
-        runCatching { censusFile.writeText("$fp
-$measured
-") }
+        runCatching { censusFile.writeText("$fp\n$measured\n") }
         AyanaLog.log("runtime", "platform seccomp census: ${measured.ifEmpty { "(none)" }}")
         cachedCensus = measured
         return measured
