@@ -206,6 +206,11 @@ struct keeper_ctx {
   uint64_t container_id;
   uint32_t next_unix_seq;
   uint32_t next_hl_seq;
+  uint32_t next_cache_tmp_seq;
+  uint32_t hl_mutated;
+  pthread_mutex_t hl_mu;
+  pthread_t recount_th;
+  int      recount_started;
   char     root_real[512];
   struct cleanup_waiter   waiters[AYANA_KEEPER_MAX_WAITERS];
 };
@@ -604,16 +609,25 @@ static void remove_unix_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
 #define HL_VPREFIX "/.ayana/hl/"
 #define HL_VPREFIX_LEN 11u
 
+static int ensure_real_dir_nofollow(const char *path) {
+  if (mkdir(path, 0700) != 0 && errno != EEXIST) return -errno;
+  struct stat st;
+  if (lstat(path, &st) != 0) return -errno;
+  if (S_ISLNK(st.st_mode)) return -ELOOP;
+  if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+  return 0;
+}
+
 static int hl_ensure_store_dir(const struct keeper_ctx *k, char out_dir[640]) {
   if (!k || k->root_real[0] == '\0') return -EINVAL;
   char top[600];
   int n1 = snprintf(top, sizeof(top), "%s/.ayana", k->root_real);
   if (n1 <= 0 || (size_t)n1 >= sizeof(top)) return -ENAMETOOLONG;
-  if (mkdir(top, 0700) != 0 && errno != EEXIST) return -errno;
+  int rc1 = ensure_real_dir_nofollow(top);
+  if (rc1 < 0) return rc1;
   int n2 = snprintf(out_dir, 640u, "%s/hl", top);
   if (n2 <= 0 || n2 >= 640) return -ENAMETOOLONG;
-  if (mkdir(out_dir, 0700) != 0 && errno != EEXIST) return -errno;
-  return 0;
+  return ensure_real_dir_nofollow(out_dir);
 }
 
 static uint32_t hl_read_nlink(const char *store_path) {
@@ -767,7 +781,13 @@ static void hl_walk_count(const char *dir_path, struct hl_recount_item *items,
     return;
   }
   struct dirent *de;
-  while ((de = readdir(d)) != NULL) {
+  for (;;) {
+    errno = 0;
+    de = readdir(d);
+    if (!de) {
+      if (errno != 0) *incomplete = 1;
+      break;
+    }
     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
     if (depth == 0 && (strcmp(de->d_name, ".ayana") == 0 ||
                        strcmp(de->d_name, "proc") == 0 ||
@@ -843,11 +863,12 @@ static void hl_recount_store(struct keeper_ctx *k) {
   if (cnt == 0) { free(items); return; }
 
   hl_walk_count(k->root_real, items, cnt, 0, &incomplete);
+  pthread_mutex_lock(&k->hl_mu);
+  if (k->hl_mutated) incomplete = 1;
   for (size_t i = 0; i < cnt; i++) {
     char sp[768];
     snprintf(sp, sizeof(sp), "%s/%s", store_dir, items[i].id);
     if (incomplete) {
-      /* Never unlink or lower nlink after an incomplete tree walk (prevents data loss). */
       if (items[i].count > hl_read_nlink(sp)) {
         hl_write_nlink(sp, items[i].count);
       }
@@ -857,7 +878,34 @@ static void hl_recount_store(struct keeper_ctx *k) {
       hl_write_nlink(sp, items[i].count);
     }
   }
+  pthread_mutex_unlock(&k->hl_mu);
   free(items);
+}
+
+static void *hl_recount_thread_main(void *arg) {
+  hl_recount_store((struct keeper_ctx *)arg);
+  return NULL;
+}
+
+static int hl_store_has_entries(const struct keeper_ctx *k) {
+  if (!k || k->root_real[0] == '\0') return 0;
+  char store_dir[640];
+  int sn = snprintf(store_dir, sizeof(store_dir), "%s/.ayana/hl", k->root_real);
+  if (sn <= 0 || (size_t)sn >= sizeof(store_dir)) return 0;
+  struct stat st;
+  if (lstat(store_dir, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+  DIR *d = opendir(store_dir);
+  if (!d) return 0;
+  int found = 0;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0 && hl_is_valid_id(de->d_name)) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
 }
 
 /* -------------------------------------------------------------------------
@@ -875,29 +923,32 @@ struct ayana_cache_file_hdr {
   uint32_t pad;
 };
 
-static int cache_learn_site(const struct keeper_ctx *k, uint64_t dev, uint64_t ino,
+static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
                             uint64_t fsize, uint64_t ctime_sec, uint64_t site_off,
                             uint32_t *out_total) {
   if (!k || k->root_real[0] == '\0' || (site_off & 3ULL) != 0ULL) return -EINVAL;
   char top[600], cdir[640];
   int n1 = snprintf(top, sizeof(top), "%s/.ayana", k->root_real);
   if (n1 <= 0 || (size_t)n1 >= sizeof(top)) return -ENAMETOOLONG;
-  if (mkdir(top, 0700) != 0 && errno != EEXIST) return -errno;
+  int rc1 = ensure_real_dir_nofollow(top);
+  if (rc1 < 0) return rc1;
   int n2 = snprintf(cdir, sizeof(cdir), "%s/cache", top);
   if (n2 <= 0 || (size_t)n2 >= sizeof(cdir)) return -ENAMETOOLONG;
-  if (mkdir(cdir, 0700) != 0 && errno != EEXIST) return -errno;
+  int rc2 = ensure_real_dir_nofollow(cdir);
+  if (rc2 < 0) return rc2;
 
-  char final_p[768], tmp_p[784];
+  char final_p[768], tmp_p[816];
   int fn = snprintf(final_p, sizeof(final_p), "%s/%llx_%llx_%llx_%llx.sites",
                     cdir, (unsigned long long)dev, (unsigned long long)ino,
                     (unsigned long long)fsize, (unsigned long long)ctime_sec);
   if (fn <= 0 || (size_t)fn >= sizeof(final_p)) return -ENAMETOOLONG;
-  int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", final_p);
+  uint32_t tseq = ++k->next_cache_tmp_seq;
+  int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d.%u", final_p, (int)getpid(), tseq);
   if (tn <= 0 || (size_t)tn >= sizeof(tmp_p)) return -ENAMETOOLONG;
 
   uint64_t sites[1024];
   uint32_t count = 0u;
-  int rfd = open(final_p, O_RDONLY | O_CLOEXEC);
+  int rfd = open(final_p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (rfd >= 0) {
     struct ayana_cache_file_hdr ch;
     if (read(rfd, &ch, sizeof(ch)) == (ssize_t)sizeof(ch) &&
@@ -919,7 +970,7 @@ static int cache_learn_site(const struct keeper_ctx *k, uint64_t dev, uint64_t i
   if (count >= 1024u) return -ENOMEM;
   sites[count++] = site_off;
 
-  int wfd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  int wfd = open(tmp_p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (wfd < 0) return -errno;
   struct ayana_cache_file_hdr ch;
   memset(&ch, 0, sizeof(ch));
@@ -1666,7 +1717,10 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       const char *old_p = pay;
       const char *new_p = pay + len0 + 1u;
       uint32_t nl = 0u;
+      pthread_mutex_lock(&k->hl_mu);
+      k->hl_mutated = 1u;
       rep.status = hl_do_link(k, old_p, new_p, (uint32_t)req.arg2, &nl);
+      pthread_mutex_unlock(&k->hl_mu);
       rep.val0 = nl;
       rep.shstate_seq = hdr->global_seq;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -1675,7 +1729,10 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
 
     case AYANA_KOP_HL_UNLINK: {
       uint32_t nl = 0u;
+      pthread_mutex_lock(&k->hl_mu);
+      k->hl_mutated = 1u;
       rep.status = hl_do_unlink(k, pay, &nl);
+      pthread_mutex_unlock(&k->hl_mu);
       rep.val0 = nl;
       rep.shstate_seq = hdr->global_seq;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -1836,6 +1893,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
     size_t rl = strlen(k.root_real);
     while (rl > 1u && k.root_real[rl - 1u] == '/') k.root_real[--rl] = '\0';
   }
+  pthread_mutex_init(&k.hl_mu, NULL);
   clock_gettime(CLOCK_MONOTONIC, &k.start_ts);
 
   k.lock_fd = open(cfg->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1866,8 +1924,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
   if (k.listen_fd < 0) { rc = k.listen_fd; goto out; }
 
-  /* Recount hard-link store strictly after flock ownership and socket listen. */
-  hl_recount_store(&k);
+  /* Background recount starts after epoll registration below so accept never blocks. */
 
   if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tack_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
       pipe2(k.tdone_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
@@ -1887,6 +1944,12 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   ev.events = EPOLLIN;
   ev.data.u64 = ep_tag(EP_KIND_TDONE, (uint32_t)k.tdone_pipe[0]);
   epoll_ctl(k.ep_fd, EPOLL_CTL_ADD, k.tdone_pipe[0], &ev);
+
+  if (hl_store_has_entries(&k)) {
+    if (pthread_create(&k.recount_th, NULL, hl_recount_thread_main, &k) == 0) {
+      k.recount_started = 1;
+    }
+  }
 
   struct epoll_event events[32];
   while (!g_stop) {
@@ -1926,6 +1989,11 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   rc = 0;
 
 out:
+  if (k.recount_started) {
+    pthread_join(k.recount_th, NULL);
+    k.recount_started = 0;
+  }
+  pthread_mutex_destroy(&k.hl_mu);
   if (k.tracer_started) {
     struct trace_cmd q = { TCMD_QUIT, 0u, 0u, 0u, 0ULL };
     ssize_t w = write(k.tcmd_pipe[1], &q, sizeof(q));

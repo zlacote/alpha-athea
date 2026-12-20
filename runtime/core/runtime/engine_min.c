@@ -1207,6 +1207,13 @@ static long handle_getcwd(struct ayana_thread *t, struct ayana_min_ctx *ctx, con
 #define HL_VPREFIX_E     "/.ayana/hl/"
 #define HL_VPREFIX_E_LEN 11u
 
+static int is_hidden_ayana_vpath(const char *vp) {
+  if (!vp) return 0;
+  if (ayana_strcmp(vp, "/.ayana") == 0) return 1;
+  if (ayana_strncmp(vp, "/.ayana/", 8u) == 0) return 1;
+  return 0;
+}
+
 static void track_root_dir(struct ayana_min_ctx *ctx, int fd) {
   if (!ctx || fd < 0) return;
   for (int i = 0; i < 8; i++) if (ctx->root_fd_dirs[i] == fd) return;
@@ -1474,6 +1481,7 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     struct ayana_mount_match m;
     int rc = ayana_mount_resolve_at(&ctx->mount, dirfd, sc->tmp, sc, &m, t->ops->gate, &g_mnt_nrs);
     if (rc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rc; }
+    if (is_hidden_ayana_vpath(sc->virt)) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_NOENT; }
     /* A refine error (-ELOOP, -ENAMETOOLONG, ...) leaves sc->real half-built:
      * never hand that path to the kernel, return the error instead. */
     int rrc = ayana_mount_refine_real(&ctx->mount, &m, 1, sc, t->ops->gate, &g_mnt_nrs);
@@ -2145,6 +2153,14 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (nr == NR_OPENAT || nr == NR_OPENAT2) {
     long pr = t->ops->copy_str_from_user(sc->tmp, (const char *)(uintptr_t)args[1], sizeof(sc->tmp));
     if (pr < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return pr; }
+    if (ctx->mount.active_ns) {
+      struct ayana_mount_match hm_chk;
+      if (ayana_mount_resolve_at(&ctx->mount, args[0], sc->tmp, sc, &hm_chk, t->ops->gate, &g_mnt_nrs) > 0 &&
+          is_hidden_ayana_vpath(sc->virt)) {
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        return -E_NOENT;
+      }
+    }
     uint64_t oflags = (uint64_t)args[2];
     uint64_t omode = (uint64_t)args[3];
     if (nr == NR_OPENAT2) {
@@ -2382,6 +2398,11 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
         ayana_arena_free(ar, sc, sizeof(*sc));
         return rc;
+      }
+      if (is_hidden_ayana_vpath(cur->virt)) {
+        if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        return -E_NOENT;
       }
 
       if ((nr == NR_UNLINKAT || nr == NR_RENAMEAT || nr == NR_RENAMEAT2) &&

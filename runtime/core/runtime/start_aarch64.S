@@ -301,3 +301,138 @@ ayana_thread_exit_on_user_stack:
   mov x6, xzr
   bl ayana_gate
   brk #0
+
+/*
+ * BTI-marked dispatch entries for patched 64-byte stubs (execution-model 4.8).
+ * Every C-backed path passes through ayana_stub_c_trampoline, which saves and
+ * restores x1..x15, x18, x29, x30, NZCV, and q0..q31 so C code obeying AAPCS64
+ * can never clobber registers that Linux's svc #0 guarantees to preserve.
+ */
+.globl ayana_stub_desc_limit_entry
+.globl ayana_stub_desc_mgmt_entry
+.globl ayana_stub_sock_fast_entry
+.globl ayana_stub_engine_entry
+.globl ayana_stub_prog_seccomp_entry
+.globl ayana_stub_doorbell_entry
+.type ayana_stub_desc_limit_entry, %function
+.type ayana_stub_desc_mgmt_entry, %function
+.type ayana_stub_sock_fast_entry, %function
+.type ayana_stub_engine_entry, %function
+.type ayana_stub_prog_seccomp_entry, %function
+.type ayana_stub_doorbell_entry, %function
+
+.balign 16
+ayana_stub_desc_limit_entry:
+  hint #34                /* bti c */
+  mov x16, #1
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_desc_mgmt_entry:
+  hint #34                /* bti c */
+  mov x16, #2
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_sock_fast_entry:
+  hint #34                /* bti c */
+  mov x16, #3
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_engine_entry:
+  hint #34                /* bti c */
+  mov x16, #4
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_prog_seccomp_entry:
+  hint #34                /* bti c */
+  mov x16, #5
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_doorbell_entry:
+  hint #34                /* bti c */
+  mov x16, #6
+  b ayana_stub_c_trampoline
+
+/* gate_entry for patched stubs: routed through the C policy path like every
+ * other entry. The raw svc gadget is deliberately NOT published in the header,
+ * so guest code cannot reach the gate-IP range (which seccomp allows) directly. */
+.globl ayana_stub_gate_entry
+.type ayana_stub_gate_entry, %function
+.balign 16
+ayana_stub_gate_entry:
+  hint #34                /* bti c */
+  mov x16, #0
+  b ayana_stub_c_trampoline
+
+.balign 16
+ayana_stub_c_trampoline:
+  sub sp, sp, #0x2a0
+  stp x0,  x1,  [sp, #0x00]
+  stp x2,  x3,  [sp, #0x10]
+  stp x4,  x5,  [sp, #0x20]
+  stp x6,  x7,  [sp, #0x30]
+  stp x8,  x9,  [sp, #0x40]
+  stp x10, x11, [sp, #0x50]
+  stp x12, x13, [sp, #0x60]
+  stp x14, x15, [sp, #0x70]
+  mrs x17, nzcv
+  stp x18, x17, [sp, #0x80]
+  stp x29, x30, [sp, #0x90]
+  stp q0,  q1,  [sp, #0x0a0]
+  stp q2,  q3,  [sp, #0x0c0]
+  stp q4,  q5,  [sp, #0x0e0]
+  stp q6,  q7,  [sp, #0x100]
+  stp q8,  q9,  [sp, #0x120]
+  stp q10, q11, [sp, #0x140]
+  stp q12, q13, [sp, #0x160]
+  stp q14, q15, [sp, #0x180]
+  stp q16, q17, [sp, #0x1a0]
+  stp q18, q19, [sp, #0x1c0]
+  stp q20, q21, [sp, #0x1e0]
+  stp q22, q23, [sp, #0x200]
+  stp q24, q25, [sp, #0x220]
+  stp q26, q27, [sp, #0x240]
+  stp q28, q29, [sp, #0x260]
+  stp q30, q31, [sp, #0x280]
+
+  /* Call long ayana_stub_dispatch_c(nr, args6_ptr, stub_ret_pc, kind, orig_user_sp). */
+  mov x0, x8
+  mov x1, sp
+  mov x2, x30
+  mov x3, x16
+  add x4, sp, #0x2c0
+  bl ayana_stub_dispatch_c
+
+  ldp q0,  q1,  [sp, #0x0a0]
+  ldp q2,  q3,  [sp, #0x0c0]
+  ldp q4,  q5,  [sp, #0x0e0]
+  ldp q6,  q7,  [sp, #0x100]
+  ldp q8,  q9,  [sp, #0x120]
+  ldp q10, q11, [sp, #0x140]
+  ldp q12, q13, [sp, #0x160]
+  ldp q14, q15, [sp, #0x180]
+  ldp q16, q17, [sp, #0x1a0]
+  ldp q18, q19, [sp, #0x1c0]
+  ldp q20, q21, [sp, #0x1e0]
+  ldp q22, q23, [sp, #0x200]
+  ldp q24, q25, [sp, #0x220]
+  ldp q26, q27, [sp, #0x240]
+  ldp q28, q29, [sp, #0x260]
+  ldp q30, q31, [sp, #0x280]
+  ldp x29, x30, [sp, #0x90]
+  ldp x18, x17, [sp, #0x80]
+  msr nzcv, x17
+  ldp x14, x15, [sp, #0x70]
+  ldp x12, x13, [sp, #0x60]
+  ldp x10, x11, [sp, #0x50]
+  ldp x8,  x9,  [sp, #0x40]
+  ldp x6,  x7,  [sp, #0x30]
+  ldp x4,  x5,  [sp, #0x20]
+  ldp x2,  x3,  [sp, #0x10]
+  ldr x1,       [sp, #0x08]
+  add sp, sp, #0x2a0
+  ret

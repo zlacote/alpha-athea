@@ -98,6 +98,10 @@ int ayana_patch_retire_range(struct ayana_patch_table *pt, struct ayana_header_p
  * - consume() atomically restores own_dispatch_table and claims work bits for
  *   exactly one thread (0 if another thread already claimed them). */
 void     ayana_doorbell_arm(struct ayana_header_page *hdr, uint64_t work_bits, uint64_t doorbell_tbl_addr);
+typedef void (*ayana_doorbell_work_fn)(uint64_t work_bits, void *ctx);
+
 uint64_t ayana_doorbell_consume(struct ayana_header_page *hdr);
+uint64_t ayana_doorbell_handle(struct ayana_header_page *hdr,
+                               ayana_doorbell_work_fn cb, void *ctx);
 
 #endif /* AYANA_PATCH_H */

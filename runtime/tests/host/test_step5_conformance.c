@@ -933,6 +933,13 @@ int main(void) {
     long a_u2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/hl2", 0, 0, 0, 0 };
     long u2r = ayana_engine_syscall(&t, 35, a_u2, 0);
 
+    long a_ay_o[6] = { AT_FDCWD, (long)(uintptr_t)"/.ayana", O_RDONLY, 0, 0, 0 };
+    long a_ay_s[6] = { AT_FDCWD, (long)(uintptr_t)"/.ayana/hl", 0, 0x7ff, (long)(uintptr_t)sx2a, 0 };
+    long ay_or = ayana_engine_syscall(&t, 56 /* openat */, a_ay_o, 0);
+    long ay_sr = ayana_engine_syscall(&t, 291 /* statx */, a_ay_s, 0);
+    check("hl_store_sec: guest openat/statx on /.ayana returns -ENOENT",
+          ay_or == -ENOENT && ay_sr == -ENOENT);
+
     check("hl_store_e2e: shared inode, lstat nlink 2->1, readlink EINVAL, O_NOFOLLOW, getdents DT_REG & hide .ayana",
           conn_ok && lr_hl == 0 && sr1 == 0 && sr2 == 0 &&
           S_ISREG(mode1) && S_ISREG(mode2) &&

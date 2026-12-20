@@ -79,6 +79,7 @@ void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *sl
 struct ayana_thread_slot *ayana_stacks_from_sp(const struct ayana_stack_pool *sp,
                                                uint64_t ptr);
 
+struct ayana_thread_slot *ayana_stacks_find_by_tid(const struct ayana_stack_pool *sp, uint32_t tid_real);
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
                             struct ayana_thread_slot *keep_slot);
 

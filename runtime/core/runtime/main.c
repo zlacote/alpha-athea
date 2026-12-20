@@ -55,6 +55,13 @@ extern void ayana_sigsys_entry(int sig, siginfo_t *si, void *uctx);
 extern void ayana_sigfault_entry(int sig, siginfo_t *si, void *uctx);
 extern void ayana_sig_trampoline_entry(int sig, siginfo_t *si, void *uctx);
 extern void ayana_sig_return_stub(void);
+extern void ayana_stub_gate_entry(void);
+extern void ayana_stub_desc_limit_entry(void);
+extern void ayana_stub_desc_mgmt_entry(void);
+extern void ayana_stub_sock_fast_entry(void);
+extern void ayana_stub_engine_entry(void);
+extern void ayana_stub_prog_seccomp_entry(void);
+extern void ayana_stub_doorbell_entry(void);
 extern void __attribute__((noreturn)) ayana_jump_to_program(void *sp, void *entry);
 extern long ayana_clone_thread_gate(uint64_t flags, void *child_boot_sp, void *ptid,
                                     void *tls, void *ctid, struct ayana_thread_slot *child_slot);
@@ -90,6 +97,8 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_MUNMAP         215
 #define NR_CLONE          220
 #define NR_MMAP           222
+#define NR_MADVISE        233
+#define MADV_DONTNEED_VAL 4L
 #define NR_MPROTECT       226
 #define NR_PRLIMIT64      261
 #define NR_SECCOMP        277
@@ -437,6 +446,95 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
 
 /* C body of SIGSYS handler on the thread's 128 KB signal/runtime stack. */
 __attribute__((used))
+static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
+  struct ayana_thread *t = (struct ayana_thread *)ctx;
+  if (!t || !t->header) return;
+  if ((work & AYANA_DOORBELL_PAGEOUT) != 0ULL) {
+    /* Release unused tail pages of the runtime arena pool back to the kernel. */
+    uint64_t bump = __atomic_load_n(&g_alloc_pool.bump, __ATOMIC_ACQUIRE);
+    uint64_t ps = t->page_size ? (uint64_t)t->page_size : 4096ULL;
+    uint64_t tail_off = ayana_align_up(bump, ps);
+    if (g_alloc_pool.base && tail_off < g_alloc_pool.size) {
+      ayana_gate(NR_MADVISE, (long)(uintptr_t)(g_alloc_pool.base + tail_off),
+                 (long)(g_alloc_pool.size - tail_off), MADV_DONTNEED_VAL, 0, 0, 0);
+    }
+  }
+  __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);
+}
+
+/* C entry reached from ayana_stub_c_trampoline (patched syscall sites, 4.8).
+ * All caller-saved GPRs (x1..x15, x18, x29, x30), NZCV, and q0..q31 are saved
+ * and restored by ayana_stub_c_trampoline; only x0 returns the syscall result. */
+long ayana_stub_dispatch_c(long nr, long *args6, uint64_t stub_ret_pc,
+                           uint64_t kind, uint64_t orig_user_sp) {
+  uint32_t tid = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
+  struct ayana_thread_slot *slot = ayana_stacks_find_by_tid(&g_stack_pool, tid);
+  if (!slot) {
+    /* No thread context means no policy: refuse (-ENOSYS), never run unfiltered. */
+    return -38L;
+  }
+  struct ayana_thread *t = &slot->thread;
+  __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
+  t->user_sp = orig_user_sp;
+
+  long args[6];
+  for (int i = 0; i < 6; i++) args[i] = args6[i];
+
+  uint64_t target = 0ULL;
+  if (kind == 6ULL /* doorbell */) {
+    (void)ayana_doorbell_handle(t->header, rt_doorbell_work_cb, t);
+    uint64_t *own = (uint64_t *)(uintptr_t)__atomic_load_n(&t->header->own_dispatch_table, __ATOMIC_ACQUIRE);
+    target = (own && nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR) ? own[nr] : t->header->gate_entry;
+  } else if (kind == 5ULL /* prog_seccomp */) {
+    target = t->header->prog_seccomp_entry;
+  } else if (kind == 0ULL /* gate: raw route is re-decided from nr below */) {
+    target = t->header->gate_entry;
+  } else {
+    target = t->header->engine_entry;
+  }
+
+  long ret = 0;
+  int ran = 1;
+  if (target == t->header->prog_seccomp_entry) {
+    const struct ayana_prog_seccomp_state *ps = ayana_min_get_prog_seccomp(t);
+    struct ayana_seccomp_data sd;
+    sd.nr = (int32_t)nr;
+    sd.arch = AYANA_AUDIT_ARCH_AARCH64;
+    sd.instruction_pointer = stub_ret_pc;
+    for (int i = 0; i < 6; i++) sd.args[i] = (uint64_t)args[i];
+    uint32_t verdict = ayana_prog_seccomp_eval(ps, &sd);
+    uint32_t act = verdict & AYANA_SECCOMP_RET_ACTION_FULL;
+    uint32_t data = verdict & AYANA_SECCOMP_RET_DATA;
+    if (act == AYANA_SECCOMP_RET_KILL_PROCESS || act == AYANA_SECCOMP_RET_KILL_THREAD ||
+        act == AYANA_SECCOMP_RET_TRAP) {
+      __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+      rt_die_signal(AYANA_SIGSYS);
+    } else if (act == AYANA_SECCOMP_RET_ERRNO) {
+      ret = -(long)(data & 0xfffu);
+      ran = 0;
+    } else {
+      enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
+          (uint32_t)nr, t->cond_flags, t->platform_blocked);
+      target = (base_k == AYANA_DISP_DIRECT) ? t->header->gate_entry : t->header->engine_entry;
+    }
+  }
+
+  if (ran) {
+    /* The raw gate is used only when policy routes this nr directly. The entry
+     * the caller jumped through cannot widen that decision. */
+    int raw_ok = (target == t->header->gate_entry) &&
+                 (ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
+                  AYANA_DISP_DIRECT);
+    if (raw_ok) {
+      ret = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+    } else {
+      ret = ayana_engine_syscall(t, nr, args, (unsigned long)stub_ret_pc);
+    }
+  }
+  __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+  return ret;
+}
+
 void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   (void)sig;
   ucontext_t *uc = (ucontext_t *)uctx_v;
@@ -471,7 +569,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
                         ? disp_tbl[nr]
                         : t->header->gate_entry;
   if (target == t->header->doorbell_entry) {
-    (void)ayana_doorbell_consume(t->header);
+    (void)ayana_doorbell_handle(t->header, rt_doorbell_work_cb, t);
     disp_tbl = (uint64_t *)(uintptr_t)__atomic_load_n(&t->header->own_dispatch_table, __ATOMIC_ACQUIRE);
     target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
                  ? disp_tbl[nr]
@@ -857,13 +955,13 @@ void ayana_rt_main(uint64_t *orig_sp) {
   hdr->version = AYANA_HEADER_VERSION;
   hdr->own_dispatch_table = (uint64_t)(uintptr_t)own_tbl;
   hdr->dispatch_table = hdr->own_dispatch_table;
-  hdr->gate_entry = 1u;
-  hdr->desc_limit_entry = 2u;
-  hdr->desc_mgmt_entry = 3u;
-  hdr->sock_fast_entry = 4u;
-  hdr->engine_entry = 5u;
-  hdr->prog_seccomp_entry = 6u;
-  hdr->doorbell_entry = 7u;
+  hdr->gate_entry = (uint64_t)(uintptr_t)ayana_stub_gate_entry;
+  hdr->desc_limit_entry = (uint64_t)(uintptr_t)ayana_stub_desc_limit_entry;
+  hdr->desc_mgmt_entry = (uint64_t)(uintptr_t)ayana_stub_desc_mgmt_entry;
+  hdr->sock_fast_entry = (uint64_t)(uintptr_t)ayana_stub_sock_fast_entry;
+  hdr->engine_entry = (uint64_t)(uintptr_t)ayana_stub_engine_entry;
+  hdr->prog_seccomp_entry = (uint64_t)(uintptr_t)ayana_stub_prog_seccomp_entry;
+  hdr->doorbell_entry = (uint64_t)(uintptr_t)ayana_stub_doorbell_entry;
 
   ayana_alloc_pool_init(&g_alloc_pool, (void *)(uintptr_t)AYANA_ARENA_ADDR_64, AYANA_ARENA_SIZE_64);
   if (ayana_stacks_init(&g_stack_pool, AYANA_STACK_POOL_ADDR_64, AYANA_STACK_POOL_SIZE_64,

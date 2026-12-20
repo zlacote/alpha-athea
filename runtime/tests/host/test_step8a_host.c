@@ -40,12 +40,17 @@ static long host_gate(long nr, long a0, long a1, long a2, long a3, long a4, long
 
 static struct ayana_header_page g_bell_hdr;
 static uint64_t g_bell_winners = 0;
+static uint64_t g_bell_cb_calls = 0;
+static void doorbell_test_cb(uint64_t w, void *ctx) {
+  (void)ctx;
+  if (w == AYANA_DOORBELL_PAGEOUT) __atomic_fetch_add(&g_bell_cb_calls, 1ULL, __ATOMIC_RELAXED);
+}
 static pthread_barrier_t g_bar;
 
 static void *doorbell_racer(void *arg) {
   (void)arg;
   pthread_barrier_wait(&g_bar);
-  uint64_t w = ayana_doorbell_consume(&g_bell_hdr);
+  uint64_t w = ayana_doorbell_handle(&g_bell_hdr, doorbell_test_cb, NULL);
   if (w == AYANA_DOORBELL_PAGEOUT) {
     __atomic_fetch_add(&g_bell_winners, 1ULL, __ATOMIC_RELAXED);
   }
@@ -114,6 +119,10 @@ int main(void) {
   check("patch_tbl: retire marks block retired, bumps hdr->retired_blocks, skips overlap",
         ret_n == 1 && hdr.retired_blocks == 1ULL && rev_ret == 1 &&
         ayana_patch_overlaps_block(&pt, 0x5500100000ULL, 4096ULL) == 0);
+  int b2 = ayana_patch_add_block(&pt, 0x5500200000ULL, 4096ULL, 0x5500000000ULL, 0x200000ULL);
+  int s0_re = ayana_patch_alloc_site(&pt, 0x5500010000ULL, &got_stub, &got_br, stub);
+  check("patch_tbl: re-allocating retired site reuses existing slot without leaking count",
+        b2 >= 0 && s0_re == s0 && pt.site_count == 1u && got_stub == 0x5500200000ULL);
 
   /* 4. Doorbell: 8 threads race consume(), exactly ONE claims AYANA_DOORBELL_PAGEOUT. */
   memset(&g_bell_hdr, 0, sizeof(g_bell_hdr));
@@ -123,13 +132,14 @@ int main(void) {
   int armed_ok = (g_bell_hdr.dispatch_table == 0x7f0080c000ULL &&
                   g_bell_hdr.doorbell_work == AYANA_DOORBELL_PAGEOUT);
   g_bell_winners = 0;
+  g_bell_cb_calls = 0;
   pthread_barrier_init(&g_bar, NULL, 8);
   pthread_t ths[8];
   for (int i = 0; i < 8; i++) pthread_create(&ths[i], NULL, doorbell_racer, NULL);
   for (int i = 0; i < 8; i++) pthread_join(ths[i], NULL);
   pthread_barrier_destroy(&g_bar);
   check("doorbell: 8 concurrent threads -> exactly 1 winner & dispatch_table restored",
-        armed_ok && g_bell_winners == 1ULL &&
+        armed_ok && g_bell_winners == 1ULL && g_bell_cb_calls == 1ULL &&
         g_bell_hdr.dispatch_table == 0x7f00808000ULL && g_bell_hdr.doorbell_work == 0ULL);
 
   /* 5. Keeper integration: AYANA_KOP_PATCH_LEARN + post-flock incomplete-walk HL safety. */
@@ -175,7 +185,12 @@ int main(void) {
   }
 
   struct stat st_k;
-  int preserved = (lstat(f_keep, &st_k) == 0);
+  int preserved = 1;
+  for (int rw = 0; rw < 25; rw++) {
+    preserved = (lstat(f_keep, &st_k) == 0);
+    if (geteuid() == 0 && !preserved) break;
+    usleep(20000);
+  }
   if (geteuid() != 0) {
     check("hl_recount: incomplete walk (chmod 0000 dir) never unlinks store entry", conn_ok && preserved);
   } else {
@@ -209,6 +224,18 @@ int main(void) {
   check("code_cache: AYANA_KOP_PATCH_LEARN persists & deduplicates sites atomically",
         conn_ok && lr1 == 0 && c1 == 1ULL && lr1_dup == 0 && c1_dup == 1ULL &&
         lr2 == 0 && c2 == 2ULL && stat(cfile, &st_cf) == 0 && st_cf.st_size == 48 + 16);
+
+  unlink(cfile);
+  char d_cc_chk[280];
+  snprintf(d_cc_chk, sizeof(d_cc_chk), "%s/.ayana/cache", tmpdir);
+  rmdir(d_cc_chk);
+  int sl_rc = symlink("/tmp", d_cc_chk);
+  long lr_eloop = (sl_rc == 0)
+                      ? ayana_keeper_conn_rpc_io(&kc, &req, &ctime_s, sizeof(ctime_s), &rep,
+                                                 NULL, 0u, NULL, NULL, host_gate, &mnrs)
+                      : -1L;
+  unlink(d_cc_chk);
+  check("code_cache: symlinked /.ayana/cache rejected with -ELOOP", lr_eloop == -ELOOP);
 
   ayana_keeper_conn_close(&kc, host_gate, __NR_close);
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
