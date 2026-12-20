@@ -60,6 +60,7 @@ class Workspace(
     private val engines: EngineFactory,
     private val defaultSessionName: (Int) -> String,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val virtualHome: String? = null,
 ) {
 
     private val _state = MutableStateFlow(WorkspaceState())
@@ -1120,11 +1121,21 @@ class Workspace(
      * over through a symlinked path (/data/user/0/...), so a plain prefix check never matched.
      */
     private fun abbreviateHome(path: String): String = shownDirectories.getOrPut(path) {
-        val resolved = runCatching { File(path).canonicalPath }.getOrDefault(path)
-        when {
-            resolved == canonicalHome -> "~"
-            resolved.startsWith("$canonicalHome/") -> "~" + resolved.substring(canonicalHome.length)
-            else -> resolved
+        val vhome = virtualHome?.trimEnd('/')
+        if (vhome != null) {
+            val clean = if (path.length > 1) path.trimEnd('/') else path
+            when {
+                clean == vhome -> "~"
+                clean.startsWith("$vhome/") -> "~" + clean.substring(vhome.length)
+                else -> clean
+            }
+        } else {
+            val resolved = runCatching { File(path).canonicalPath }.getOrDefault(path)
+            when {
+                resolved == canonicalHome -> "~"
+                resolved.startsWith("$canonicalHome/") -> "~" + resolved.substring(canonicalHome.length)
+                else -> resolved
+            }
         }
     }
 

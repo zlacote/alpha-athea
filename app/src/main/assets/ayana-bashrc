@@ -1,0 +1,25 @@
+# Ayana container shell integration (Debian bash).
+#
+# Loaded via --rcfile /etc/ayana/bashrc when Ayana starts an interactive bash
+# session inside the container runtime. Emits OSC 133;D;<exit> and OSC 7;<PWD>
+# at each prompt boundary so Ayana's transcript parser tracks command blocks
+# and working directory cleanly without prompt noise or line-editor echo.
+
+case $- in *i*) ;; *) return ;; esac
+
+if [ -f /root/.bashrc ]; then
+    . /root/.bashrc
+fi
+
+set +o emacs 2>/dev/null || true
+set +o vi 2>/dev/null || true
+stty -echo -echonl 2>/dev/null || true
+
+__ayana_prompt() {
+    local __rc=$?
+    printf '\033]133;D;%d\007\033]7;%s\007' "$__rc" "$PWD"
+}
+
+PROMPT_COMMAND=__ayana_prompt
+PS1=''
+PS2=''

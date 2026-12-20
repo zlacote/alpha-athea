@@ -1,51 +1,32 @@
 # Ayana
 
-A terminal for Android, made for the phone screen.
+Ayana is an Android terminal running unmodified Debian 13 (arm64) natively
+without root, proot, or per-package patches.
 
-Ayana runs the phone's own shell in a real terminal (a PTY) and shows the session
-as a conversation: the command you sent, and under it what the shell answered.
-Long answers fold. Any command or answer can be searched, copied, or kept as a
-favorite.
+## Architecture
 
-## On a phone
+- **`app/`**: Jetpack Compose Android application (`iatheiya.ayana`, version
+  `1.0.0`), PTY bridge (`app/src/main/cpp/pty.c`), rootfs installer, network
+  DNS bridge, and container runtime launcher.
+- **`core/`**: Platform-free Kotlin terminal core (ANSI/OSC 133/OSC 7 parser,
+  full-screen terminal router, transcript builder, append-only session journal,
+  workspace state).
+- **`runtime/`**: Freestanding arm64 container runtime (`libayanart.so` at fixed
+  address `0x7f00000000`), native keeper daemon (`libayanakeeper.so`), platform
+  seccomp census (`libayanacensus.so`), syscall/BPF generator, and host
+  conformance test suites.
+- **`docs/`**: Design specification (`docs/execution-model.md`) and decision
+  log (`docs/decisions.md`).
 
-- **The keys a phone keyboard lacks.** A row above the keyboard with Esc, Tab,
-  Ctrl, Alt, the arrows, Home and End, and the symbols it hides a page away:
-  `/`, `|`, `~`, `-`. Any key can be moved, edited or replaced.
-- **A composer, not a command line.** Commands are written like messages, with
-  a full-screen editor for long ones. Up and Down page through history shared
-  by all sessions, without losing what you were writing.
-- **Sessions that stay.** Several at once, each kept across restarts.
-- **Programs that take the whole screen** (`vim`, `top`, `less`) get a screen of
-  their own; the conversation comes back when they exit.
-- **Files from the phone**, several at a time, copied or linked into the shell's
-  folder.
-- **Long commands** can buzz and notify you when they end, also in the
-  background.
-- **Its own look:** glass surfaces, an accent colour, fonts, a wallpaper.
-
-## How it works
-
-The shell is started with a small rc file that marks each command with OSC 133:
-where it starts, and where it ends with its exit code. Everything between the
-marks is that command's answer. Without the marks the output simply flows.
-
-Each session is written to a journal as it happens. On start the journal is
-replayed through the current parser, so sessions come back as they were, and a
-parser fix reaches old sessions too.
-
-`core/` is plain Kotlin with no Android in it: the parser, the transcript and
-sessions, with the tests. `app/` is the Android side: the PTY and the screens.
-
-## Build
+## Build and test
 
 ```bash
-gradle :core:test :app:testDebugUnitTest :app:assembleDebug
+# 1. Native runtime invariants, unit tests, keeper tests, and Linux conformance
+bash runtime/tests/host/run.sh
+
+# 2. Android arm64 runtime binaries (requires Android NDK)
+bash runtime/build_android.sh
+
+# 3. Kotlin unit tests and APK build (requires app/src/main/assets/rootfs.tar)
+gradle :core:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 ```
-
-JDK 21, Android SDK 37, NDK 28, Gradle 9. Every green build on `main` publishes
-its version as a release, with an APK per processor and a universal one.
-
-## Status
-
-Early, version 0.9. Things still change between versions.

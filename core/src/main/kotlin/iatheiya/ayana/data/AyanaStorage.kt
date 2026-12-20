@@ -19,7 +19,7 @@ import kotlinx.serialization.json.Json
 /** Written once the first-run setup is finished. */
 
 /** Shell used when the user has not picked one. */
-const val DEFAULT_SHELL_PATH = "/system/bin/sh"
+const val DEFAULT_SHELL_PATH = "/usr/bin/bash"
 
 @Serializable
 data class SessionMeta(
@@ -155,7 +155,6 @@ class AyanaStorage(private val root: File) {
     private val json = Json { ignoreUnknownKeys = true }
 
     private val sessionsDir = File(root, "sessions")
-    private val shellDir = File(root, "shell")
     private val homeDir = File(root, "home")
 
     private val indexFile get() = File(sessionsDir, "index.json")
@@ -229,15 +228,6 @@ class AyanaStorage(private val root: File) {
     }
 
     // ----------------------------------------------------------------- files
-
-    fun ensureShellRc(assetBytes: ByteArray): File {
-        shellDir.mkdirs()
-        val rc = File(shellDir, "mkshrc")
-        if (!rc.exists() || !rc.readBytes().contentEquals(assetBytes)) {
-            rc.writeBytes(assetBytes)
-        }
-        return rc
-    }
 
     fun shellHome(): File = homeDir
 

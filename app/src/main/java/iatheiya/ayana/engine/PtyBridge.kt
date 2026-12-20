@@ -10,8 +10,18 @@ internal object PtyBridge {
         System.loadLibrary("ayana")
     }
 
-    /** Returns [masterFd, childPid], or null on failure. Shell path overrides SHELL env. */
-    external fun createPty(rows: Int, cols: Int, homePath: String, rcPath: String, shellPath: String): IntArray?
+    /**
+     * Spawns [execPath] attached to a new PTY with explicit [argv], [envp], and
+     * initial [workDir]. Returns [masterFd, childPid], or null on failure.
+     */
+    external fun spawnPty(
+        rows: Int,
+        cols: Int,
+        execPath: String,
+        argv: Array<String>,
+        envp: Array<String>,
+        workDir: String,
+    ): IntArray?
 
     external fun writePty(fd: Int, data: ByteArray): Boolean
 
@@ -19,6 +29,8 @@ internal object PtyBridge {
     external fun readPty(fd: Int, buffer: ByteArray): Int
 
     external fun resizePty(fd: Int, pid: Int, rows: Int, cols: Int)
+
+    external fun killProcessGroup(pid: Int, sig: Int)
 
     external fun closePty(fd: Int)
 

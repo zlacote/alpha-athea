@@ -1,26 +1,23 @@
 /*
- * Minimal PTY bridge for Ayana.
+ * Native PTY bridge for Ayana.
  *
- * Android exposes no public API for attaching a child process to a
- * pseudo-terminal, so every terminal emulator ships a tiny native shim.
- * This file is that shim: forkpty + execve of the system shell, plus
- * blocking read/write helpers.
+ * Allocates a pseudo-terminal via forkpty(), resets Android Zygote signal state
+ * in the child, switches to the requested working directory, and execve()s the
+ * container runtime (libayanart.so) directly with caller-supplied argv and envp.
  *
- * Echo is disabled on the master side so the UI can render command
- * bubbles without duplicated input. The shell receives an ENV variable
- * pointing at the app-provided rc file, which installs shell-integration
- * marks (OSC 133) so the app can locate command boundaries.
+ * Echo is disabled on the master side so Ayana's UI renders command bubbles
+ * without duplicated input while interactive bash emits OSC 133/7 marks.
  */
+#include <errno.h>
 #include <jni.h>
 #include <pty.h>
-#include <unistd.h>
-#include <errno.h>
-#include <stdio.h>
-#include <string.h>
-#include <termios.h>
 #include <signal.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
 
 static void throw_io_exception(JNIEnv *env, const char *message) {
     jclass cls = (*env)->FindClass(env, "java/io/IOException");
@@ -29,99 +26,138 @@ static void throw_io_exception(JNIEnv *env, const char *message) {
     }
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_iatheiya_ayana_engine_PtyBridge_createPty(JNIEnv *env, jobject thiz,
+static char **copy_string_array(JNIEnv *env, jobjectArray arr, jsize *out_len) {
+    if (arr == NULL) {
+        if (out_len) *out_len = 0;
+        return (char **) calloc(1, sizeof(char *));
+    }
+    jsize n = (*env)->GetArrayLength(env, arr);
+    if (n < 0) n = 0;
+    char **vec = (char **) calloc((size_t) n + 1u, sizeof(char *));
+    if (vec == NULL) return NULL;
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring) (*env)->GetObjectArrayElement(env, arr, i);
+        if (js == NULL) {
+            vec[i] = strdup("");
+        } else {
+            const char *utf = (*env)->GetStringUTFChars(env, js, NULL);
+            vec[i] = utf ? strdup(utf) : strdup("");
+            if (utf) (*env)->ReleaseStringUTFChars(env, js, utf);
+            (*env)->DeleteLocalRef(env, js);
+        }
+        if (vec[i] == NULL) {
+            for (jsize j = 0; j < i; j++) free(vec[j]);
+            free(vec);
+            return NULL;
+        }
+    }
+    vec[n] = NULL;
+    if (out_len) *out_len = n;
+    return vec;
+}
+
+static void free_string_array(char **vec) {
+    if (vec == NULL) return;
+    for (size_t i = 0; vec[i] != NULL; i++) {
+        free(vec[i]);
+    }
+    free(vec);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_iatheiya_ayana_engine_PtyBridge_spawnPty(JNIEnv *env, jobject thiz,
                                               jint rows, jint cols,
-                                              jstring home_path,
-                                              jstring rc_path,
-                                              jstring shell_path) {
+                                              jstring exec_path,
+                                              jobjectArray argv_arr,
+                                              jobjectArray envp_arr,
+                                              jstring work_dir) {
     (void) thiz;
-    const char *home = (*env)->GetStringUTFChars(env, home_path, NULL);
-    if (home == NULL) {
+    if (exec_path == NULL) {
+        throw_io_exception(env, "execPath is null");
         return NULL;
     }
-    const char *rc = (*env)->GetStringUTFChars(env, rc_path, NULL);
-    if (rc == NULL) {
-        (*env)->ReleaseStringUTFChars(env, home_path, home);
+
+    const char *exec_utf = (*env)->GetStringUTFChars(env, exec_path, NULL);
+    if (exec_utf == NULL) return NULL;
+    char *exec_copy = strdup(exec_utf);
+    (*env)->ReleaseStringUTFChars(env, exec_path, exec_utf);
+    if (exec_copy == NULL) {
+        throw_io_exception(env, "out of memory");
         return NULL;
     }
-    jboolean shell_allocated = JNI_FALSE;
-    const char *shell = NULL;
-    if (shell_path != NULL) {
-        shell = (*env)->GetStringUTFChars(env, shell_path, NULL);
-        if (shell != NULL) shell_allocated = JNI_TRUE;
+
+    char *cwd_copy = NULL;
+    if (work_dir != NULL) {
+        const char *cwd_utf = (*env)->GetStringUTFChars(env, work_dir, NULL);
+        if (cwd_utf != NULL) {
+            if (cwd_utf[0] != '\0') cwd_copy = strdup(cwd_utf);
+            (*env)->ReleaseStringUTFChars(env, work_dir, cwd_utf);
+        }
     }
-    if (shell == NULL || shell[0] == '\0') {
-        if (shell_allocated) (*env)->ReleaseStringUTFChars(env, shell_path, shell);
-        shell_allocated = JNI_FALSE;
-        shell = "/system/bin/sh";
+
+    jsize argc = 0;
+    jsize envc = 0;
+    char **argv = copy_string_array(env, argv_arr, &argc);
+    char **envp = copy_string_array(env, envp_arr, &envc);
+    if (argv == NULL || envp == NULL || argc == 0) {
+        free(exec_copy);
+        free(cwd_copy);
+        free_string_array(argv);
+        free_string_array(envp);
+        throw_io_exception(env, "invalid argv/envp");
+        return NULL;
     }
 
     int master = -1;
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
-    ws.ws_row = (unsigned short) rows;
-    ws.ws_col = (unsigned short) cols;
-
-    char home_entry[512];
-    char tmpdir_entry[512];
-    char env_entry[512];
-    char shell_entry[512];
-    char path_entry[] = "PATH=/data/local/tmp/bin:/system/bin:/system/xbin:/vendor/bin";
-    char term_entry[] = "TERM=xterm-256color";
-    // shell already resolved above; build SHELL env
-    snprintf(shell_entry, sizeof(shell_entry), "SHELL=%s", shell);
-
-    snprintf(home_entry, sizeof(home_entry), "HOME=%s", home);
-    snprintf(tmpdir_entry, sizeof(tmpdir_entry), "TMPDIR=%s", home);
-    snprintf(env_entry, sizeof(env_entry), "ENV=%s", rc);
+    ws.ws_row = (unsigned short) (rows > 0 ? rows : 24);
+    ws.ws_col = (unsigned short) (cols > 0 ? cols : 80);
 
     pid_t pid = forkpty(&master, NULL, NULL, &ws);
     if (pid < 0) {
-        (*env)->ReleaseStringUTFChars(env, rc_path, rc);
-        (*env)->ReleaseStringUTFChars(env, home_path, home);
-        if (shell_allocated) (*env)->ReleaseStringUTFChars(env, shell_path, shell);
+        free(exec_copy);
+        free(cwd_copy);
+        free_string_array(argv);
+        free_string_array(envp);
         throw_io_exception(env, "forkpty failed");
         return NULL;
     }
 
     if (pid == 0) {
-        if (chdir(home) != 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTSTP, SIG_DFL);
+        signal(SIGTTIN, SIG_DFL);
+        signal(SIGTTOU, SIG_DFL);
+
+        if (cwd_copy != NULL && chdir(cwd_copy) != 0) {
+            /* Runtime falls back to container root if workDir is absent. */
         }
-        // Use basename of shell for argv[0]
-        const char *shell_name = strrchr(shell, '/');
-        shell_name = shell_name ? shell_name + 1 : shell;
-        char *argv[] = { (char *) shell_name, (char *) "-l", NULL };
-        char *envp[] = {
-            home_entry,
-            tmpdir_entry,
-            env_entry,
-            path_entry,
-            shell_entry,
-            term_entry,
-            NULL
-        };
-        execve(shell, argv, envp);
+        execve(exec_copy, argv, envp);
         _exit(127);
     }
 
-    /*
-     * Parent: suppress all echo, including ECHONL - the line discipline
-     * echoes a bare newline even with ECHO off, which would surface as
-     * ghost one-line output blocks for every submitted command.
-     */
     struct termios tio;
     if (tcgetattr(master, &tio) == 0) {
         tio.c_lflag &= ~(ECHO | ECHOE | ECHOK | ECHONL);
         tcsetattr(master, TCSANOW, &tio);
     }
 
-    (*env)->ReleaseStringUTFChars(env, rc_path, rc);
-    (*env)->ReleaseStringUTFChars(env, home_path, home);
-    if (shell_allocated) (*env)->ReleaseStringUTFChars(env, shell_path, shell);
+    free(exec_copy);
+    free(cwd_copy);
+    free_string_array(argv);
+    free_string_array(envp);
 
     jintArray out = (*env)->NewIntArray(env, 2);
     if (out == NULL) {
+        close(master);
+        kill(-pid, SIGKILL);
         return NULL;
     }
     jint vals[2];
@@ -133,23 +169,17 @@ Java_iatheiya_ayana_engine_PtyBridge_createPty(JNIEnv *env, jobject thiz,
 
 JNIEXPORT jboolean JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_writePty(JNIEnv *env, jobject thiz,
-                                             jint fd, jbyteArray data) {
+                                              jint fd, jbyteArray data) {
     (void) thiz;
     jsize len = (*env)->GetArrayLength(env, data);
-    if (len <= 0) {
-        return JNI_TRUE;
-    }
+    if (len <= 0) return JNI_TRUE;
     jbyte *buf = (*env)->GetByteArrayElements(env, data, NULL);
-    if (buf == NULL) {
-        return JNI_FALSE;
-    }
+    if (buf == NULL) return JNI_FALSE;
     jsize off = 0;
     while (off < len) {
-        ssize_t n = write((int) fd, buf + off, (size_t)(len - off));
+        ssize_t n = write((int) fd, buf + off, (size_t) (len - off));
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             (*env)->ReleaseByteArrayElements(env, data, buf, JNI_ABORT);
             throw_io_exception(env, "write failed");
             return JNI_FALSE;
@@ -162,71 +192,67 @@ Java_iatheiya_ayana_engine_PtyBridge_writePty(JNIEnv *env, jobject thiz,
 
 JNIEXPORT jint JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_readPty(JNIEnv *env, jobject thiz,
-                                            jint fd, jbyteArray buffer) {
+                                             jint fd, jbyteArray buffer) {
     (void) thiz;
     jsize cap = (*env)->GetArrayLength(env, buffer);
-    if (cap <= 0) {
-        return -1;
-    }
+    if (cap <= 0) return -1;
     jbyte *buf = (*env)->GetByteArrayElements(env, buffer, NULL);
-    if (buf == NULL) {
-        return -1;
-    }
+    if (buf == NULL) return -1;
     ssize_t n;
     do {
         n = read((int) fd, buf, (size_t) cap);
     } while (n < 0 && errno == EINTR);
-    /* Mode 0: copy the read bytes back into the Java array. */
     (*env)->ReleaseByteArrayElements(env, buffer, buf, 0);
-    if (n < 0) {
-        return -1;
-    }
-    return (jint) n;
+    return (n < 0) ? -1 : (jint) n;
 }
 
 JNIEXPORT void JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_resizePty(JNIEnv *env, jobject thiz,
-                                              jint fd, jint pid,
-                                              jint rows, jint cols) {
+                                               jint fd, jint pid,
+                                               jint rows, jint cols) {
     (void) env;
     (void) thiz;
     struct winsize ws;
     memset(&ws, 0, sizeof(ws));
-    ws.ws_row = (unsigned short) rows;
-    ws.ws_col = (unsigned short) cols;
+    ws.ws_row = (unsigned short) (rows > 0 ? rows : 24);
+    ws.ws_col = (unsigned short) (cols > 0 ? cols : 80);
     ioctl((int) fd, TIOCSWINSZ, &ws);
-    kill((pid_t) pid, SIGWINCH);
+    if (pid > 0) {
+        if (kill((pid_t) (-pid), SIGWINCH) != 0) {
+            kill((pid_t) pid, SIGWINCH);
+        }
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_iatheiya_ayana_engine_PtyBridge_killProcessGroup(JNIEnv *env, jobject thiz,
+                                                      jint pid, jint sig) {
+    (void) env;
+    (void) thiz;
+    if (pid <= 0) return;
+    kill((pid_t) (-pid), (int) sig);
+    kill((pid_t) pid, (int) sig);
 }
 
 JNIEXPORT void JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_closePty(JNIEnv *env, jobject thiz, jint fd) {
     (void) env;
     (void) thiz;
-    close((int) fd);
+    if (fd >= 0) close((int) fd);
 }
 
-/*
- * Blocking waitpid with the exit status already decoded: non-negative =
- * exit code, negative = killed by signal N. Java has no public API for
- * reaping a forked child, so this lives next to the fork itself.
- */
 JNIEXPORT jint JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_waitPid(JNIEnv *env, jobject thiz, jint pid) {
     (void) env;
     (void) thiz;
+    if (pid <= 0) return -1;
     int status = 0;
     pid_t r;
     do {
         r = waitpid((pid_t) pid, &status, 0);
     } while (r < 0 && errno == EINTR);
-    if (r < 0) {
-        return -1;
-    }
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status)) {
-        return -WTERMSIG(status);
-    }
+    if (r < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return -WTERMSIG(status);
     return -1;
 }

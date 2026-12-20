@@ -20,7 +20,8 @@ import iatheiya.ayana.data.AyanaSettings
 import iatheiya.ayana.data.CustomKey
 import iatheiya.ayana.data.FONT_CUSTOM
 import iatheiya.ayana.data.INTRO_UNSET
-import iatheiya.ayana.engine.NativeShellEngine
+import iatheiya.ayana.engine.AyanaContainerRuntime
+import iatheiya.ayana.engine.AyanaShellEngine
 import iatheiya.ayana.session.Attachments
 import iatheiya.ayana.session.CommandRecall
 import iatheiya.ayana.session.ComposerText
@@ -87,12 +88,14 @@ data class UiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = AyanaStorage(application.filesDir)
+    private val containerRuntime = AyanaContainerRuntime(application)
 
     private val workspace = Workspace(
         storage = storage,
         scope = viewModelScope,
-        engines = EngineFactory { shellPath -> createEngine(application, shellPath) },
+        engines = EngineFactory { shellPath -> createEngine(shellPath) },
         defaultSessionName = { number -> application.getString(R.string.default_session_name, number) },
+        virtualHome = CONTAINER_HOME,
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -263,17 +266,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setGreetingAnimated(value: Boolean) = workspace.updateSettings { it.copy(greetingAnimated = value) }
 
-    private fun createEngine(app: Application, shellPath: String): TerminalEngine =
-        NativeShellEngine(
-            homeDir = storage.shellHome().absolutePath,
-            rcPath = storage.ensureShellRc(readShellAsset(app)).absolutePath,
-            shellPath = shellPath,
-        )
-
-    private fun readShellAsset(app: Application): ByteArray =
-        runCatching {
-            app.assets.open(SHELL_ASSET).use { it.readBytes() }
-        }.getOrDefault(ByteArray(0))
+    private fun createEngine(shellPath: String): TerminalEngine =
+        AyanaShellEngine(runtime = containerRuntime, requestedShellPath = shellPath)
 
     // ----------------------------------------------------------------- sessions
 
@@ -599,12 +593,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }.getOrNull() ?: "file"
         val safeName = Attachments.safeName(name)
-        val dir = File(context.filesDir, "attachments").apply { mkdirs() }
-        val target = File(dir, "${System.nanoTime()}_$safeName")
+        val dir = containerRuntime.attachmentsDir()
+        val fileName = "${System.nanoTime()}_$safeName"
+        val target = File(dir, fileName)
         resolver.openInputStream(uri)?.use { input ->
             target.outputStream().use { output -> input.copyTo(output) }
         } ?: throw IllegalStateException("cannot open $uri")
-        return target.absolutePath to safeName
+        return "$CONTAINER_ATTACHMENTS_DIR/$fileName" to safeName
     }
 
 
@@ -919,6 +914,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         iatheiya.ayana.CommandKeepAliveService.stop(getApplication())
         workspace.close()
+        containerRuntime.shutdown()
         super.onCleared()
     }
 
@@ -930,7 +926,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val STORAGE_SCAN_CHARS = 4_000
 
         const val KEEPALIVE_DELAY_MS = 1000L
-        const val SHELL_ASSET = "mkshrc"
+        const val CONTAINER_HOME = "/root"
+        const val CONTAINER_ATTACHMENTS_DIR = "/root/.ayana/attachments"
     }
 
     class Factory(private val app: Application) : ViewModelProvider.Factory {
