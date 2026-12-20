@@ -115,14 +115,12 @@ struct ayana_thread_slot *ayana_stacks_from_sp(const struct ayana_stack_pool *sp
 struct ayana_thread_slot *ayana_stacks_find_by_tid(const struct ayana_stack_pool *sp, uint32_t tid_real) {
   if (!sp || tid_real == 0u) return NULL;
   uint32_t carved = __atomic_load_n(&sp->carved, __ATOMIC_ACQUIRE);
-  struct ayana_thread_slot *first_active = NULL;
   for (uint32_t i = 0; i < carved; i++) {
     struct ayana_thread_slot *s = slot_at_index(sp, i);
     if (__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) == 0u) continue;
-    if (!first_active) first_active = s;
     if (s->thread.tid_real == tid_real) return s;
   }
-  return first_active;
+  return NULL;
 }
 
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,

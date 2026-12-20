@@ -99,6 +99,7 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_MMAP           222
 #define NR_MADVISE        233
 #define MADV_DONTNEED_VAL 4L
+#define PROT_READ_V       1L /* PROT_READ */
 #define NR_MPROTECT       226
 #define NR_PRLIMIT64      261
 #define NR_SECCOMP        277
@@ -462,18 +463,23 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
   __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);
 }
 
-/* C entry reached from ayana_stub_c_trampoline (patched syscall sites, 4.8).
- * All caller-saved GPRs (x1..x15, x18, x29, x30), NZCV, and q0..q31 are saved
- * and restored by ayana_stub_c_trampoline; only x0 returns the syscall result. */
-long ayana_stub_dispatch_c(long nr, long *args6, uint64_t stub_ret_pc,
-                           uint64_t kind, uint64_t orig_user_sp) {
+/* Minimal slot lookup called by ayana_stub_c_trampoline before stack switch. */
+struct ayana_thread_slot *ayana_stub_find_slot_c(void) {
   uint32_t tid = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
-  struct ayana_thread_slot *slot = ayana_stacks_find_by_tid(&g_stack_pool, tid);
-  if (!slot) {
-    /* No thread context means no policy: refuse (-ENOSYS), never run unfiltered. */
-    return -38L;
-  }
+  return ayana_stacks_find_by_tid(&g_stack_pool, tid);
+}
+
+/* C entry reached from ayana_stub_c_trampoline on the thread's 128 KB runtime
+ * stack (execution-model 4.8). Masks async signals across runtime execution,
+ * enforces guest seccomp on all entries when active, and re-verifies policy
+ * before any raw gate call. */
+long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
+                           uint64_t stub_ret_pc, uint64_t kind, uint64_t orig_user_sp) {
+  if (!slot) return -38L;
   struct ayana_thread *t = &slot->thread;
+
+  uint64_t blk_async = ~AYANA_SIG_PROTECTED_MASK;
+  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&blk_async, 0, 8, 0, 0);
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = orig_user_sp;
 
@@ -491,6 +497,14 @@ long ayana_stub_dispatch_c(long nr, long *args6, uint64_t stub_ret_pc,
     target = t->header->gate_entry;
   } else {
     target = t->header->engine_entry;
+  }
+
+  /* Enforce guest seccomp across ALL stub entries when a program filter is active. */
+  if ((t->cond_flags & AYANA_COND_PROG_FILTER) != 0u) {
+    enum ayana_dispatch_kind rk = ayana_dispatch_route((uint32_t)nr, t->cond_flags, t->platform_blocked);
+    if (rk == AYANA_DISP_PROG_SECCOMP) {
+      target = t->header->prog_seccomp_entry;
+    }
   }
 
   long ret = 0;
@@ -520,8 +534,6 @@ long ayana_stub_dispatch_c(long nr, long *args6, uint64_t stub_ret_pc,
   }
 
   if (ran) {
-    /* The raw gate is used only when policy routes this nr directly. The entry
-     * the caller jumped through cannot widen that decision. */
     int raw_ok = (target == t->header->gate_entry) &&
                  (ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
                   AYANA_DISP_DIRECT);
@@ -531,7 +543,10 @@ long ayana_stub_dispatch_c(long nr, long *args6, uint64_t stub_ret_pc,
       ret = ayana_engine_syscall(t, nr, args, (unsigned long)stub_ret_pc);
     }
   }
+
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+  uint64_t restore_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
+  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&restore_mask, 0, 8, 0, 0);
   return ret;
 }
 
@@ -623,7 +638,9 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     } else if (nr == NR_EXIT && !t->is_vfork_child && t->tid_real != t->pid_real) {
       ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
       ayana_thread_exit_on_user_stack(args[0], (uint64_t)uc->uc_mcontext.sp, &g_stack_pool, slot);
-    } else if (target == t->header->gate_entry) {
+    } else if (target == t->header->gate_entry &&
+               ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
+                   AYANA_DISP_DIRECT) {
       ret = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
     } else {
       ret = ayana_engine_syscall(t, nr, args, site);
@@ -1084,6 +1101,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_init_scfg.init_no_new_privs = from_token ? g_init_tok.virt_no_new_privs : 0u;
   g_init_scfg.init_dumpable = from_token ? g_init_tok.virt_dumpable : 1u;
   g_init_scfg.generation = from_token ? g_init_tok.generation : 0u;
+  g_init_scfg.protect_dispatch = 1u;
 
   ayana_engine_init(t, -1);
   ayana_min_engine_setup(t, &g_init_scfg);
@@ -1097,6 +1115,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
   }
   ayana_dispatch_fill(own_tbl, t->cond_flags, &g_platform_blocked, &g_init_scfg.disp_targets);
   ayana_dispatch_fill_doorbell(bell_tbl, hdr->doorbell_entry);
+  ayana_gate(NR_MPROTECT, (long)(uintptr_t)own_tbl, (long)page_size, PROT_READ_V, 0, 0, 0);
+  ayana_gate(NR_MPROTECT, (long)(uintptr_t)bell_tbl, (long)page_size, PROT_READ_V, 0, 0, 0);
 
   int need_filter = !(from_token && (g_init_tok.flags & AYANA_TOK_F_FILTER_INSTALLED) != 0u);
   rt_install_signals_and_seccomp(slot0, need_filter);

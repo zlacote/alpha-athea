@@ -49,6 +49,7 @@ struct ayana_min_setup_cfg {
   uint32_t init_no_new_privs;
   uint32_t init_dumpable;
   uint32_t generation;
+  uint32_t protect_dispatch;
 };
 
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);

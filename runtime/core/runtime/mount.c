@@ -98,6 +98,17 @@ void ayana_mount_init(struct ayana_mount_table *mt,
   ayana_mount_add(mt, "/proc", "/proc", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
   ayana_mount_add(mt, "/sys", "/sys", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
   ayana_mount_add(mt, "/dev", "/dev", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
+  {
+    /* Android has no /dev/shm; back /dev/shm inside container rootfs for POSIX
+     * sem_open / shm_open (Python multiprocessing.Lock, glibc semaphores). */
+    size_t rl = ayana_strlen(mt->root_real);
+    if (rl + 9u < AYANA_MOUNT_RPATH_MAX) {
+      char shm_real[AYANA_MOUNT_RPATH_MAX];
+      ayana_memcpy(shm_real, mt->root_real, rl);
+      ayana_memcpy(shm_real + rl, "/dev/shm", 9u);
+      ayana_mount_add(mt, "/dev/shm", shm_real, AYANA_MNT_DIR, 0u, -1);
+    }
+  }
   ayana_mount_add(mt, "/system", "/system", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/apex", "/apex", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/vendor", "/vendor", AYANA_MNT_PASSTHROUGH, 0u, -1);

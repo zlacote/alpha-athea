@@ -52,6 +52,7 @@ struct ayana_thread_slot {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_base) == 0x18, "slot alt_stack_base offset");
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_size) == 0x20, "slot alt_stack_size offset");
+_Static_assert(offsetof(struct ayana_thread_slot, rt_stack_top)   == 0x28, "slot rt_stack_top offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");

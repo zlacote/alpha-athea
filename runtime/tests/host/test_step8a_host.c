@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -21,6 +22,7 @@
 #include "ayana/dispatch.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/patch.h"
+#include "ayana/stacks.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -252,6 +254,25 @@ int main(void) {
   unlink(lock_p);
   unlink(state_p);
   rmdir(tmpdir);
+
+  /* 6. Strict ayana_stacks_find_by_tid returns NULL for unknown tid (no cross-thread fallback). */
+  void *sp_mem = mmap(NULL, AYANA_SLOT_STRIDE * 2u, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (sp_mem != MAP_FAILED) {
+    uint64_t aligned_base = ((uint64_t)(uintptr_t)sp_mem + AYANA_SLOT_STRIDE - 1ULL) & ~(AYANA_SLOT_STRIDE - 1ULL);
+    struct ayana_stack_pool sp;
+    struct ayana_alloc_pool ap;
+    uint8_t ap_buf[4096];
+    ayana_alloc_pool_init(&ap, ap_buf, sizeof(ap_buf));
+    int sir = ayana_stacks_init(&sp, aligned_base, AYANA_SLOT_STRIDE, NULL, &ap);
+    struct ayana_thread_slot *sl0 = (sir == 0) ? ayana_stacks_alloc(&sp) : NULL;
+    if (sl0) sl0->thread.tid_real = 4242u;
+    check("stacks: find_by_tid matches exact tid and returns NULL on unknown tid",
+          sir == 0 && sl0 != NULL &&
+          ayana_stacks_find_by_tid(&sp, 4242u) == sl0 &&
+          ayana_stacks_find_by_tid(&sp, 9999u) == NULL);
+    munmap(sp_mem, AYANA_SLOT_STRIDE * 2u);
+  }
 
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);
   printf("test_step8a_host: %s\n", g_failures == 0 ? "OK" : "FAIL");

@@ -69,6 +69,7 @@ internal class RootfsInstaller(private val context: Context) {
             File(rootfsDir, "etc/apt/apt.conf.d"),
             File(rootfsDir, "usr/local/libexec"),
             File(rootfsDir, "tmp"),
+            File(rootfsDir, "dev/shm"),
             File(rootfsDir, "var/lib/apt/lists/partial"),
             File(rootfsDir, "var/cache/apt/archives/partial"),
         )
@@ -76,6 +77,7 @@ internal class RootfsInstaller(private val context: Context) {
             if (!dir.isDirectory) dir.mkdirs()
         }
         runCatching { Os.chmod(File(rootfsDir, "tmp").path, 0x3ff) } // 01777
+        runCatching { Os.chmod(File(rootfsDir, "dev/shm").path, 0x3ff) } // 01777
     }
 
     private fun syncBashrc() {

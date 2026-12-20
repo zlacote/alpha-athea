@@ -370,7 +370,7 @@ ayana_stub_gate_entry:
 
 .balign 16
 ayana_stub_c_trampoline:
-  sub sp, sp, #0x2a0
+  sub sp, sp, #0x2b0
   stp x0,  x1,  [sp, #0x00]
   stp x2,  x3,  [sp, #0x10]
   stp x4,  x5,  [sp, #0x20]
@@ -382,47 +382,66 @@ ayana_stub_c_trampoline:
   mrs x17, nzcv
   stp x18, x17, [sp, #0x80]
   stp x29, x30, [sp, #0x90]
-  stp q0,  q1,  [sp, #0x0a0]
-  stp q2,  q3,  [sp, #0x0c0]
-  stp q4,  q5,  [sp, #0x0e0]
-  stp q6,  q7,  [sp, #0x100]
-  stp q8,  q9,  [sp, #0x120]
-  stp q10, q11, [sp, #0x140]
-  stp q12, q13, [sp, #0x160]
-  stp q14, q15, [sp, #0x180]
-  stp q16, q17, [sp, #0x1a0]
-  stp q18, q19, [sp, #0x1c0]
-  stp q20, q21, [sp, #0x1e0]
-  stp q22, q23, [sp, #0x200]
-  stp q24, q25, [sp, #0x220]
-  stp q26, q27, [sp, #0x240]
-  stp q28, q29, [sp, #0x260]
-  stp q30, q31, [sp, #0x280]
+  stp x19, x20, [sp, #0xa0]
+  stp q0,  q1,  [sp, #0x0b0]
+  stp q2,  q3,  [sp, #0x0d0]
+  stp q4,  q5,  [sp, #0x0f0]
+  stp q6,  q7,  [sp, #0x110]
+  stp q8,  q9,  [sp, #0x130]
+  stp q10, q11, [sp, #0x150]
+  stp q12, q13, [sp, #0x170]
+  stp q14, q15, [sp, #0x190]
+  stp q16, q17, [sp, #0x1b0]
+  stp q18, q19, [sp, #0x1d0]
+  stp q20, q21, [sp, #0x1f0]
+  stp q22, q23, [sp, #0x210]
+  stp q24, q25, [sp, #0x230]
+  stp q26, q27, [sp, #0x250]
+  stp q28, q29, [sp, #0x270]
+  stp q30, q31, [sp, #0x290]
 
-  /* Call long ayana_stub_dispatch_c(nr, args6_ptr, stub_ret_pc, kind, orig_user_sp). */
-  mov x0, x8
-  mov x1, sp
-  mov x2, x30
-  mov x3, x16
-  add x4, sp, #0x2c0
+  mov x19, sp
+  mov x20, x16
+
+  /* Find current thread slot; refuse (-ENOSYS) without running C on user stack if missing. */
+  bl ayana_stub_find_slot_c
+  cbnz x0, 1f
+  mov x0, #-38
+  b 2f
+
+1:
+  /* Switch onto this thread's 128 KB runtime stack (slot->rt_stack_top at +0x28). */
+  ldr x9, [x0, #0x28]
+  mov sp, x9
+
+  /* Call long ayana_stub_dispatch_c(slot, nr, args6_ptr, stub_ret_pc, kind, orig_user_sp). */
+  ldr x1, [x19, #0x40]    /* x8 (syscall nr) */
+  mov x2, x19             /* args6_ptr (&saved x0..x5) */
+  ldr x3, [x19, #0x98]    /* saved x30 (stub_ret_pc) */
+  mov x4, x20             /* entry kind */
+  add x5, x19, #0x2d0     /* orig_user_sp (frame 0x2b0 + stub 0x20) */
   bl ayana_stub_dispatch_c
 
-  ldp q0,  q1,  [sp, #0x0a0]
-  ldp q2,  q3,  [sp, #0x0c0]
-  ldp q4,  q5,  [sp, #0x0e0]
-  ldp q6,  q7,  [sp, #0x100]
-  ldp q8,  q9,  [sp, #0x120]
-  ldp q10, q11, [sp, #0x140]
-  ldp q12, q13, [sp, #0x160]
-  ldp q14, q15, [sp, #0x180]
-  ldp q16, q17, [sp, #0x1a0]
-  ldp q18, q19, [sp, #0x1c0]
-  ldp q20, q21, [sp, #0x1e0]
-  ldp q22, q23, [sp, #0x200]
-  ldp q24, q25, [sp, #0x220]
-  ldp q26, q27, [sp, #0x240]
-  ldp q28, q29, [sp, #0x260]
-  ldp q30, q31, [sp, #0x280]
+  mov sp, x19
+
+2:
+  ldp q0,  q1,  [sp, #0x0b0]
+  ldp q2,  q3,  [sp, #0x0d0]
+  ldp q4,  q5,  [sp, #0x0f0]
+  ldp q6,  q7,  [sp, #0x110]
+  ldp q8,  q9,  [sp, #0x130]
+  ldp q10, q11, [sp, #0x150]
+  ldp q12, q13, [sp, #0x170]
+  ldp q14, q15, [sp, #0x190]
+  ldp q16, q17, [sp, #0x1b0]
+  ldp q18, q19, [sp, #0x1d0]
+  ldp q20, q21, [sp, #0x1f0]
+  ldp q22, q23, [sp, #0x210]
+  ldp q24, q25, [sp, #0x230]
+  ldp q26, q27, [sp, #0x250]
+  ldp q28, q29, [sp, #0x270]
+  ldp q30, q31, [sp, #0x290]
+  ldp x19, x20, [sp, #0xa0]
   ldp x29, x30, [sp, #0x90]
   ldp x18, x17, [sp, #0x80]
   msr nzcv, x17
@@ -434,5 +453,5 @@ ayana_stub_c_trampoline:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
-  add sp, sp, #0x2a0
+  add sp, sp, #0x2b0
   ret

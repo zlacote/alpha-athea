@@ -75,6 +75,7 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
   if (g_force_linkat_eacces && nr == 37) return -EACCES;
   long h = -1;
   switch (nr) {
+    case 5:   h = __NR_setxattr; break;
     case 6:   h = __NR_lsetxattr; break;
     case 7:   h = __NR_fsetxattr; break;
     case 8:   h = __NR_getxattr; break;
@@ -959,6 +960,132 @@ int main(void) {
     snprintf(d_ay, sizeof(d_ay), "%s/.ayana", rootdir);
     rmdir(d_hl);
     rmdir(d_ay);
+  }
+
+  /* ------------------------------------------------------------------
+   * 10. Step 1.0.8 regressions: /dev/shm container mount, O_PATH
+   *     fchownat(AT_EMPTY_PATH) & chmod(/proc/self/fd/<fd>), and
+   *     symlink-to-/.ayana escape defense.
+   * ------------------------------------------------------------------ */
+  {
+    char d_dev[300], d_shm[320];
+    snprintf(d_dev, sizeof(d_dev), "%s/dev", rootdir);
+    snprintf(d_shm, sizeof(d_shm), "%s/dev/shm", rootdir);
+    mkdir(d_dev, 0755);
+    mkdir(d_shm, 0777);
+    long a_shm[6] = { AT_FDCWD, (long)(uintptr_t)"/dev/shm/sem.pymp", O_CREAT | O_RDWR | O_TRUNC, 0600, 0, 0 };
+    long sfd = ayana_engine_syscall(&t, 56 /* openat */, a_shm, 0);
+    int shm_ok = 0;
+    if (sfd >= 0) {
+      ssize_t w = write((int)sfd, "SEM1", 4);
+      close((int)sfd);
+      char real_sem[360];
+      snprintf(real_sem, sizeof(real_sem), "%s/sem.pymp", d_shm);
+      struct stat st_s;
+      shm_ok = (w == 4 && stat(real_sem, &st_s) == 0 && st_s.st_size == 4);
+      unlink(real_sem);
+    }
+    rmdir(d_shm);
+    rmdir(d_dev);
+    check("dev_shm: /dev/shm backed by rootfs/dev/shm for POSIX semaphores", shm_ok);
+
+    long a_mkop[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/op_dir", 0755, 0, 0, 0 };
+    long mk_op_r = ayana_engine_syscall(&t, 34 /* mkdirat */, a_mkop, 0);
+    long cur_euid = ayana_engine_syscall(&t, 175 /* geteuid */, (long[6]){0}, 0);
+    long cur_egid = ayana_engine_syscall(&t, 177 /* getegid */, (long[6]){0}, 0);
+    long a_op[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/op_dir", O_PATH | O_DIRECTORY, 0, 0, 0 };
+    long op_fd = (mk_op_r == 0) ? ayana_engine_syscall(&t, 56 /* openat */, a_op, 0) : -1;
+    long a_fc[6] = { op_fd, (long)(uintptr_t)"", cur_euid, cur_egid, 0x1000 /* AT_EMPTY_PATH */, 0 };
+    long fcr = (op_fd >= 0) ? ayana_engine_syscall(&t, 54 /* fchownat */, a_fc, 0) : -1;
+    char pfd_s[64];
+    snprintf(pfd_s, sizeof(pfd_s), "/proc/self/fd/%ld", op_fd);
+    long a_cm[6] = { AT_FDCWD, (long)(uintptr_t)pfd_s, 01777, 0, 0, 0 };
+    long cmr = (op_fd >= 0) ? ayana_engine_syscall(&t, 53 /* fchmodat */, a_cm, 0) : -1;
+    if (op_fd >= 0) close((int)op_fd);
+    long a_rmop[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/op_dir", AT_REMOVEDIR, 0, 0, 0 };
+    ayana_engine_syscall(&t, 35 /* unlinkat */, a_rmop, 0);
+    check("opath_meta: fchownat(AT_EMPTY_PATH) and fchmodat(/proc/self/fd/<fd>, 01777) return 0",
+          op_fd >= 0 && fcr == 0 && cmr == 0);
+
+    char d_ay2[300], d_cc2[320], f_cc2[360], s_esc[320];
+    snprintf(d_ay2, sizeof(d_ay2), "%s/.ayana", rootdir);
+    snprintf(d_cc2, sizeof(d_cc2), "%s/.ayana/cache", rootdir);
+    snprintf(f_cc2, sizeof(f_cc2), "%s/.ayana/cache/secret.sites", rootdir);
+    snprintf(s_esc, sizeof(s_esc), "%s/tmp/sneak_ay", rootdir);
+    mkdir(d_ay2, 0700);
+    mkdir(d_cc2, 0700);
+    int csf = open(f_cc2, O_CREAT | O_RDWR, 0600);
+    if (csf >= 0) close(csf);
+    int sym_r = symlink("/.ayana/cache/secret.sites", s_esc);
+
+    long a_esc_o[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/sneak_ay", O_RDONLY, 0, 0, 0 };
+    long esc_or = ayana_engine_syscall(&t, 56 /* openat */, a_esc_o, 0);
+    uint8_t sx_esc[256];
+    long a_esc_s[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/sneak_ay", 0, 0x7ff, (long)(uintptr_t)sx_esc, 0 };
+    long esc_sr = ayana_engine_syscall(&t, 291 /* statx */, a_esc_s, 0);
+    long a_forge[6] = { (long)(uintptr_t)"../.ayana/cache", AT_FDCWD, (long)(uintptr_t)"/tmp/forge_ay", 0, 0, 0 };
+    long forge_r = ayana_engine_syscall(&t, 36 /* symlinkat */, a_forge, 0);
+
+    check("ayana_sec: symlink escape into /.ayana/cache returns -ENOENT & symlinkat refused",
+          sym_r == 0 && esc_or == -ENOENT && esc_sr == -ENOENT && forge_r == -EPERM);
+
+    unlink(s_esc);
+    unlink(f_cc2);
+    rmdir(d_cc2);
+    rmdir(d_ay2);
+
+    /* 1.0.8 review: hidden-path escapes that the kernel would complete before a post-open check. */
+    char pv_ay[300], pv_cache[320], pv_file[340], pv_new[340], pv_link[320], pv_long[320];
+    snprintf(pv_ay, sizeof(pv_ay), "%s/.ayana", rootdir);
+    snprintf(pv_cache, sizeof(pv_cache), "%s/.ayana/cache", rootdir);
+    snprintf(pv_file, sizeof(pv_file), "%s/.ayana/cache/probe_victim", rootdir);
+    snprintf(pv_new, sizeof(pv_new), "%s/.ayana/cache/probe_new", rootdir);
+    snprintf(pv_link, sizeof(pv_link), "%s/tmp/probe_root", rootdir);
+    snprintf(pv_long, sizeof(pv_long), "%s/tmp/probe_long", rootdir);
+    mkdir(pv_ay, 0700);
+    mkdir(pv_cache, 0700);
+    int pvf = open(pv_file, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (pvf >= 0) { (void)!write(pvf, "victim-data-12", 14); close(pvf); }
+
+    /* A 287-byte symlink target that names .ayana does not fit the 256-byte copy: refused, not linked. */
+    char pv_tgt[400];
+    size_t pn = 0;
+    pv_tgt[pn++] = '/';
+    for (int i = 0; i < 130; i++) { pv_tgt[pn++] = '.'; pv_tgt[pn++] = '/'; }
+    memcpy(pv_tgt + pn, ".ayana/cache/probe_victim", 26);
+    pn += 26;
+    pv_tgt[pn] = '\0';
+    long a_lt[6] = { (long)(uintptr_t)pv_tgt, AT_FDCWD, (long)(uintptr_t)"/tmp/probe_long", 0, 0, 0 };
+    long lt_r = ayana_engine_syscall(&t, 36 /* symlinkat */, a_lt, 0);
+    unlink(pv_long);
+    check("ayana_sec: symlinkat with a >=256-byte target naming .ayana returns -EPERM", lt_r == -EPERM);
+
+    /* A symlink to / does not spell .ayana, but O_TRUNC through it must not touch /.ayana. */
+    unlink(pv_link);
+    int psym = symlink("/", pv_link);
+    long a_tr[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/probe_root/.ayana/cache/probe_victim", O_WRONLY | O_TRUNC, 0, 0, 0 };
+    long tr_r = ayana_engine_syscall(&t, 56 /* openat */, a_tr, 0);
+    if (tr_r >= 0) close((int)tr_r);
+    struct stat pst;
+    long vsize = (stat(pv_file, &pst) == 0) ? (long)pst.st_size : -1L;
+    check("ayana_sec: O_TRUNC through symlink-to-/ returns -ENOENT and leaves /.ayana victim at 14 bytes",
+          psym == 0 && tr_r == -ENOENT && vsize == 14);
+
+    /* O_CREAT of a new leaf through the same link must not create anything under /.ayana. */
+    unlink(pv_new);
+    long a_cr[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/probe_root/.ayana/cache/probe_new", O_WRONLY | O_CREAT, 0600, 0, 0 };
+    long cr_r = ayana_engine_syscall(&t, 56 /* openat */, a_cr, 0);
+    if (cr_r >= 0) close((int)cr_r);
+    struct stat nst;
+    int new_exists = (stat(pv_new, &nst) == 0);
+    check("ayana_sec: O_CREAT through symlink-to-/ returns -ENOENT and creates no file under /.ayana",
+          cr_r == -ENOENT && !new_exists);
+
+    unlink(pv_link);
+    unlink(pv_new);
+    unlink(pv_file);
+    rmdir(pv_cache);
+    rmdir(pv_ay);
   }
 
   /* Clean up temporary rootfs. */
