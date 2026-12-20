@@ -52,12 +52,16 @@ struct ayana_patch_table {
   uint32_t block_count;
   uint32_t site_count;
   uint32_t retired_count;
+  uint32_t patched_live;
   struct ayana_patch_block blocks[AYANA_PATCH_MAX_BLOCKS];
   struct ayana_patch_site  sites[AYANA_PATCH_MAX_SITES];
 };
 
 /* Instruction helpers. */
 int ayana_patch_is_svc0(uint32_t insn);
+/* True iff syscall `nr` is safe to execute via a patched 64-byte stub
+ * (excludes process/thread creation, exec, exit, and signal-frame syscalls). */
+int ayana_patch_can_patch_nr(long nr);
 int ayana_patch_encode_b(uint64_t from_pc, uint64_t to_pc, uint32_t *out_insn);
 
 /* Emit the 16-instruction (64-byte) AArch64 dispatch stub at `stub_pc`
@@ -82,6 +86,9 @@ int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
 /* Reverse-lookup any PC lying inside a stub (for signal frames, stack-fault
  * fallback, and retired-block exit redirection). Returns 1 and writes
  * *out_site_pc if found, 0 otherwise. */
+/* Return 1 if `site_pc` already has an active (non-retired) patch entry. */
+int ayana_patch_has_site(const struct ayana_patch_table *pt, uint64_t site_pc);
+
 int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,
                              uint64_t *out_site_pc, int *out_is_retired);
 

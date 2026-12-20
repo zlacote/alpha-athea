@@ -9,6 +9,7 @@
 #include "ayana/dispatch.h"
 #include "ayana/engine.h"
 #include "ayana/prog_seccomp.h"
+#include "ayana/patch.h"
 #include "ayana/signals.h"
 
 struct ayana_min_setup_cfg {
@@ -51,6 +52,7 @@ struct ayana_min_setup_cfg {
   uint32_t generation;
   uint32_t protect_dispatch;
   uint64_t *disp_table_rw;
+  struct ayana_patch_table *patch_table;
 };
 
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);

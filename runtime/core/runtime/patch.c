@@ -28,6 +28,26 @@ int ayana_patch_is_svc0(uint32_t insn) {
   return (insn == AYANA_AARCH64_SVC0_INSN) ? 1 : 0;
 }
 
+int ayana_patch_can_patch_nr(long nr) {
+  if (nr < 0 || nr >= (long)AYANA_MAX_SYSCALL_NR) return 0;
+  switch (nr) {
+    case 93:  /* exit */
+    case 94:  /* exit_group */
+    case 132: /* sigaltstack */
+    case 133: /* rt_sigsuspend */
+    case 134: /* rt_sigaction */
+    case 135: /* rt_sigprocmask */
+    case 139: /* rt_sigreturn */
+    case 220: /* clone */
+    case 221: /* execve */
+    case 281: /* execveat */
+    case 435: /* clone3 */
+      return 0;
+    default:
+      return 1;
+  }
+}
+
 int ayana_patch_encode_b(uint64_t from_pc, uint64_t to_pc, uint32_t *out_insn) {
   if (!out_insn || (from_pc & 3ULL) != 0ULL || (to_pc & 3ULL) != 0ULL) return -E_INVAL;
   int64_t delta = (int64_t)(to_pc - from_pc);
@@ -189,6 +209,18 @@ int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
   *out_branch_insn = br_insn;
   pt_unlock(pt);
   return sslot;
+}
+
+int ayana_patch_has_site(const struct ayana_patch_table *pt, uint64_t site_pc) {
+  if (!pt) return 0;
+  site_pc = ayana_strip_tag(site_pc);
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+    if (pt->sites[i].in_use && pt->sites[i].site_pc == site_pc) {
+      uint32_t bi = pt->sites[i].block_idx;
+      if (bi < AYANA_PATCH_MAX_BLOCKS && !pt->blocks[bi].retired) return 1;
+    }
+  }
+  return 0;
 }
 
 int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,

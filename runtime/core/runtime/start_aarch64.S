@@ -486,8 +486,11 @@ ayana_stub_c_trampoline:
   ldp q30, q31, [sp, #0x290]
   ldp x19, x20, [sp, #0xa0]
   ldp x29, x30, [sp, #0x90]
-  ldp x18, x17, [sp, #0x80]
-  msr nzcv, x17
+  /* Guest x16/x17/x30 are saved at [orig_sp-32] by the 64-byte stub and restored
+   * immediately upon ret; restore NZCV via x16 and zero x17 so NZCV never leaks. */
+  ldp x18, x16, [sp, #0x80]
+  msr nzcv, x16
+  mov x17, xzr
   ldp x14, x15, [sp, #0x70]
   ldp x12, x13, [sp, #0x60]
   ldp x10, x11, [sp, #0x50]
@@ -501,4 +504,54 @@ ayana_stub_c_trampoline:
 
 .Lstub_bad_sp:
   mov  x0, #-14                 /* -EFAULT */
+  ret
+
+/*
+ * ARMv8-A instruction/data cache coherency for live code patching (section 4.8).
+ * Reads CTR_EL0 dynamically to honour DminLine / IminLine on all arm64 cores.
+ */
+.globl ayana_dcache_clean_pou
+.globl ayana_icache_inv_pou
+.type ayana_dcache_clean_pou, %function
+.type ayana_icache_inv_pou, %function
+
+.balign 16
+ayana_dcache_clean_pou:
+  hint #34                /* bti c */
+  cbz x1, 2f
+  mrs x3, ctr_el0
+  ubfx x3, x3, #16, #4    /* DminLine (log2 words) */
+  mov x4, #4
+  lsl x3, x4, x3          /* dcache line bytes */
+  add x1, x0, x1
+  sub x4, x3, #1
+  bic x0, x0, x4
+1:
+  dc cvau, x0
+  add x0, x0, x3
+  cmp x0, x1
+  b.lo 1b
+  dsb ish
+2:
+  ret
+
+.balign 16
+ayana_icache_inv_pou:
+  hint #34                /* bti c */
+  cbz x1, 2f
+  mrs x3, ctr_el0
+  and x3, x3, #0xf        /* IminLine (log2 words) */
+  mov x4, #4
+  lsl x3, x4, x3          /* icache line bytes */
+  add x1, x0, x1
+  sub x4, x3, #1
+  bic x0, x0, x4
+1:
+  ic ivau, x0
+  add x0, x0, x3
+  cmp x0, x1
+  b.lo 1b
+  dsb ish
+  isb
+2:
   ret

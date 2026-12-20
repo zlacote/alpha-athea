@@ -300,6 +300,80 @@ int main(void) {
     check("dispatch_alias: memfd RO view reflects RW updates with zero mprotect", alias_ok);
   }
 
+  /* 8. Step 8b: ayana_patch_can_patch_nr policy + live W^X atomic mremap page swap. */
+  {
+    int pol_ok = (ayana_patch_can_patch_nr(63 /* read */) == 1 &&
+                  ayana_patch_can_patch_nr(172 /* getpid */) == 1 &&
+                  ayana_patch_can_patch_nr(56 /* openat */) == 1 &&
+                  ayana_patch_can_patch_nr(220 /* clone */) == 0 &&
+                  ayana_patch_can_patch_nr(435 /* clone3 */) == 0 &&
+                  ayana_patch_can_patch_nr(221 /* execve */) == 0 &&
+                  ayana_patch_can_patch_nr(93 /* exit */) == 0 &&
+                  ayana_patch_can_patch_nr(135 /* rt_sigprocmask */) == 0 &&
+                  ayana_patch_can_patch_nr(139 /* rt_sigreturn */) == 0);
+    check("step8b: ayana_patch_can_patch_nr permits normal syscalls & blocks clone/exec/exit/sig", pol_ok);
+
+    /* Live W^X atomic page swap via mremap(MREMAP_MAYMOVE | MREMAP_FIXED). */
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps < 4096) ps = 4096;
+    void *orig_pg = mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int swap_ok = 0;
+    if (orig_pg != MAP_FAILED) {
+      uint32_t *w_orig = (uint32_t *)orig_pg;
+      w_orig[16] = AYANA_AARCH64_SVC0_INSN;
+      if (mprotect(orig_pg, (size_t)ps, PROT_READ | PROT_EXEC) == 0) {
+        void *tmp_pg = mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tmp_pg != MAP_FAILED) {
+          memcpy(tmp_pg, orig_pg, (size_t)ps);
+          ((uint32_t *)tmp_pg)[16] = 0x14000010u; /* b +64 */
+          if (mprotect(tmp_pg, (size_t)ps, PROT_READ | PROT_EXEC) == 0) {
+            void *mr = mremap(tmp_pg, (size_t)ps, (size_t)ps, MREMAP_MAYMOVE | MREMAP_FIXED, orig_pg);
+            if (mr == orig_pg) {
+              swap_ok = (((uint32_t *)orig_pg)[16] == 0x14000010u);
+            } else {
+              munmap(tmp_pg, (size_t)ps);
+            }
+          } else {
+            munmap(tmp_pg, (size_t)ps);
+          }
+        }
+      }
+      munmap(orig_pg, (size_t)ps);
+    }
+    check("step8b: live strict W^X mremap(MREMAP_FIXED) atomically swaps executable page", swap_ok);
+
+    /* engine_min stub block invisibility: mprotect->-ENOMEM, munmap->0, MAP_FIXED->retire. */
+    struct ayana_patch_table ept;
+    ayana_patch_table_init(&ept);
+    ayana_patch_add_block(&ept, 0x5500500000ULL, 65536ULL, 0x5500400000ULL, 65536ULL);
+    struct ayana_header_page ehdr;
+    memset(&ehdr, 0, sizeof(ehdr));
+    struct ayana_alloc_pool eap;
+    struct ayana_arena ear;
+    static uint8_t eap_mem[131072];
+    ayana_alloc_pool_init(&eap, eap_mem, sizeof(eap_mem));
+    ayana_arena_init(&ear, &eap);
+    struct ayana_runtime_ops eops = { host_gate, NULL, NULL, NULL };
+    struct ayana_thread et;
+    memset(&et, 0, sizeof(et));
+    et.ops = &eops;
+    et.header = &ehdr;
+    et.arena = &ear;
+    et.page_size = (uint32_t)ps;
+    struct ayana_min_setup_cfg ecfg;
+    memset(&ecfg, 0, sizeof(ecfg));
+    ecfg.pool = &eap;
+    ecfg.arena = &ear;
+    ecfg.patch_table = &ept;
+    ayana_min_engine_setup(&et, &ecfg);
+    long a_mp[6] = { (long)0x5500500000ULL, 4096, PROT_READ, 0, 0, 0 };
+    long a_mu[6] = { (long)0x5500500000ULL, 4096, 0, 0, 0, 0 };
+    long r_mp = ayana_engine_syscall(&et, 226 /* mprotect */, a_mp, 0);
+    long r_mu = ayana_engine_syscall(&et, 215 /* munmap */, a_mu, 0);
+    check("step8b: engine hides stub block from guest mprotect (-ENOMEM) and munmap (0)",
+          r_mp == -ENOMEM && r_mu == 0 && ayana_patch_overlaps_block(&ept, 0x5500500000ULL, 4096ULL) == 1);
+  }
+
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);
   printf("test_step8a_host: %s\n", g_failures == 0 ? "OK" : "FAIL");
   return g_failures == 0 ? 0 : 1;

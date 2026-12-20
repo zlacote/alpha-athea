@@ -300,6 +300,7 @@ struct ayana_min_ctx {
   uint32_t  protect_dispatch;
   uint32_t  disp_lock;
   uint64_t *disp_table_rw;
+  struct ayana_patch_table *patch_table;
 };
 
 static void fmt_fd_proc_path(long fd, char out[32]);
@@ -420,6 +421,7 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ctx->protect_dispatch = scfg->protect_dispatch;
   ctx->disp_lock = 0u;
   ctx->disp_table_rw = scfg->disp_table_rw;
+  ctx->patch_table = scfg->patch_table;
   for (int i = 0; i < 8; i++) { ctx->proc_fd_dirs[i] = -1; ctx->root_fd_dirs[i] = -1; }
   if (scfg->self_rt_path && scfg->self_rt_path[0]) {
     size_t n = ayana_strnlen(scfg->self_rt_path, AYANA_TOKEN_PATH_MAX - 1u);
@@ -3626,6 +3628,25 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           ayana_overlaps_window((uint64_t)args[4], (uint64_t)args[2],
                                 t->window_base, t->window_size)) {
         return -E_NOMEM;
+      }
+    }
+  }
+
+  /* Protect active patched-syscall stub blocks from guest visibility (section 4.8). */
+  if (ctx && ctx->patch_table) {
+    if (nr == NR_MPROTECT || nr == NR_MADVISE || nr == NR_PKEY_MPROTECT) {
+      if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+        return -E_NOMEM;
+      }
+    } else if (nr == NR_MUNMAP) {
+      if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+        return 0;
+      }
+    } else if (nr == NR_MMAP) {
+      uint64_t fl = (uint64_t)args[3];
+      if ((fl & (MAP_FIXED_BIT | MAP_FIXED_NOREPLACE_BIT)) != 0u &&
+          ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+        ayana_patch_retire_range(ctx->patch_table, t->header, (uint64_t)args[0], (uint64_t)args[1]);
       }
     }
   }

@@ -19,8 +19,8 @@ android {
         applicationId = "iatheiya.ayana"
         minSdk = 29
         targetSdk = 37
-        versionCode = 20
-        versionName = "1.0.9"
+        versionCode = 21
+        versionName = "1.0.10"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
