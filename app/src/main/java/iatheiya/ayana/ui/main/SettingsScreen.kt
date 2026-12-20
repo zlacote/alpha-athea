@@ -450,6 +450,7 @@ private fun copyDiagnostics(context: Context) {
     val logs = AyanaLog.dump().ifBlank { "(nothing recorded yet)" }
     val text = buildString {
         appendLine("Ayana ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        appendLine(iatheiya.ayana.engine.DeviceSetupChecker.formatDiagnostics(context))
         if (crash != null) {
             appendLine()
             appendLine("--- Last crash ---")

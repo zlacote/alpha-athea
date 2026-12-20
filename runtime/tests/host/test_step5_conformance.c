@@ -663,6 +663,30 @@ int main(void) {
             mm_sent == 1 && smm.msg_len == 4 && mm_got == 4 && memcmp(rbuf, "MMGQ", 4) == 0 &&
             mm_rgot == 1 && rmm.msg_len == 4 && memcmp(cbuf, "MMGA", 4) == 0 && ntohs(rfrom.sin_port) == 53u);
 
+      /* Chunked sendmmsg with vlen=5 (> 4 batch size) delivers all 5 datagrams. */
+      struct iovec iov5[5];
+      struct mmsghdr smm5[5];
+      memset(smm5, 0, sizeof(smm5));
+      for (int k = 0; k < 5; k++) {
+        iov5[k].iov_base = (void *)"B5OK";
+        iov5[k].iov_len = 4;
+        smm5[k].msg_hdr.msg_name = &dst_v;
+        smm5[k].msg_hdr.msg_namelen = sizeof(dst_v);
+        smm5[k].msg_hdr.msg_iov = &iov5[k];
+        smm5[k].msg_hdr.msg_iovlen = 1;
+      }
+      long a_smm5[6] = { cli, (long)(uintptr_t)smm5, 5, 0, 0, 0 };
+      long mm5_sent = ayana_engine_syscall(&t, 269, a_smm5, 0);
+      int mm5_recv = 0;
+      for (int k = 0; k < 5; k++) {
+        char b5[8] = {0};
+        if (recvfrom(srv, b5, sizeof(b5), MSG_DONTWAIT, NULL, NULL) == 4 && memcmp(b5, "B5OK", 4) == 0) {
+          mm5_recv++;
+        }
+      }
+      check("port_remap: sendmmsg vlen=5 chunks across batch boundary",
+            mm5_sent == 5 && mm5_recv == 5 && smm5[4].msg_len == 4);
+
       long a_con[6] = { cli, (long)(uintptr_t)&dst_v, sizeof(dst_v), 0, 0, 0 };
       struct sockaddr_in peer;
       memset(&peer, 0, sizeof(peer));

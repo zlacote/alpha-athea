@@ -2429,7 +2429,7 @@ long handle_sendmmsg_port(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   *handled = 0;
   if (!ayana_shstate_ports_nonempty(&ctx->shstate) || args[1] == 0L || args[2] == 0L) return 0;
   uint32_t vlen = (uint32_t)args[2];
-  if (vlen > 4u) return 0;
+  if (vlen > 1024u) vlen = 1024u;
   struct ayana_arena *ar = thread_arena(t, ctx);
   struct sendmmsg_buf {
     struct ayana_user_mmsghdr mv[4];
@@ -2437,55 +2437,91 @@ long handle_sendmmsg_port(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   };
   struct sendmmsg_buf *sb = ar ? (struct sendmmsg_buf *)ayana_arena_alloc(ar, sizeof(*sb)) : NULL;
   if (!sb) return 0;
+
+  /* Scan quickly to see whether any message targets a remapped virtual port. */
   uint32_t proto = 0u;
-  int any_rewrite = 0;
+  int needs_remap = 0;
   for (uint32_t i = 0u; i < vlen; i++) {
-    if (t->ops->copy_from_user(&sb->mv[i],
-                               (const uint8_t *)(uintptr_t)args[1] + (size_t)i * sizeof(sb->mv[i]),
-                               sizeof(sb->mv[i])) < 0) {
+    struct ayana_user_mmsghdr tmp;
+    if (t->ops->copy_from_user(&tmp,
+                               (const uint8_t *)(uintptr_t)args[1] + (size_t)i * sizeof(tmp),
+                               sizeof(tmp)) < 0) {
       ayana_arena_free(ar, sb, sizeof(*sb));
       return 0;
     }
-    if (!sb->mv[i].msg_hdr.msg_name || sb->mv[i].msg_hdr.msg_namelen < 16u ||
-        sb->mv[i].msg_hdr.msg_namelen > 32u) {
+    if (!tmp.msg_hdr.msg_name || tmp.msg_hdr.msg_namelen < 16u || tmp.msg_hdr.msg_namelen > 32u) {
       continue;
     }
-    if (t->ops->copy_from_user(sb->sas[i], sb->mv[i].msg_hdr.msg_name,
-                               sb->mv[i].msg_hdr.msg_namelen) < 0) {
+    if (t->ops->copy_from_user(sb->sas[0], tmp.msg_hdr.msg_name, tmp.msg_hdr.msg_namelen) < 0) {
       continue;
     }
     int is_v6 = 0, wild = 0;
     uint16_t vport = 0u;
     uint8_t addr[16];
-    if (!parse_inet_sockaddr(sb->sas[i], sb->mv[i].msg_hdr.msg_namelen, &is_v6, &vport, addr, &wild) ||
-        vport == 0u || !ayana_shstate_port_has_virt(&ctx->shstate, vport)) {
-      continue;
-    }
-    if (proto == 0u) proto = query_socket_proto(t, fd);
-    uint16_t rport = 0u;
-    if (proto != 0u && ayana_shstate_port_v2r(&ctx->shstate, 1u, proto, is_v6, addr, vport, &rport) &&
-        rport != vport) {
-      write_be16(sb->sas[i] + 2u, rport);
-      sb->mv[i].msg_hdr.msg_name = sb->sas[i];
-      any_rewrite = 1;
+    if (parse_inet_sockaddr(sb->sas[0], tmp.msg_hdr.msg_namelen, &is_v6, &vport, addr, &wild) &&
+        vport != 0u && ayana_shstate_port_has_virt(&ctx->shstate, vport)) {
+      if (proto == 0u) proto = query_socket_proto(t, fd);
+      uint16_t rport = 0u;
+      if (proto != 0u && ayana_shstate_port_v2r(&ctx->shstate, 1u, proto, is_v6, addr, vport, &rport) &&
+          rport != vport) {
+        needs_remap = 1;
+        break;
+      }
     }
   }
-  if (!any_rewrite) {
+  if (!needs_remap) {
     ayana_arena_free(ar, sb, sizeof(*sb));
     return 0;
   }
+
   *handled = 1;
-  long r = t->ops->gate(NR_SENDMMSG, fd, (long)(uintptr_t)sb->mv, (long)vlen, args[3], 0, 0);
-  if (r > 0) {
-    uint32_t sent_n = ((uint32_t)r < vlen) ? (uint32_t)r : vlen;
+  long total_sent = 0;
+  for (uint32_t off = 0u; off < vlen; off += 4u) {
+    uint32_t batch = (vlen - off > 4u) ? 4u : (vlen - off);
+    for (uint32_t i = 0u; i < batch; i++) {
+      const uint8_t *src_m = (const uint8_t *)(uintptr_t)args[1] + (size_t)(off + i) * sizeof(sb->mv[i]);
+      if (t->ops->copy_from_user(&sb->mv[i], src_m, sizeof(sb->mv[i])) < 0) {
+        ayana_arena_free(ar, sb, sizeof(*sb));
+        return total_sent > 0 ? total_sent : -E_FAULT;
+      }
+      if (!sb->mv[i].msg_hdr.msg_name || sb->mv[i].msg_hdr.msg_namelen < 16u ||
+          sb->mv[i].msg_hdr.msg_namelen > 32u) {
+        continue;
+      }
+      if (t->ops->copy_from_user(sb->sas[i], sb->mv[i].msg_hdr.msg_name,
+                                 sb->mv[i].msg_hdr.msg_namelen) < 0) {
+        continue;
+      }
+      int is_v6 = 0, wild = 0;
+      uint16_t vport = 0u;
+      uint8_t addr[16];
+      if (!parse_inet_sockaddr(sb->sas[i], sb->mv[i].msg_hdr.msg_namelen, &is_v6, &vport, addr, &wild) ||
+          vport == 0u) {
+        continue;
+      }
+      uint16_t rport = 0u;
+      if (proto != 0u && ayana_shstate_port_v2r(&ctx->shstate, 1u, proto, is_v6, addr, vport, &rport) &&
+          rport != vport) {
+        write_be16(sb->sas[i] + 2u, rport);
+        sb->mv[i].msg_hdr.msg_name = sb->sas[i];
+      }
+    }
+    long r = t->ops->gate(NR_SENDMMSG, fd, (long)(uintptr_t)sb->mv, (long)batch, args[3], 0, 0);
+    if (r < 0) {
+      ayana_arena_free(ar, sb, sizeof(*sb));
+      return total_sent > 0 ? total_sent : r;
+    }
+    uint32_t sent_n = ((uint32_t)r < batch) ? (uint32_t)r : batch;
     for (uint32_t i = 0u; i < sent_n; i++) {
-      uint8_t *dst_m = (uint8_t *)(uintptr_t)args[1] + (size_t)i * sizeof(sb->mv[i]);
+      uint8_t *dst_m = (uint8_t *)(uintptr_t)args[1] + (size_t)(off + i) * sizeof(sb->mv[i]);
       t->ops->copy_to_user(dst_m + sizeof(struct ayana_user_msghdr),
                            &sb->mv[i].msg_len, sizeof(sb->mv[i].msg_len));
     }
+    total_sent += r;
+    if (sent_n < batch) break;
   }
   ayana_arena_free(ar, sb, sizeof(*sb));
-  return r;
+  return total_sent;
 }
 
 static __attribute__((noinline))
@@ -2528,10 +2564,9 @@ long handle_socket_port_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       if (parse_inet_sockaddr(got_sa, got_len, &g_v6, &rport, g_addr, &g_wild) && rport != 0u) {
         long kr = register_port_with_keeper(t, proto, is_v6, wild, vport, rport, addr);
         if (kr < 0) return kr;
-        return 0;
       }
     }
-    return r;
+    return 0;
   }
 
   if (nr == NR_CONNECT || nr == NR_SENDTO) {

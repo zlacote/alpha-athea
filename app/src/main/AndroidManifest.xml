@@ -57,5 +57,78 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps a terminal command running while the app is in the background" />
         </service>
+
+        <service
+            android:name=".engine.EngineSlotService$Slot0"
+            android:process=":engine0"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot1"
+            android:process=":engine1"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot2"
+            android:process=":engine2"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot3"
+            android:process=":engine3"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot4"
+            android:process=":engine4"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot5"
+            android:process=":engine5"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot6"
+            android:process=":engine6"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
+        <service
+            android:name=".engine.EngineSlotService$Slot7"
+            android:process=":engine7"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs an isolated Linux container engine process" />
+        </service>
     </application>
 </manifest>

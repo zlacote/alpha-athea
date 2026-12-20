@@ -7,6 +7,7 @@ import iatheiya.ayana.data.DEFAULT_SHELL_PATH
 import iatheiya.ayana.util.AyanaLog
 import iatheiya.ayana.util.dropOldestSharedFlow
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 internal class AyanaShellEngine(
     private val runtime: AyanaContainerRuntime,
     requestedShellPath: String = DEFAULT_SHELL_PATH,
+    private val initialDir: String? = null,
 ) : TerminalEngine {
 
     private val shellPath: String =
@@ -109,7 +111,7 @@ internal class AyanaShellEngine(
             val (rows, cols) = synchronized(ioLock) { lastRows to lastCols }
             val argv = buildArgv(spec)
             val envp = buildEnvp()
-            val workDir = spec.containerHomeDir.apply { mkdirs() }.absolutePath
+            val workDir = resolveInitialWorkDir(spec)
 
             AyanaLog.log("shell", "launching $shellPath inside container (${cols}x$rows)")
             val handle = PtyBridge.spawnPty(rows, cols, spec.rtExecPath, argv, envp, workDir)
@@ -151,6 +153,18 @@ internal class AyanaShellEngine(
             AyanaLog.error("shell", "container shell failed to start", e)
             reportExit(-1)
         }
+    }
+
+    private fun resolveInitialWorkDir(spec: ContainerLaunchSpec): String {
+        val fallback = spec.containerHomeDir.apply { mkdirs() }.absolutePath
+        val raw = initialDir?.trim() ?: return fallback
+        if (!raw.startsWith("/")) return fallback
+        val rel = raw.trimStart('/')
+        val rootCanonical = runCatching { spec.rootfsDir.canonicalPath }.getOrNull() ?: return fallback
+        val candidate = if (rel.isEmpty()) spec.rootfsDir else File(spec.rootfsDir, rel)
+        val candCanonical = runCatching { candidate.canonicalPath }.getOrNull() ?: return fallback
+        val insideRoot = candCanonical == rootCanonical || candCanonical.startsWith("$rootCanonical/")
+        return if (insideRoot && candidate.isDirectory) candCanonical else fallback
     }
 
     private fun buildArgv(spec: ContainerLaunchSpec): Array<String> {

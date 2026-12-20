@@ -97,7 +97,7 @@ int ayana_shstate_read_cell(const struct ayana_shstate_view *v,
 
     if (index >= cnt) {
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+      uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
       if (seq1 == seq2) return 0;
       continue;
     }
@@ -105,7 +105,7 @@ int ayana_shstate_read_cell(const struct ayana_shstate_view *v,
     uint64_t cell_off = base_off + (uint64_t)index * (uint64_t)expected_cell_size;
     if (cell_off < base_off || cell_off + expected_cell_size > v->mapped_size) {
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
+      uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
       if (seq1 == seq2) return -E_NOMEM;
       continue;
     }

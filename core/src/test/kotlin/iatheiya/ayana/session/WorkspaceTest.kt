@@ -524,4 +524,40 @@ class WorkspaceTest {
             output.emit(EngineEvent.Exited(code))
         }
     }
+
+    @Test
+    fun `last working directory persists and is passed back on restore`() = runTest {
+        val storage = AyanaStorage(tmp.newFolder("cwd-restore"))
+        val firstEngines = ArrayList<FakeEngine>()
+        val ws1 = Workspace(
+            storage = storage,
+            scope = backgroundScope,
+            engines = EngineFactory { FakeEngine().also(firstEngines::add) },
+            defaultSessionName = { "Session $it" },
+            dispatcher = StandardTestDispatcher(testScheduler),
+            virtualHome = "/root",
+        )
+        advanceUntilIdle()
+        firstEngines.single().printOutput("\u001B]133;D;0\u0007\u001B]7;/etc/apt\u0007")
+        advanceUntilIdle()
+        ws1.persistTransientState()
+        ws1.close()
+
+        val restoredDirs = ArrayList<String?>()
+        val ws2 = Workspace(
+            storage = storage,
+            scope = backgroundScope,
+            engines = EngineFactory { FakeEngine() },
+            defaultSessionName = { "Session $it" },
+            dispatcher = StandardTestDispatcher(testScheduler),
+            virtualHome = "/root",
+            sessionEngines = { _, initialDir ->
+                restoredDirs.add(initialDir)
+                FakeEngine()
+            },
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("/etc/apt"), restoredDirs)
+        ws2.close()
+    }
 }

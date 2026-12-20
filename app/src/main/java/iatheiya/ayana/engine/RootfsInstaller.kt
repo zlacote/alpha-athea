@@ -50,6 +50,8 @@ internal class RootfsInstaller(private val context: Context) {
         } else {
             ensureStandardDirs()
         }
+        ensureWorldReadable(File(rootfsDir, "etc/hosts"))
+        ensureWorldReadable(File(rootfsDir, "etc/resolv.conf"))
         syncBashrc()
         syncAptSpaceHook()
     }
@@ -117,6 +119,14 @@ internal class RootfsInstaller(private val context: Context) {
                 tmp.delete()
             }
         }
+    }
+
+    fun extractTarStream(raw: InputStream, dest: File) {
+        extractTar(raw, dest)
+    }
+
+    private fun ensureWorldReadable(file: File) {
+        if (file.isFile) runCatching { Os.chmod(file.path, MODE_0644) }
     }
 
     private fun extractTar(raw: InputStream, dest: File) {
@@ -234,12 +244,14 @@ internal class RootfsInstaller(private val context: Context) {
         root.delete()
     }
 
-    private fun writeTextAtomic(target: File, text: String) {
+    private fun writeTextAtomic(target: File, text: String, mode: Int = MODE_0644) {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, ".${target.name}.tmp")
         tmp.writeText(text, StandardCharsets.UTF_8)
+        runCatching { Os.chmod(tmp.path, mode) }
         if (!tmp.renameTo(target)) {
             target.writeText(text, StandardCharsets.UTF_8)
+            runCatching { Os.chmod(target.path, mode) }
             tmp.delete()
         }
     }
@@ -353,5 +365,6 @@ internal class RootfsInstaller(private val context: Context) {
         const val BASHRC_ASSET = "ayana-bashrc"
         const val MARKER_NAME = "rootfs-trixie-v1.ok"
         const val IO_BUFFER_SIZE = 65536
+        const val MODE_0644 = 0x1a4
     }
 }

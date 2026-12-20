@@ -61,6 +61,7 @@ class Workspace(
     private val defaultSessionName: (Int) -> String,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val virtualHome: String? = null,
+    private val sessionEngines: ((shellPath: String, initialDir: String?) -> TerminalEngine)? = null,
 ) {
 
     private val _state = MutableStateFlow(WorkspaceState())
@@ -218,7 +219,8 @@ class Workspace(
     // ---------------------------------------------------------- engine events
 
     private fun attachEngine(id: Long, shellPath: String) {
-        val engine = engines.create(shellPath)
+        val initialDir = metas[id]?.lastDir
+        val engine = sessionEngines?.invoke(shellPath, initialDir) ?: engines.create(shellPath)
         shellStarts[id] = System.currentTimeMillis()
         if (!engine.start(lastRows, lastCols)) {
             // The session still appears; submissions to it will be dropped.
@@ -437,9 +439,18 @@ class Workspace(
         if (chat.isNotEmpty()) {
             pipe.journal.append(JournalEvent.OutputArrived(chat))
             var ended = false
+            var latestDir: String? = null
             for (event in pipe.parser.feed(chat)) {
                 event.applyTo(pipe.builder)
                 if (event is StreamEvent.CommandEnd) ended = true
+                if (event is StreamEvent.WorkingDirectory) latestDir = event.path
+            }
+            if (latestDir != null) {
+                val cur = metas[id]
+                if (cur != null && cur.lastDir != latestDir) {
+                    metas[id] = cur.copy(lastDir = latestDir)
+                    persistIndexLocked()
+                }
             }
             // Where the history may be cut later, without parting an answer from its command.
             if (ended) pipe.journal.append(JournalEvent.AnswerEnded)

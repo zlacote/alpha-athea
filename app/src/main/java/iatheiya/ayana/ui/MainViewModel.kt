@@ -93,9 +93,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val workspace = Workspace(
         storage = storage,
         scope = viewModelScope,
-        engines = EngineFactory { shellPath -> createEngine(shellPath) },
+        engines = EngineFactory { shellPath -> createEngine(shellPath, null) },
         defaultSessionName = { number -> application.getString(R.string.default_session_name, number) },
         virtualHome = CONTAINER_HOME,
+        sessionEngines = { shellPath, initialDir -> createEngine(shellPath, initialDir) },
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -266,8 +267,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setGreetingAnimated(value: Boolean) = workspace.updateSettings { it.copy(greetingAnimated = value) }
 
-    private fun createEngine(shellPath: String): TerminalEngine =
-        AyanaShellEngine(runtime = containerRuntime, requestedShellPath = shellPath)
+    private fun createEngine(shellPath: String, initialDir: String?): TerminalEngine =
+        AyanaShellEngine(runtime = containerRuntime, requestedShellPath = shellPath, initialDir = initialDir)
 
     // ----------------------------------------------------------------- sessions
 

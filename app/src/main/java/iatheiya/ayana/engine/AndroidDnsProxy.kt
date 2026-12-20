@@ -193,7 +193,12 @@ internal class AndroidDnsProxy(private val context: Context) {
 
         // 3. Emergency fallback: direct UDP to active network DNS servers or public resolvers.
         val udpAns = forwardUdpFallback(query)
-        if (udpAns != null) return udpAns
+        if (udpAns != null) {
+            if (loggedErrors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                AyanaLog.log("dns", "used direct UDP fallback (bypasses Android Private DNS)")
+            }
+            return udpAns
+        }
 
         return DnsPacketHelper.buildServFail(query)
     }
@@ -229,9 +234,9 @@ internal class AndroidDnsProxy(private val context: Context) {
                 },
             )
             latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             if (loggedErrors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
-                AyanaLog.error("dns", "rawQuery(${q.name}) threw", e)
+                AyanaLog.error("dns", "rawQuery(${q.name}) threw", t)
             }
         }
         return answerRef.get()
@@ -259,7 +264,7 @@ internal class AndroidDnsProxy(private val context: Context) {
                 },
             )
             latch.await(QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         return answerRef.get()
     }

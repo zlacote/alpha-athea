@@ -29,6 +29,8 @@ data class SessionMeta(
     /** When it was pinned: the pinned keep the order they were pinned in, the newest last. */
     val pinnedAt: Long = 0,
     val draft: String = "",
+    /** Last working directory reported by OSC 7, restored on the next launch. */
+    val lastDir: String? = null,
 )
 
 @Serializable

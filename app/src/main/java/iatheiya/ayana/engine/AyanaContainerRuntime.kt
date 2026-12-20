@@ -35,6 +35,7 @@ internal data class ContainerLaunchSpec(
 internal class AyanaContainerRuntime(private val context: Context) {
 
     val installer = RootfsInstaller(context)
+    val imageManager = ContainerImageManager(File(context.filesDir, "images"))
     private val dnsProxy = AndroidDnsProxy(context)
     private val monitors = AyanaBridgeMonitors(context, context.filesDir)
     private val runtimeDir = File(context.filesDir, "runtime")
@@ -49,10 +50,16 @@ internal class AyanaContainerRuntime(private val context: Context) {
     @Volatile private var keeperProcess: java.lang.Process? = null
     @Volatile private var keeperDnsEndpoints: AndroidDnsProxy.Endpoints? = null
     @Volatile private var cachedCensus: String? = null
+    @Volatile private var setupLogged: Boolean = false
 
     @Synchronized
     fun ensureReady(): ContainerLaunchSpec {
         installer.ensureReady()
+        imageManager.ensureBundledRegistered(installer.rootfsDir)
+        if (!setupLogged) {
+            setupLogged = true
+            DeviceSetupChecker.logStartupSummary(context)
+        }
         monitors.start()
         val dnsEndpoints = dnsProxy.start()
         installer.writeResolvConf(dnsEndpoints.bindIp)
@@ -205,6 +212,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
             Thread.sleep(25)
         }
         AyanaLog.error("runtime", "timed out waiting for keeper shared state")
+        throw IOException("keeper did not become ready within 3 seconds")
     }
 
     private companion object {
