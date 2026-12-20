@@ -19,6 +19,7 @@
 #include "ayana/engine_min.h"
 #include "ayana/mount.h"
 #include "ayana/ns_pid.h"
+#include "ayana/patch.h"
 #include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/fd_policy.h"
@@ -465,10 +466,17 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = (uint64_t)uc->uc_mcontext.sp;
 
-  uint64_t *disp_tbl = (uint64_t *)(uintptr_t)t->header->dispatch_table;
+  uint64_t *disp_tbl = (uint64_t *)(uintptr_t)__atomic_load_n(&t->header->dispatch_table, __ATOMIC_ACQUIRE);
   uint64_t target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
                         ? disp_tbl[nr]
                         : t->header->gate_entry;
+  if (target == t->header->doorbell_entry) {
+    (void)ayana_doorbell_consume(t->header);
+    disp_tbl = (uint64_t *)(uintptr_t)__atomic_load_n(&t->header->own_dispatch_table, __ATOMIC_ACQUIRE);
+    target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
+                 ? disp_tbl[nr]
+                 : t->header->gate_entry;
+  }
   long ret = 0;
   int ran_syscall = 1;
 

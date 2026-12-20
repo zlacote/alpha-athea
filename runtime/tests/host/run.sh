@@ -14,7 +14,7 @@ echo "=== 1. Generate syscall table and BPF filter ==="
 
 echo "=== 2. Compile freestanding core objects + invariant checks ==="
 CFLAGS_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $CFLAGS_FS -c "core/runtime/${mod}.c" -o "build/obj/${mod}.o"
@@ -29,7 +29,7 @@ for obj in $CORE_OBJS; do
     exit 1
   fi
 done
-echo "  invariants OK: 0 external symbols across all 20 core objects, stack frames <= 512 B"
+echo "  invariants OK: 0 external symbols across all 21 core objects, stack frames <= 512 B"
 
 UACCESS_ARCH_OBJ=""
 if [ "$(uname -m)" = "x86_64" ]; then
@@ -62,6 +62,7 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/keeper_main.c build/obj/shared_state.o build/obj/util.o -o build/bin/ayana-keeper
 "$CC" $CFLAGS_HOST tests/host/test_step4_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step4_host
 "$CC" $CFLAGS_HOST tests/host/test_step5_conformance.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step5_conformance
+"$CC" $CFLAGS_HOST tests/host/test_step8a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step8a_host
 "$CC" $CFLAGS_HOST census/ayana_census.c -o build/bin/ayana-census
 
 TO=""
@@ -76,4 +77,5 @@ $TO ./build/bin/test_step3a_host
 $TO ./build/bin/test_step3b_host
 $TO ./build/bin/test_step4_host
 $TO ./build/bin/test_step5_conformance
+$TO ./build/bin/test_step8a_host
 $TO ./build/bin/ayana-census >/dev/null && echo "  ayana_census: OK"

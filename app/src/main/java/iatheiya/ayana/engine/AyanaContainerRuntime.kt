@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Process
 import android.system.Os
+import android.system.OsConstants
 import iatheiya.ayana.util.AyanaLog
 import java.io.File
 import java.io.FileInputStream
@@ -183,6 +184,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
             keeperProcess = null
             keeperDnsEndpoints = null
         }
+        terminateOrphanKeeperIfAny()
         stateFile.delete()
         val devNull = File("/dev/null")
         val proc = ProcessBuilder(
@@ -218,6 +220,32 @@ internal class AyanaContainerRuntime(private val context: Context) {
         }
         AyanaLog.error("runtime", "timed out waiting for keeper shared state")
         throw IOException("keeper did not become ready within 3 seconds")
+    }
+
+    /**
+     * Terminates a leftover keeper process from a prior app instance if it still holds
+     * [lockFile], preventing a flock deadlock during app restarts or upgrades.
+     */
+    private fun terminateOrphanKeeperIfAny() {
+        if (!lockFile.isFile) return
+        val pid = runCatching { lockFile.readText().trim().toIntOrNull() }.getOrNull() ?: return
+        if (pid <= 1 || pid == Process.myPid()) return
+        val cmdline = runCatching {
+            File("/proc/$pid/cmdline").readBytes().toString(Charsets.UTF_8)
+        }.getOrNull() ?: return
+        if (!cmdline.contains("libayanakeeper.so") && !cmdline.contains("ayana-keeper")) return
+        AyanaLog.log("runtime", "terminating orphan keeper pid=$pid before starting fresh keeper")
+        runCatching { Os.kill(pid, OsConstants.SIGTERM) }
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+        while (System.nanoTime() < waitUntil) {
+            val alive = runCatching {
+                Os.kill(pid, 0)
+                true
+            }.getOrDefault(false)
+            if (!alive) return
+            Thread.sleep(20)
+        }
+        runCatching { Os.kill(pid, OsConstants.SIGKILL) }
     }
 
     private fun containerIdFor(rootDir: File): Long {

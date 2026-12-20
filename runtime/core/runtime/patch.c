@@ -1,0 +1,253 @@
+/*
+ * Patched syscall sites, stub blocks, retirement, and doorbell (section 4.8).
+ *
+ * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
+ */
+#include "ayana/patch.h"
+#include "ayana/util.h"
+
+#define E_INVAL  22
+#define E_NOSPC  28
+#define E_RANGE  34
+
+static inline void pt_lock(struct ayana_patch_table *pt) {
+  while (__atomic_exchange_n(&pt->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+static inline void pt_unlock(struct ayana_patch_table *pt) {
+  __atomic_store_n(&pt->lock, 0u, __ATOMIC_RELEASE);
+}
+
+int ayana_patch_is_svc0(uint32_t insn) {
+  return (insn == AYANA_AARCH64_SVC0_INSN) ? 1 : 0;
+}
+
+int ayana_patch_encode_b(uint64_t from_pc, uint64_t to_pc, uint32_t *out_insn) {
+  if (!out_insn || (from_pc & 3ULL) != 0ULL || (to_pc & 3ULL) != 0ULL) return -E_INVAL;
+  int64_t delta = (int64_t)(to_pc - from_pc);
+  if (delta < AYANA_AARCH64_B_MIN_OFF || delta > AYANA_AARCH64_B_MAX_OFF) return -E_RANGE;
+  uint32_t imm26 = (uint32_t)((delta >> 2) & 0x03ffffffLL);
+  *out_insn = 0x14000000u | imm26;
+  return 0;
+}
+
+int ayana_patch_emit_stub(uint64_t stub_pc, uint64_t site_pc,
+                          uint32_t out_insns[AYANA_PATCH_STUB_INSNS]) {
+  if (!out_insns || (stub_pc & 3ULL) != 0ULL || (site_pc & 3ULL) != 0ULL) return -E_INVAL;
+
+  uint32_t b_back = 0u;
+  int brc = ayana_patch_encode_b(stub_pc + 60ULL, site_pc + 4ULL, &b_back);
+  if (brc < 0) return brc;
+
+  /* 16-instruction (64-byte) AArch64 stub preserving all registers + NZCV:
+   *  [0]  sub  sp, sp, #32
+   *  [1]  stp  x16, x17, [sp, #0]
+   *  [2]  str  x30, [sp, #16]
+   *  [3]  movz x16, #0x0080, lsl #16    ; x16 = 0x0000000000800000
+   *  [4]  movk x16, #0x007f, lsl #32    ; x16 = 0x0000007f00800000 (AYANA_HEADER_ADDR_64)
+   *  [5]  lsr  x30, x8, #9              ; non-zero iff (uint64_t)x8 >= 512 (no NZCV clobber)
+   *  [6]  cbnz x30, +16                 ; jump to [10] if out of range
+   *  [7]  ldr  x17, [x16, #8]           ; x17 = hdr->dispatch_table
+   *  [8]  ldr  x17, [x17, x8, lsl #3]   ; x17 = dispatch_table[x8]
+   *  [9]  b    +8                       ; jump to [11]
+   *  [10] ldr  x17, [x16, #0x30]        ; x17 = hdr->gate_entry
+   *  [11] blr  x17                      ; call BTI-marked target
+   *  [12] ldp  x16, x17, [sp, #0]
+   *  [13] ldr  x30, [sp, #16]
+   *  [14] add  sp, sp, #32
+   *  [15] b    <site_pc + 4>
+   */
+  uint32_t hdr_hw1 = (uint32_t)((AYANA_HEADER_ADDR_64 >> 16) & 0xffffULL);
+  uint32_t hdr_hw2 = (uint32_t)((AYANA_HEADER_ADDR_64 >> 32) & 0xffffULL);
+
+  out_insns[0]  = 0xd10083ffu;
+  out_insns[1]  = 0xa90047f0u;
+  out_insns[2]  = 0xf9000bfeu;
+  out_insns[3]  = 0xd2a00010u | (hdr_hw1 << 5);
+  out_insns[4]  = 0xf2c00010u | (hdr_hw2 << 5);
+  out_insns[5]  = 0xd349fd1eu;
+  out_insns[6]  = 0xb500009eu;
+  out_insns[7]  = 0xf9400611u;
+  out_insns[8]  = 0xf8687a31u;
+  out_insns[9]  = 0x14000002u;
+  out_insns[10] = 0xf9401a11u;
+  out_insns[11] = 0xd63f0220u;
+  out_insns[12] = 0xa94047f0u;
+  out_insns[13] = 0xf9400bfeu;
+  out_insns[14] = 0x910083ffu;
+  out_insns[15] = b_back;
+  return 0;
+}
+
+void ayana_patch_table_init(struct ayana_patch_table *pt) {
+  if (!pt) return;
+  ayana_memset(pt, 0, sizeof(*pt));
+}
+
+void ayana_patch_table_post_fork(struct ayana_patch_table *pt) {
+  if (!pt) return;
+  __atomic_store_n(&pt->lock, 0u, __ATOMIC_RELEASE);
+}
+
+int ayana_patch_add_block(struct ayana_patch_table *pt,
+                          uint64_t block_base, uint64_t block_size,
+                          uint64_t map_base, uint64_t map_size) {
+  if (!pt || (block_base & 3ULL) != 0ULL || block_size < AYANA_PATCH_STUB_BYTES) return -E_INVAL;
+  pt_lock(pt);
+  int slot = -1;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_BLOCKS; i++) {
+    if (!pt->blocks[i].in_use) { slot = (int)i; break; }
+  }
+  if (slot < 0) { pt_unlock(pt); return -E_NOSPC; }
+  struct ayana_patch_block *b = &pt->blocks[slot];
+  ayana_memset(b, 0, sizeof(*b));
+  b->in_use = 1u;
+  b->retired = 0u;
+  b->block_base = ayana_strip_tag(block_base);
+  b->block_size = block_size;
+  b->map_base = ayana_strip_tag(map_base);
+  b->map_size = map_size;
+  b->used_stubs = 0u;
+  b->max_stubs = (uint32_t)(block_size / AYANA_PATCH_STUB_BYTES);
+  pt->block_count++;
+  pt_unlock(pt);
+  return slot;
+}
+
+int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
+                           uint64_t *out_stub_pc, uint32_t *out_branch_insn,
+                           uint32_t out_stub_insns[AYANA_PATCH_STUB_INSNS]) {
+  if (!pt || !out_stub_pc || !out_branch_insn || !out_stub_insns) return -E_INVAL;
+  site_pc = ayana_strip_tag(site_pc);
+  if ((site_pc & 3ULL) != 0ULL) return -E_INVAL;
+
+  pt_lock(pt);
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+    if (pt->sites[i].in_use && pt->sites[i].site_pc == site_pc) {
+      uint32_t bi = pt->sites[i].block_idx;
+      if (bi < AYANA_PATCH_MAX_BLOCKS && !pt->blocks[bi].retired) {
+        uint64_t spc = pt->sites[i].stub_pc;
+        int rc1 = ayana_patch_encode_b(site_pc, spc, out_branch_insn);
+        int rc2 = ayana_patch_emit_stub(spc, site_pc, out_stub_insns);
+        *out_stub_pc = spc;
+        pt_unlock(pt);
+        return (rc1 == 0 && rc2 == 0) ? (int)i : -E_RANGE;
+      }
+    }
+  }
+
+  int best_bi = -1;
+  uint64_t best_dist = ~0ULL;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_BLOCKS; i++) {
+    struct ayana_patch_block *b = &pt->blocks[i];
+    if (!b->in_use || b->retired || b->used_stubs >= b->max_stubs) continue;
+    uint64_t cand_stub = b->block_base + (uint64_t)b->used_stubs * AYANA_PATCH_STUB_BYTES;
+    uint32_t tmp_b = 0u;
+    if (ayana_patch_encode_b(site_pc, cand_stub, &tmp_b) != 0) continue;
+    if (ayana_patch_encode_b(cand_stub + 60ULL, site_pc + 4ULL, &tmp_b) != 0) continue;
+    uint64_t dist = (cand_stub >= site_pc) ? (cand_stub - site_pc) : (site_pc - cand_stub);
+    if (dist < best_dist) { best_dist = dist; best_bi = (int)i; }
+  }
+  if (best_bi < 0) { pt_unlock(pt); return -E_RANGE; }
+
+  int sslot = -1;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+    if (!pt->sites[i].in_use) { sslot = (int)i; break; }
+  }
+  if (sslot < 0) { pt_unlock(pt); return -E_NOSPC; }
+
+  struct ayana_patch_block *b = &pt->blocks[best_bi];
+  uint64_t stub_pc = b->block_base + (uint64_t)b->used_stubs * AYANA_PATCH_STUB_BYTES;
+  uint32_t br_insn = 0u;
+  if (ayana_patch_encode_b(site_pc, stub_pc, &br_insn) != 0 ||
+      ayana_patch_emit_stub(stub_pc, site_pc, out_stub_insns) != 0) {
+    pt_unlock(pt);
+    return -E_RANGE;
+  }
+
+  b->used_stubs++;
+  struct ayana_patch_site *s = &pt->sites[sslot];
+  s->in_use = 1u;
+  s->block_idx = (uint32_t)best_bi;
+  s->site_pc = site_pc;
+  s->stub_pc = stub_pc;
+  s->orig_insn = AYANA_AARCH64_SVC0_INSN;
+  pt->site_count++;
+
+  *out_stub_pc = stub_pc;
+  *out_branch_insn = br_insn;
+  pt_unlock(pt);
+  return sslot;
+}
+
+int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,
+                             uint64_t *out_site_pc, int *out_is_retired) {
+  if (!pt) return 0;
+  pc = ayana_strip_tag(pc);
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+    if (!pt->sites[i].in_use) continue;
+    uint64_t lo = pt->sites[i].stub_pc;
+    if (pc >= lo && pc < lo + AYANA_PATCH_STUB_BYTES) {
+      if (out_site_pc) *out_site_pc = pt->sites[i].site_pc;
+      if (out_is_retired) {
+        uint32_t bi = pt->sites[i].block_idx;
+        *out_is_retired = (bi < AYANA_PATCH_MAX_BLOCKS && pt->blocks[bi].retired) ? 1 : 0;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int ayana_patch_overlaps_block(const struct ayana_patch_table *pt, uint64_t addr, uint64_t len) {
+  if (!pt || len == 0u) return 0;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_BLOCKS; i++) {
+    if (!pt->blocks[i].in_use || pt->blocks[i].retired) continue;
+    if (ayana_overlaps_window(addr, len, pt->blocks[i].block_base, pt->blocks[i].block_size)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int ayana_patch_retire_range(struct ayana_patch_table *pt, struct ayana_header_page *hdr,
+                             uint64_t addr, uint64_t len) {
+  if (!pt || len == 0u) return 0;
+  pt_lock(pt);
+  int retired_now = 0;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_BLOCKS; i++) {
+    if (!pt->blocks[i].in_use || pt->blocks[i].retired) continue;
+    if (ayana_overlaps_window(addr, len, pt->blocks[i].block_base, pt->blocks[i].block_size)) {
+      pt->blocks[i].retired = 1u;
+      pt->retired_count++;
+      retired_now++;
+    }
+  }
+  if (retired_now > 0 && hdr) {
+    __atomic_fetch_add(&hdr->retired_blocks, (uint64_t)retired_now, __ATOMIC_RELEASE);
+  }
+  pt_unlock(pt);
+  return retired_now;
+}
+
+void ayana_doorbell_arm(struct ayana_header_page *hdr, uint64_t work_bits,
+                        uint64_t doorbell_tbl_addr) {
+  if (!hdr || work_bits == 0ULL || doorbell_tbl_addr == 0ULL) return;
+  __atomic_fetch_or(&hdr->doorbell_work, work_bits, __ATOMIC_RELEASE);
+  __atomic_store_n(&hdr->dispatch_table, doorbell_tbl_addr, __ATOMIC_RELEASE);
+}
+
+uint64_t ayana_doorbell_consume(struct ayana_header_page *hdr) {
+  if (!hdr) return 0ULL;
+  uint64_t own = __atomic_load_n(&hdr->own_dispatch_table, __ATOMIC_ACQUIRE);
+  if (own != 0ULL) {
+    __atomic_store_n(&hdr->dispatch_table, own, __ATOMIC_RELEASE);
+  }
+  return __atomic_exchange_n(&hdr->doorbell_work, 0ULL, __ATOMIC_ACQ_REL);
+}

@@ -35,6 +35,7 @@ enum ayana_keeper_op {
   AYANA_KOP_UNIX_BIND    = 16,
   AYANA_KOP_HL_LINK      = 17,
   AYANA_KOP_HL_UNLINK    = 18,
+  AYANA_KOP_PATCH_LEARN  = 19,
 };
 
 struct ayana_keeper_req {

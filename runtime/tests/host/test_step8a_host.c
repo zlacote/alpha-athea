@@ -1,0 +1,232 @@
+/*
+ * Host unit & integration test suite for Milestone 3, Step 8a (section 4.8)
+ * plus Milestone 2 hardening regressions (hl_recount_store post-flock &
+ * incomplete-walk preservation).
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ayana/abi.h"
+#include "ayana/dispatch.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/patch.h"
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void check(const char *label, int cond) {
+  g_checks++;
+  if (!cond) {
+    if (g_failures < 25) fprintf(stderr, "  FAIL %s\n", label);
+    g_failures++;
+  }
+}
+
+static long host_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  long r = syscall(nr, a0, a1, a2, a3, a4, a5);
+  return (r == -1) ? -errno : r;
+}
+
+static struct ayana_header_page g_bell_hdr;
+static uint64_t g_bell_winners = 0;
+static pthread_barrier_t g_bar;
+
+static void *doorbell_racer(void *arg) {
+  (void)arg;
+  pthread_barrier_wait(&g_bar);
+  uint64_t w = ayana_doorbell_consume(&g_bell_hdr);
+  if (w == AYANA_DOORBELL_PAGEOUT) {
+    __atomic_fetch_add(&g_bell_winners, 1ULL, __ATOMIC_RELAXED);
+  }
+  return NULL;
+}
+
+int main(void) {
+  alarm(30);
+
+  /* 1. AArch64 svc #0 recognition & +/-128 MB branch encoding. */
+  check("patch: recognizes 0xd4000001 as svc #0",
+        ayana_patch_is_svc0(0xd4000001u) == 1 && ayana_patch_is_svc0(0xd503201fu) == 0);
+
+  uint32_t insn = 0u;
+  check("patch: encodes forward +16 B branch",
+        ayana_patch_encode_b(0x100000ULL, 0x100010ULL, &insn) == 0 && insn == 0x14000004u);
+  check("patch: encodes backward -16 B branch",
+        ayana_patch_encode_b(0x100010ULL, 0x100000ULL, &insn) == 0 && insn == 0x17fffffcu);
+  check("patch: rejects out-of-range +128 MB branch",
+        ayana_patch_encode_b(0x100000ULL, 0x100000ULL + (128ULL << 20), &insn) == -34);
+  check("patch: accepts max backward -128 MB branch",
+        ayana_patch_encode_b(0x20000000ULL, 0x20000000ULL - (128ULL << 20), &insn) == 0 &&
+        insn == 0x16000000u);
+
+  /* 2. Exact 16-instruction (64-byte) stub emitter invariants. */
+  uint32_t stub[AYANA_PATCH_STUB_INSNS];
+  uint64_t site_pc = 0x5500010000ULL;
+  uint64_t stub_pc = 0x5500100000ULL;
+  int erc = ayana_patch_emit_stub(stub_pc, site_pc, stub);
+  uint32_t expected_b = 0u;
+  ayana_patch_encode_b(stub_pc + 60ULL, site_pc + 4ULL, &expected_b);
+  check("patch: 16-insn stub encodes header addr 0x7f00800000, dispatch load, blr x17, and b site+4",
+        erc == 0 &&
+        stub[0] == 0xd10083ffu &&
+        stub[3] == (0xd2a00010u | (0x0080u << 5)) &&
+        stub[4] == (0xf2c00010u | (0x007fu << 5)) &&
+        stub[5] == 0xd349fd1eu &&
+        stub[7] == 0xf9400611u &&
+        stub[10] == 0xf9401a11u &&
+        stub[11] == 0xd63f0220u &&
+        stub[14] == 0x910083ffu &&
+        stub[15] == expected_b);
+
+  /* 3. Stub block allocation, nearest-block selection, reverse stub->site lookup, retirement. */
+  struct ayana_patch_table pt;
+  ayana_patch_table_init(&pt);
+  int b0 = ayana_patch_add_block(&pt, 0x5500100000ULL, 4096ULL, 0x5500000000ULL, 0x100000ULL);
+  int b1 = ayana_patch_add_block(&pt, 0x5510000000ULL, 4096ULL, 0x5500000000ULL, 0x10000000ULL);
+  uint64_t got_stub = 0ULL;
+  uint32_t got_br = 0u;
+  int s0 = ayana_patch_alloc_site(&pt, 0x5500010000ULL, &got_stub, &got_br, stub);
+  int s0_dup = ayana_patch_alloc_site(&pt, 0x5500010000ULL, &got_stub, &got_br, stub);
+  uint64_t rev_site = 0ULL;
+  int rev_ret = -1;
+  int found_mid = ayana_patch_stub_to_site(&pt, got_stub + 28ULL, &rev_site, &rev_ret);
+  check("patch_tbl: allocates in nearest block, deduplicates site, reverses mid-stub PC",
+        b0 == 0 && b1 == 1 && s0 >= 0 && s0_dup == s0 &&
+        got_stub == 0x5500100000ULL && found_mid == 1 && rev_site == 0x5500010000ULL && rev_ret == 0);
+
+  struct ayana_header_page hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  check("patch_tbl: overlap check strips arm64 TBI tag",
+        ayana_patch_overlaps_block(&pt, 0xb400005500100000ULL, 4096ULL) == 1);
+  int ret_n = ayana_patch_retire_range(&pt, &hdr, 0x5500100000ULL, 4096ULL);
+  ayana_patch_stub_to_site(&pt, got_stub + 44ULL, &rev_site, &rev_ret);
+  check("patch_tbl: retire marks block retired, bumps hdr->retired_blocks, skips overlap",
+        ret_n == 1 && hdr.retired_blocks == 1ULL && rev_ret == 1 &&
+        ayana_patch_overlaps_block(&pt, 0x5500100000ULL, 4096ULL) == 0);
+
+  /* 4. Doorbell: 8 threads race consume(), exactly ONE claims AYANA_DOORBELL_PAGEOUT. */
+  memset(&g_bell_hdr, 0, sizeof(g_bell_hdr));
+  g_bell_hdr.own_dispatch_table = 0x7f00808000ULL;
+  g_bell_hdr.dispatch_table = 0x7f00808000ULL;
+  ayana_doorbell_arm(&g_bell_hdr, AYANA_DOORBELL_PAGEOUT, 0x7f0080c000ULL);
+  int armed_ok = (g_bell_hdr.dispatch_table == 0x7f0080c000ULL &&
+                  g_bell_hdr.doorbell_work == AYANA_DOORBELL_PAGEOUT);
+  g_bell_winners = 0;
+  pthread_barrier_init(&g_bar, NULL, 8);
+  pthread_t ths[8];
+  for (int i = 0; i < 8; i++) pthread_create(&ths[i], NULL, doorbell_racer, NULL);
+  for (int i = 0; i < 8; i++) pthread_join(ths[i], NULL);
+  pthread_barrier_destroy(&g_bar);
+  check("doorbell: 8 concurrent threads -> exactly 1 winner & dispatch_table restored",
+        armed_ok && g_bell_winners == 1ULL &&
+        g_bell_hdr.dispatch_table == 0x7f00808000ULL && g_bell_hdr.doorbell_work == 0ULL);
+
+  /* 5. Keeper integration: AYANA_KOP_PATCH_LEARN + post-flock incomplete-walk HL safety. */
+  char tmpdir[] = "/tmp/ayana-step8a-XXXXXX";
+  check("step8a: mkdtemp", mkdtemp(tmpdir) != NULL);
+
+  char d_ay[256], d_hl[280], f_keep[320], d_unr[280];
+  snprintf(d_ay, sizeof(d_ay), "%s/.ayana", tmpdir);
+  snprintf(d_hl, sizeof(d_hl), "%s/.ayana/hl", tmpdir);
+  snprintf(f_keep, sizeof(f_keep), "%s/0001_00000001", d_hl);
+  snprintf(d_unr, sizeof(d_unr), "%s/unreadable_dir", tmpdir);
+  mkdir(d_ay, 0700);
+  mkdir(d_hl, 0700);
+  int kf = open(f_keep, O_CREAT | O_RDWR, 0600);
+  if (kf >= 0) { ssize_t w = write(kf, "keep", 4); (void)w; close(kf); }
+  mkdir(d_unr, 0000);
+
+  char lock_p[256], state_p[256], sock_p[108];
+  snprintf(lock_p, sizeof(lock_p), "%s/keeper.lock", tmpdir);
+  snprintf(state_p, sizeof(state_p), "%s/state", tmpdir);
+  snprintf(sock_p, sizeof(sock_p), "/tmp/ayana-s8a-%d.sock", (int)getpid());
+  unlink(sock_p);
+
+  pid_t kp = fork();
+  if (kp == 0) {
+    execl("./build/bin/ayana-keeper", "ayana-keeper",
+          "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+          "--root", tmpdir, "--container-id", "9", (char *)NULL);
+    _exit(127);
+  }
+
+  struct ayana_keeper_conn kc;
+  ayana_keeper_conn_init(&kc);
+  struct ayana_keeper_syscalls knrs = { __NR_socket, __NR_connect, __NR_sendto, __NR_recvfrom, __NR_close };
+  struct ayana_keeper_msg_syscalls mnrs = { __NR_sendmsg, __NR_recvmsg };
+  int conn_ok = 0;
+  for (int w = 0; w < 60; w++) {
+    if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), host_gate, &knrs) == 0) {
+      conn_ok = 1;
+      break;
+    }
+    usleep(25000);
+  }
+
+  struct stat st_k;
+  int preserved = (lstat(f_keep, &st_k) == 0);
+  if (geteuid() != 0) {
+    check("hl_recount: incomplete walk (chmod 0000 dir) never unlinks store entry", conn_ok && preserved);
+  } else {
+    check("hl_recount: complete walk (root) cleans genuine orphan entry", conn_ok && !preserved);
+  }
+
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  uint64_t ctime_s = 1766200000ULL;
+  memset(&req, 0, sizeof(req));
+  req.op = AYANA_KOP_PATCH_LEARN;
+  req.arg0 = 0xfd01ULL;
+  req.arg1 = 12345ULL;
+  req.arg2 = 65536ULL;
+  req.arg3 = 0x1040ULL;
+  long lr1 = ayana_keeper_conn_rpc_io(&kc, &req, &ctime_s, sizeof(ctime_s), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t c1 = rep.val0;
+  long lr1_dup = ayana_keeper_conn_rpc_io(&kc, &req, &ctime_s, sizeof(ctime_s), &rep,
+                                          NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t c1_dup = rep.val0;
+  req.arg3 = 0x2080ULL;
+  long lr2 = ayana_keeper_conn_rpc_io(&kc, &req, &ctime_s, sizeof(ctime_s), &rep,
+                                      NULL, 0u, NULL, NULL, host_gate, &mnrs);
+  uint64_t c2 = rep.val0;
+
+  char cfile[360];
+  snprintf(cfile, sizeof(cfile), "%s/.ayana/cache/fd01_3039_10000_%llx.sites",
+           tmpdir, (unsigned long long)ctime_s);
+  struct stat st_cf;
+  check("code_cache: AYANA_KOP_PATCH_LEARN persists & deduplicates sites atomically",
+        conn_ok && lr1 == 0 && c1 == 1ULL && lr1_dup == 0 && c1_dup == 1ULL &&
+        lr2 == 0 && c2 == 2ULL && stat(cfile, &st_cf) == 0 && st_cf.st_size == 48 + 16);
+
+  ayana_keeper_conn_close(&kc, host_gate, __NR_close);
+  if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+  chmod(d_unr, 0700);
+  rmdir(d_unr);
+  unlink(cfile);
+  char d_cc[280];
+  snprintf(d_cc, sizeof(d_cc), "%s/.ayana/cache", tmpdir);
+  rmdir(d_cc);
+  unlink(f_keep);
+  rmdir(d_hl);
+  rmdir(d_ay);
+  unlink(sock_p);
+  unlink(lock_p);
+  unlink(state_p);
+  rmdir(tmpdir);
+
+  printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);
+  printf("test_step8a_host: %s\n", g_failures == 0 ? "OK" : "FAIL");
+  return g_failures == 0 ? 0 : 1;
+}

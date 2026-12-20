@@ -1,0 +1,103 @@
+/*
+ * Patched syscall sites, stub blocks, retirement, and doorbell (section 4.8).
+ *
+ * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
+ *
+ * Stub ABI contract (64 bytes = 16 AArch64 instructions per patched site):
+ *   - Preserves ALL registers (including NZCV) except x0 (syscall return).
+ *   - Reads ONLY fixed offsets from AYANA_HEADER_ADDR_64:
+ *       +0x08 dispatch_table (switches atomically for doorbell)
+ *       +0x30 gate_entry     (direct fallback for nr >= 512)
+ *   - Uses `blr x17` into BTI-marked runtime entries and `b <site+4>` back.
+ */
+#ifndef AYANA_PATCH_H
+#define AYANA_PATCH_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "ayana/abi.h"
+
+#define AYANA_AARCH64_SVC0_INSN  0xd4000001u
+#define AYANA_PATCH_STUB_INSNS   16u
+#define AYANA_PATCH_STUB_BYTES   (AYANA_PATCH_STUB_INSNS * 4u) /* 64 B */
+#define AYANA_PATCH_MAX_BLOCKS   32u
+#define AYANA_PATCH_MAX_SITES    512u
+
+/* AArch64 unconditional branch `b #imm26` reach: [-128 MB, +128 MB - 4]. */
+#define AYANA_AARCH64_B_MIN_OFF  (-(128LL * 1024LL * 1024LL))
+#define AYANA_AARCH64_B_MAX_OFF  ((128LL * 1024LL * 1024LL) - 4LL)
+
+struct ayana_patch_block {
+  uint32_t in_use;
+  uint32_t retired;
+  uint64_t block_base;     /* start of stub block mapping */
+  uint64_t block_size;     /* size in bytes (page-aligned) */
+  uint64_t map_base;       /* library span this block serves */
+  uint64_t map_size;
+  uint32_t used_stubs;     /* bump index into block */
+  uint32_t max_stubs;      /* block_size / AYANA_PATCH_STUB_BYTES */
+};
+
+struct ayana_patch_site {
+  uint32_t in_use;
+  uint32_t block_idx;
+  uint64_t site_pc;        /* virtual address of original `svc #0` */
+  uint64_t stub_pc;        /* virtual address of 64-byte stub */
+  uint32_t orig_insn;      /* original 32-bit instruction (0xd4000001) */
+  uint32_t pad;
+};
+
+struct ayana_patch_table {
+  uint32_t lock;
+  uint32_t block_count;
+  uint32_t site_count;
+  uint32_t retired_count;
+  struct ayana_patch_block blocks[AYANA_PATCH_MAX_BLOCKS];
+  struct ayana_patch_site  sites[AYANA_PATCH_MAX_SITES];
+};
+
+/* Instruction helpers. */
+int ayana_patch_is_svc0(uint32_t insn);
+int ayana_patch_encode_b(uint64_t from_pc, uint64_t to_pc, uint32_t *out_insn);
+
+/* Emit the 16-instruction (64-byte) AArch64 dispatch stub at `stub_pc`
+ * returning to `site_pc + 4`. Returns 0 on success or -ERANGE/-EINVAL. */
+int ayana_patch_emit_stub(uint64_t stub_pc, uint64_t site_pc, uint32_t out_insns[AYANA_PATCH_STUB_INSNS]);
+
+/* Stub block & site registry. */
+void ayana_patch_table_init(struct ayana_patch_table *pt);
+void ayana_patch_table_post_fork(struct ayana_patch_table *pt);
+
+int ayana_patch_add_block(struct ayana_patch_table *pt,
+                          uint64_t block_base, uint64_t block_size,
+                          uint64_t map_base, uint64_t map_size);
+
+/* Reserve one 64-byte stub in the nearest non-retired block within +/-128 MB of
+ * `site_pc`, encode the stub into `out_stub_insns` and the site branch into
+ * `out_branch_insn`. Returns >= 0 site index, or negative errno (-ERANGE/-ENOSPC). */
+int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
+                           uint64_t *out_stub_pc, uint32_t *out_branch_insn,
+                           uint32_t out_stub_insns[AYANA_PATCH_STUB_INSNS]);
+
+/* Reverse-lookup any PC lying inside a stub (for signal frames, stack-fault
+ * fallback, and retired-block exit redirection). Returns 1 and writes
+ * *out_site_pc if found, 0 otherwise. */
+int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,
+                             uint64_t *out_site_pc, int *out_is_retired);
+
+/* True if [addr, addr+len) overlaps any active (non-retired) stub block. */
+int ayana_patch_overlaps_block(const struct ayana_patch_table *pt, uint64_t addr, uint64_t len);
+
+/* Mark every block overlapping [addr, addr+len) as retired, bump
+ * hdr->retired_blocks, and return the count of newly retired blocks. */
+int ayana_patch_retire_range(struct ayana_patch_table *pt, struct ayana_header_page *hdr,
+                             uint64_t addr, uint64_t len);
+
+/* Doorbell protocol (execution-model 4.8):
+ * - arm() publishes work bits and points hdr->dispatch_table at the doorbell table.
+ * - consume() atomically restores own_dispatch_table and claims work bits for
+ *   exactly one thread (0 if another thread already claimed them). */
+void     ayana_doorbell_arm(struct ayana_header_page *hdr, uint64_t work_bits, uint64_t doorbell_tbl_addr);
+uint64_t ayana_doorbell_consume(struct ayana_header_page *hdr);
+
+#endif /* AYANA_PATCH_H */
