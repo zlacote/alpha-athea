@@ -385,6 +385,37 @@ int main(void) {
     check("step8b: patched_page origin cache, unpatchable cache, and untrack_range",
           got_pp == 1 && pp.ino == 9999ULL && pp.vma_start == 0x5500400000ULL &&
           is_unp == 1 && cleared_ok == 1);
+
+    /* 10. BTI-safe retry tail preserves x16/x17/x30 and branches directly to site_pc. */
+    uint64_t retry_pc = 0ULL;
+    uint32_t rinsns[AYANA_PATCH_STUB_INSNS];
+    uint32_t want_b = 0u;
+    int rrc = ayana_patch_alloc_retry_tail(&ept, 0x5500401040ULL, &retry_pc, rinsns);
+    int brc2 = (rrc == 0) ? ayana_patch_encode_b(retry_pc + 16ULL, 0x5500401040ULL, &want_b) : -1;
+    check("step8b: retry_tail emits bti c + x16/x17/x30 restore + direct b <site_pc>",
+          rrc == 0 && brc2 == 0 &&
+          rinsns[0] == 0xd503245fu && rinsns[1] == 0xa94047f0u &&
+          rinsns[2] == 0xf9400bfeu && rinsns[3] == 0x910283ffu &&
+          rinsns[4] == want_b);
+
+    /* 11. engine_min NR_MREMAP: protects stub block, untracks old & MREMAP_FIXED dst,
+     *     and retires stub block when overwritten by MREMAP_FIXED. */
+    ayana_patch_record_page(&ept, 0x5500402000ULL, 0x5500400000ULL, 0x5500420000ULL,
+                            0x2000ULL, 7777ULL, 8u, 1u);
+    ayana_patch_record_page(&ept, 0x5500408000ULL, 0x5500400000ULL, 0x5500420000ULL,
+                            0x8000ULL, 7778ULL, 8u, 1u);
+    long a_mr_blk[6] = { (long)0x5500500000ULL, 4096, 4096, 0, 0, 0 };
+    long r_mr_blk = ayana_engine_syscall(&et, 216 /* mremap */, a_mr_blk, 0);
+    long a_mr_mov[6] = { (long)0x5500402000ULL, 4096, 4096, 3 /* MAYMOVE|FIXED */, (long)0x5500408000ULL, 0 };
+    (void)ayana_engine_syscall(&et, 216 /* mremap */, a_mr_mov, 0);
+    int mr_untracked = (ayana_patch_find_page(&ept, 0x5500402000ULL, NULL) == 0 &&
+                        ayana_patch_find_page(&ept, 0x5500408000ULL, NULL) == 0);
+    long a_mr_ret[6] = { (long)0x5500404000ULL, 4096, 4096, 3 /* MAYMOVE|FIXED */, (long)0x5500500000ULL, 0 };
+    (void)ayana_engine_syscall(&et, 216 /* mremap */, a_mr_ret, 0);
+    int mr_retired = (ayana_patch_overlaps_block(&ept, 0x5500500000ULL, 4096ULL) == 0 &&
+                      ehdr.retired_blocks >= 1ULL);
+    check("step8b: engine NR_MREMAP guards stub block, untracks src/dst pages, and retires on FIXED",
+          r_mr_blk == -ENOMEM && mr_untracked == 1 && mr_retired == 1);
   }
 
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);

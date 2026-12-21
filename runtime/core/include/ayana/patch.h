@@ -68,6 +68,7 @@ struct ayana_patch_table {
   uint32_t site_count;
   uint32_t retired_count;
   uint32_t patched_live;
+  uint32_t prepatched_live;
   uint32_t unpatch_count;
   uint32_t unpatch_next;
   uint64_t stub_calls;
@@ -99,6 +100,13 @@ int ayana_patch_add_block(struct ayana_patch_table *pt,
 /* Reserve one 64-byte stub in the nearest non-retired block within +/-128 MB of
  * `site_pc`, encode the stub into `out_stub_insns` and the site branch into
  * `out_branch_insn`. Returns >= 0 site index, or negative errno (-ERANGE/-ENOSPC). */
+/* Reserve one 64-byte slot in a stub block within +/-128 MB of `site_pc` and
+ * emit a BTI-safe retry tail that restores guest x16/x17/x30 + sp (+160 B)
+ * and branches directly to `site_pc` without clobbering any register. */
+int ayana_patch_alloc_retry_tail(struct ayana_patch_table *pt, uint64_t site_pc,
+                                 uint64_t *out_retry_pc,
+                                 uint32_t out_insns[AYANA_PATCH_STUB_INSNS]);
+
 int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
                            uint64_t *out_stub_pc, uint32_t *out_branch_insn,
                            uint32_t out_stub_insns[AYANA_PATCH_STUB_INSNS]);

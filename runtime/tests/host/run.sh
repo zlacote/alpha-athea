@@ -13,7 +13,7 @@ echo "=== 1. Generate syscall table and BPF filter ==="
 "$PYTHON" tools/gen-syscalls.py --arch aarch64 --out-dir build/gen
 
 echo "=== 2. Compile freestanding core objects + invariant checks ==="
-CFLAGS_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
+CFLAGS_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
 CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do

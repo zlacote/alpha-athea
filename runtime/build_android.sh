@@ -20,7 +20,7 @@ PAGE="-Wl,-z,max-page-size=16384"
 
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
 
-CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
+CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
 CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
@@ -49,7 +49,7 @@ echo "arm64 freestanding core invariants OK (0 external symbols, stack frames <=
 
 # 1. Fixed-address freestanding container runtime at 0x7f00000000 (1 GB window).
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
-  -mno-outline-atomics -mbranch-protection=bti -O2 $PAGE \
+  -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -O2 $PAGE \
   -Wl,--image-base=0x7f00000000 \
   -o "$OUT/libayanart.so" \
   runtime/build/obj-arm64/start_aarch64.o runtime/build/obj-arm64/main.o $CORE_OBJS

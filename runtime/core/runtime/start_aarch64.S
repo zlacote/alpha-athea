@@ -383,12 +383,14 @@ ayana_stub_c_trampoline:
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
-  sub  x17, sp, #0x2c0
+  sub  x17, sp, #0xc0
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
 
-  sub sp, sp, #0x2c0
+  /* Core runtime is built with -mgeneral-regs-only, so q0..q31/FPCR/FPSR are
+   * never touched by C code and need no save/restore (192 B frame vs 704 B). */
+  sub sp, sp, #0xc0
   stp x0,  x1,  [sp, #0x00]
   stp x2,  x3,  [sp, #0x10]
   stp x4,  x5,  [sp, #0x20]
@@ -402,22 +404,6 @@ ayana_stub_c_trampoline:
   stp x29, x30, [sp, #0x90]
   stp x19, x20, [sp, #0xa0]
   stp x21, x22, [sp, #0xb0]
-  stp q0,  q1,  [sp, #0x0c0]
-  stp q2,  q3,  [sp, #0x0e0]
-  stp q4,  q5,  [sp, #0x100]
-  stp q6,  q7,  [sp, #0x120]
-  stp q8,  q9,  [sp, #0x140]
-  stp q10, q11, [sp, #0x160]
-  stp q12, q13, [sp, #0x180]
-  stp q14, q15, [sp, #0x1a0]
-  stp q16, q17, [sp, #0x1c0]
-  stp q18, q19, [sp, #0x1e0]
-  stp q20, q21, [sp, #0x200]
-  stp q22, q23, [sp, #0x220]
-  stp q24, q25, [sp, #0x240]
-  stp q26, q27, [sp, #0x260]
-  stp q28, q29, [sp, #0x280]
-  stp q30, q31, [sp, #0x2a0]
 
   mov x19, sp
   mov x20, x16
@@ -479,33 +465,18 @@ ayana_stub_c_trampoline:
   mov  x2, x19                  /* args6_ptr (&saved x0..x5) */
   ldr  x3, [x19, #0x98]         /* saved x30 (stub_ret_pc) */
   mov  x4, x20                  /* entry kind */
-  add  x5, x19, #0x360          /* orig_user_sp (frame 0x2c0 + stub 160 B) */
+  add  x5, x19, #0x160          /* orig_user_sp (frame 0xc0 + stub 160 B) */
   bl   ayana_stub_dispatch_c
 
   /* If a shared syscall() site invoked a trap-only syscall (clone/exit/etc.),
-   * dispatch restored `svc #0` at site_pc and stored site_pc in slot->saved_ret_pc. */
+   * dispatch restored `svc #0` at site_pc and installed a 5-insn retry tail
+   * in the stub block whose address is in slot->saved_ret_pc. */
   ldr  x9, [x21, #2552]
   cbnz x9, .Lstub_retry_site
 
   mov  sp, x19
 
 2:
-  ldp q0,  q1,  [sp, #0x0c0]
-  ldp q2,  q3,  [sp, #0x0e0]
-  ldp q4,  q5,  [sp, #0x100]
-  ldp q6,  q7,  [sp, #0x120]
-  ldp q8,  q9,  [sp, #0x140]
-  ldp q10, q11, [sp, #0x160]
-  ldp q12, q13, [sp, #0x180]
-  ldp q14, q15, [sp, #0x1a0]
-  ldp q16, q17, [sp, #0x1c0]
-  ldp q18, q19, [sp, #0x1e0]
-  ldp q20, q21, [sp, #0x200]
-  ldp q22, q23, [sp, #0x220]
-  ldp q24, q25, [sp, #0x240]
-  ldp q26, q27, [sp, #0x260]
-  ldp q28, q29, [sp, #0x280]
-  ldp q30, q31, [sp, #0x2a0]
   ldp x21, x22, [sp, #0xb0]
   ldp x19, x20, [sp, #0xa0]
   ldp x29, x30, [sp, #0x90]
@@ -522,32 +493,17 @@ ayana_stub_c_trampoline:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
-  add sp, sp, #0x2c0
+  add sp, sp, #0xc0
   ret
 
 .Lstub_retry_site:
-  /* Unwind both trampoline (0x2c0) and 64-byte stub (160 B) frames, restoring
-   * ALL guest registers including original x0, and jump via BTI-safe `ret x17`
-   * (PSTATE.BTYPE=00) straight to the restored `svc #0` at site_pc. */
+  /* Unwind trampoline frame (0xc0), restore ALL saved regs (including x0),
+   * and jump via BTI-safe `ret x17` to the 5-insn retry tail in the stub block.
+   * The retry tail restores original guest x16, x17, x30 from the 160 B stub
+   * frame, releases sp (+160), and executes direct `b <site_pc>` -> ZERO regs lost. */
   str xzr, [x21, #2552]
   mov sp, x19
   mov x17, x9
-  ldp q0,  q1,  [sp, #0x0c0]
-  ldp q2,  q3,  [sp, #0x0e0]
-  ldp q4,  q5,  [sp, #0x100]
-  ldp q6,  q7,  [sp, #0x120]
-  ldp q8,  q9,  [sp, #0x140]
-  ldp q10, q11, [sp, #0x160]
-  ldp q12, q13, [sp, #0x180]
-  ldp q14, q15, [sp, #0x1a0]
-  ldp q16, q17, [sp, #0x1c0]
-  ldp q18, q19, [sp, #0x1e0]
-  ldp q20, q21, [sp, #0x200]
-  ldp q22, q23, [sp, #0x220]
-  ldp q24, q25, [sp, #0x240]
-  ldp q26, q27, [sp, #0x260]
-  ldp q28, q29, [sp, #0x280]
-  ldp q30, q31, [sp, #0x2a0]
   ldp x21, x22, [sp, #0xb0]
   ldp x19, x20, [sp, #0xa0]
   ldp x29, x30, [sp, #0x90]
@@ -561,10 +517,7 @@ ayana_stub_c_trampoline:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldp x0,  x1,  [sp, #0x00]
-  add sp, sp, #0x2c0
-  ldr x16, [sp, #0]
-  ldr x30, [sp, #16]
-  add sp, sp, #160
+  add sp, sp, #0xc0
   ret x17
 
 .Lstub_bad_sp:

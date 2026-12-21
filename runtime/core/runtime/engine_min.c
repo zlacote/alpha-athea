@@ -3656,6 +3656,18 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
         }
       }
+    } else if (nr == NR_MREMAP) {
+      if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+        return -E_NOMEM;
+      }
+      ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
+      if (((uint64_t)args[3] & MREMAP_FIXED_BIT) != 0u) {
+        if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[4], (uint64_t)args[2])) {
+          ayana_patch_retire_range(ctx->patch_table, t->header, (uint64_t)args[4], (uint64_t)args[2]);
+        } else {
+          ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[4], (uint64_t)args[2]);
+        }
+      }
     }
   }
 

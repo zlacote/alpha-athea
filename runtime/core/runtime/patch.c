@@ -140,6 +140,60 @@ int ayana_patch_add_block(struct ayana_patch_table *pt,
   return slot;
 }
 
+int ayana_patch_alloc_retry_tail(struct ayana_patch_table *pt, uint64_t site_pc,
+                                 uint64_t *out_retry_pc,
+                                 uint32_t out_insns[AYANA_PATCH_STUB_INSNS]) {
+  if (!pt || !out_retry_pc || !out_insns) return -E_INVAL;
+  site_pc = ayana_strip_tag(site_pc);
+  if ((site_pc & 3ULL) != 0ULL) return -E_INVAL;
+
+  pt_lock(pt);
+  int best_bi = -1;
+  uint64_t best_dist = ~0ULL;
+  for (uint32_t i = 0; i < AYANA_PATCH_MAX_BLOCKS; i++) {
+    struct ayana_patch_block *b = &pt->blocks[i];
+    if (!b->in_use || b->retired || b->used_stubs >= b->max_stubs) continue;
+    uint64_t cand = b->block_base + (uint64_t)b->used_stubs * AYANA_PATCH_STUB_BYTES;
+    uint32_t tmp_b = 0u;
+    if (ayana_patch_encode_b(cand + 16ULL, site_pc, &tmp_b) != 0) continue;
+    uint64_t dist = (cand >= site_pc) ? (cand - site_pc) : (site_pc - cand);
+    if (dist < best_dist) {
+      best_dist = dist;
+      best_bi = (int)i;
+    }
+  }
+  if (best_bi < 0) {
+    pt_unlock(pt);
+    return -E_RANGE;
+  }
+
+  struct ayana_patch_block *b = &pt->blocks[best_bi];
+  uint64_t retry_pc = b->block_base + (uint64_t)b->used_stubs * AYANA_PATCH_STUB_BYTES;
+  uint32_t b_site = 0u;
+  if (ayana_patch_encode_b(retry_pc + 16ULL, site_pc, &b_site) != 0) {
+    pt_unlock(pt);
+    return -E_RANGE;
+  }
+  b->used_stubs++;
+  pt_unlock(pt);
+
+  /* [0] hint #34 (bti c)
+   * [1] ldp x16, x17, [sp, #0]
+   * [2] ldr x30, [sp, #16]
+   * [3] add sp, sp, #160
+   * [4] b <site_pc> */
+  out_insns[0] = 0xd503245fu;
+  out_insns[1] = 0xa94047f0u;
+  out_insns[2] = 0xf9400bfeu;
+  out_insns[3] = 0x910283ffu;
+  out_insns[4] = b_site;
+  for (uint32_t i = 5u; i < AYANA_PATCH_STUB_INSNS; i++) {
+    out_insns[i] = 0xd503201fu; /* nop */
+  }
+  *out_retry_pc = retry_pc;
+  return 0;
+}
+
 int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
                            uint64_t *out_stub_pc, uint32_t *out_branch_insn,
                            uint32_t out_stub_insns[AYANA_PATCH_STUB_INSNS]) {
