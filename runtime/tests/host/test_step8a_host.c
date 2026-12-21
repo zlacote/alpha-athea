@@ -60,6 +60,32 @@ static void *doorbell_racer(void *arg) {
   return NULL;
 }
 
+static struct ayana_patch_table *g_host_restore_pt = NULL;
+static long g_host_restore_ps = 4096;
+
+static long host_mremap_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  long host_nr = (nr == 216) ? __NR_mremap : nr;
+  long r = syscall(host_nr, a0, a1, a2, a3, a4, a5);
+  return (r == -1) ? -errno : r;
+}
+
+static int host_patch_restore_range(uint64_t addr, uint64_t len) {
+  if (!g_host_restore_pt || len == 0ULL) return 0;
+  uint64_t pcs[32];
+  uint32_t n = ayana_patch_collect_sites_in_range(g_host_restore_pt, addr, len, pcs, 32u);
+  for (uint32_t i = 0u; i < n; i++) {
+    uint64_t pg = pcs[i] & ~((uint64_t)g_host_restore_ps - 1ULL);
+    if (mprotect((void *)(uintptr_t)pg, (size_t)g_host_restore_ps, PROT_READ | PROT_WRITE) != 0) {
+      return -ENOMEM;
+    }
+    *(uint32_t *)(uintptr_t)pcs[i] = AYANA_AARCH64_SVC0_INSN;
+    if (mprotect((void *)(uintptr_t)pg, (size_t)g_host_restore_ps, PROT_READ | PROT_EXEC) != 0) {
+      return -ENOMEM;
+    }
+  }
+  return 0;
+}
+
 int main(void) {
   alarm(30);
 
@@ -374,7 +400,7 @@ int main(void) {
           r_mp == -ENOMEM && r_mu == 0 && ayana_patch_overlaps_block(&ept, 0x5500500000ULL, 4096ULL) == 1);
     /* 9. Step 8b-fix: patched-page origin cache + unpatchable cache + untrack_range. */
     ayana_patch_record_page(&ept, 0x5500401000ULL, 0x5500400000ULL, 0x5500420000ULL,
-                            0x1000ULL, 9999ULL, 8u, 1u);
+                            0x1000ULL, 9999ULL, 8u, 1u, 131072ULL, 1700000000ULL, 1u);
     struct ayana_patched_page pp;
     int got_pp = ayana_patch_find_page(&ept, 0x5500401000ULL, &pp);
     ayana_patch_mark_unpatchable(&ept, 0x5500401200ULL);
@@ -401,9 +427,9 @@ int main(void) {
     /* 11. engine_min NR_MREMAP: protects stub block, untracks old & MREMAP_FIXED dst,
      *     and retires stub block when overwritten by MREMAP_FIXED. */
     ayana_patch_record_page(&ept, 0x5500402000ULL, 0x5500400000ULL, 0x5500420000ULL,
-                            0x2000ULL, 7777ULL, 8u, 1u);
+                            0x2000ULL, 7777ULL, 8u, 1u, 131072ULL, 1700000001ULL, 1u);
     ayana_patch_record_page(&ept, 0x5500408000ULL, 0x5500400000ULL, 0x5500420000ULL,
-                            0x8000ULL, 7778ULL, 8u, 1u);
+                            0x8000ULL, 7778ULL, 8u, 1u, 131072ULL, 1700000002ULL, 1u);
     long a_mr_blk[6] = { (long)0x5500500000ULL, 4096, 4096, 0, 0, 0 };
     long r_mr_blk = ayana_engine_syscall(&et, 216 /* mremap */, a_mr_blk, 0);
     long a_mr_mov[6] = { (long)0x5500402000ULL, 4096, 4096, 3 /* MAYMOVE|FIXED */, (long)0x5500408000ULL, 0 };
@@ -416,6 +442,65 @@ int main(void) {
                       ehdr.retired_blocks >= 1ULL);
     check("step8b: engine NR_MREMAP guards stub block, untracks src/dst pages, and retires on FIXED",
           r_mr_blk == -ENOMEM && mr_untracked == 1 && mr_retired == 1);
+
+    /* 12. Live mremap of a page containing a patched site restores svc #0 BEFORE move,
+     *     and fail-closed -ENOMEM triggers when no restore callback is wired. */
+    void *code_pg = mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *dst_pg  = mmap(NULL, (size_t)ps, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int live_restore_ok = 0;
+    int fail_closed_ok = 0;
+    if (code_pg != MAP_FAILED && dst_pg != MAP_FAILED) {
+      uint64_t code_va = (uint64_t)(uintptr_t)code_pg;
+      uint64_t site_va = code_va + 64ULL;
+      struct ayana_patch_table rpt;
+      ayana_patch_table_init(&rpt);
+      ayana_patch_add_block(&rpt, code_va + (uint64_t)ps * 4ULL, 65536ULL, code_va, (uint64_t)ps);
+      uint64_t spc_out = 0ULL;
+      uint32_t br_out = 0u;
+      uint32_t si_out[AYANA_PATCH_STUB_INSNS];
+      int s_i = ayana_patch_alloc_site(&rpt, site_va, &spc_out, &br_out, si_out);
+      ((uint32_t *)code_pg)[16] = br_out; /* simulate live patched branch */
+      mprotect(code_pg, (size_t)ps, PROT_READ | PROT_EXEC);
+
+      /* First: fail-closed -ENOMEM when patch_restore_range == NULL. */
+      struct ayana_thread et_fc;
+      memset(&et_fc, 0, sizeof(et_fc));
+      struct ayana_runtime_ops eops_mr = { host_mremap_gate, NULL, NULL, NULL };
+      et_fc.ops = &eops_mr; et_fc.header = &ehdr; et_fc.arena = &ear; et_fc.page_size = (uint32_t)ps;
+      struct ayana_min_setup_cfg ecfg_fc;
+      memset(&ecfg_fc, 0, sizeof(ecfg_fc));
+      ecfg_fc.pool = &eap; ecfg_fc.arena = &ear; ecfg_fc.patch_table = &rpt;
+      ecfg_fc.patch_restore_range = NULL;
+      ayana_min_engine_setup(&et_fc, &ecfg_fc);
+      long a_fc[6] = { (long)code_va, ps, ps, MREMAP_MAYMOVE | MREMAP_FIXED, (long)(uintptr_t)dst_pg, 0 };
+      long r_fc = ayana_engine_syscall(&et_fc, 216 /* mremap */, a_fc, 0);
+      fail_closed_ok = (s_i >= 0 && r_fc == -ENOMEM && ((uint32_t *)code_pg)[16] == br_out);
+
+      /* Second: wired patch_restore_range restores svc #0 BEFORE mremap moves the page! */
+      g_host_restore_pt = &rpt;
+      g_host_restore_ps = ps;
+      ecfg_fc.patch_restore_range = host_patch_restore_range;
+      ayana_min_engine_setup(&et_fc, &ecfg_fc);
+      long r_mv = ayana_engine_syscall(&et_fc, 216 /* mremap */, a_fc, 0);
+      if (r_mv == (long)(uintptr_t)dst_pg) {
+        live_restore_ok = (((uint32_t *)dst_pg)[16] == AYANA_AARCH64_SVC0_INSN &&
+                           ayana_patch_has_site_in_range(&rpt, code_va, (uint64_t)ps) == 0);
+      }
+      g_host_restore_pt = NULL;
+
+      /* Also check ayana_patch_rollback_last_slot reclaims a failed retry slot. */
+      uint32_t used_before = rpt.blocks[0].used_stubs;
+      uint64_t tmp_rpc = 0ULL;
+      int rr_ok = ayana_patch_alloc_retry_tail(&rpt, site_va, &tmp_rpc, si_out);
+      ayana_patch_rollback_last_slot(&rpt, tmp_rpc);
+      if (rr_ok != 0 || rpt.blocks[0].used_stubs != used_before) {
+        live_restore_ok = 0;
+      }
+    }
+    if (dst_pg != MAP_FAILED) munmap(dst_pg, (size_t)ps);
+    if (code_pg != MAP_FAILED) munmap(code_pg, (size_t)ps);
+    check("step8c: NR_MREMAP fails closed without restore_cb and restores svc #0 before move with cb + slot rollback",
+          fail_closed_ok == 1 && live_restore_ok == 1);
   }
 
   printf("  step8a_host: %d checks, %d failures\n", g_checks, g_failures);

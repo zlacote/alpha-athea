@@ -301,6 +301,7 @@ struct ayana_min_ctx {
   uint32_t  disp_lock;
   uint64_t *disp_table_rw;
   struct ayana_patch_table *patch_table;
+  int (*patch_restore_range)(uint64_t addr, uint64_t len);
 };
 
 static void fmt_fd_proc_path(long fd, char out[32]);
@@ -422,6 +423,7 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ctx->disp_lock = 0u;
   ctx->disp_table_rw = scfg->disp_table_rw;
   ctx->patch_table = scfg->patch_table;
+  ctx->patch_restore_range = scfg->patch_restore_range;
   for (int i = 0; i < 8; i++) { ctx->proc_fd_dirs[i] = -1; ctx->root_fd_dirs[i] = -1; }
   if (scfg->self_rt_path && scfg->self_rt_path[0]) {
     size_t n = ayana_strnlen(scfg->self_rt_path, AYANA_TOKEN_PATH_MAX - 1u);
@@ -3640,6 +3642,12 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
         return -E_NOMEM;
       }
       if (nr != NR_MADVISE) {
+        if (ayana_patch_has_site_in_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]) &&
+            ctx->patch_restore_range) {
+          if (ctx->patch_restore_range((uint64_t)args[0], (uint64_t)args[1]) < 0) {
+            return -E_NOMEM;
+          }
+        }
         ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
       }
     } else if (nr == NR_MUNMAP) {
@@ -3659,6 +3667,12 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     } else if (nr == NR_MREMAP) {
       if (ayana_patch_overlaps_block(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
         return -E_NOMEM;
+      }
+      if (ayana_patch_has_site_in_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1])) {
+        if (!ctx->patch_restore_range ||
+            ctx->patch_restore_range((uint64_t)args[0], (uint64_t)args[1]) < 0) {
+          return -E_NOMEM;
+        }
       }
       ayana_patch_untrack_range(ctx->patch_table, (uint64_t)args[0], (uint64_t)args[1]);
       if (((uint64_t)args[3] & MREMAP_FIXED_BIT) != 0u) {

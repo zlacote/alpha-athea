@@ -53,6 +53,7 @@ struct ayana_min_setup_cfg {
   uint32_t protect_dispatch;
   uint64_t *disp_table_rw;
   struct ayana_patch_table *patch_table;
+  int (*patch_restore_range)(uint64_t addr, uint64_t len);
 };
 
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);

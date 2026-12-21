@@ -54,12 +54,14 @@ struct ayana_patched_page {
   uint32_t in_use;
   uint32_t dev_maj;
   uint32_t dev_min;
-  uint32_t pad;
+  uint32_t cache_valid;
   uint64_t page_addr;
   uint64_t vma_start;
   uint64_t vma_end;
   uint64_t file_off;
   uint64_t ino;
+  uint64_t file_size;
+  uint64_t ctime_sec;
 };
 
 struct ayana_patch_table {
@@ -121,10 +123,17 @@ int ayana_patch_is_unpatchable(const struct ayana_patch_table *pt, uint64_t site
 void ayana_patch_record_page(struct ayana_patch_table *pt, uint64_t page_addr,
                              uint64_t vma_start, uint64_t vma_end,
                              uint64_t file_off, uint64_t ino,
-                             uint32_t dev_maj, uint32_t dev_min);
+                             uint32_t dev_maj, uint32_t dev_min,
+                             uint64_t file_size, uint64_t ctime_sec,
+                             uint32_t cache_valid);
 int ayana_patch_find_page(const struct ayana_patch_table *pt, uint64_t page_addr,
                           struct ayana_patched_page *out);
 void ayana_patch_untrack_range(struct ayana_patch_table *pt, uint64_t addr, uint64_t len);
+int  ayana_patch_has_site_in_range(const struct ayana_patch_table *pt, uint64_t addr, uint64_t len);
+uint32_t ayana_patch_collect_sites_in_range(const struct ayana_patch_table *pt,
+                                            uint64_t addr, uint64_t len,
+                                            uint64_t *out_pcs, uint32_t max_pcs);
+void ayana_patch_rollback_last_slot(struct ayana_patch_table *pt, uint64_t slot_pc);
 
 int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,
                              uint64_t *out_site_pc, int *out_is_retired);
