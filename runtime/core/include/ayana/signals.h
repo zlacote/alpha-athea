@@ -145,7 +145,7 @@ struct ayana_thread_sig_state {
   struct ayana_deferred_sig deferred[AYANA_DEFERRED_CAP];
   uint64_t saved_virt_mask;
   uint32_t has_saved_mask;
-  uint32_t pad_sig;
+  uint32_t dropped_rt_count;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include "ayana/brk.h"
 
-#define AYANA_MAX_MOUNTS         32u
+#define AYANA_MAX_MOUNTS         64u
 #define AYANA_MOUNT_VPREFIX_MAX  128u
 #define AYANA_MOUNT_RPATH_MAX    256u
 #define AYANA_PATH_MAX           1024u

@@ -89,7 +89,7 @@ int ayana_vfd_lookup(const struct ayana_shstate_view *sh, int fd,
   if (!sh || !sh->base || fd < 0) return 0;
   uint64_t ck = ayana_vfd_query_cookie(fd, gate, nr_getsockopt, nr_fstat);
   if (ck == 0ULL) return 0;
-  for (uint32_t i = 0; i < 256u; i++) {
+  for (uint32_t i = 0; i < 4096u; i++) {
     struct ayana_sh_vfd cell;
     int rc = ayana_shstate_read_cell(sh, AYANA_TBL_VFDS, i, &cell, sizeof(cell));
     if (rc <= 0) break;

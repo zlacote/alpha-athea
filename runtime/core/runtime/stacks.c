@@ -45,6 +45,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
       ayana_arena_reset(&slot->arena);
       ayana_sig_thread_init(&slot->sig);
       ayana_keeper_conn_init(&slot->keeper);
+      slot->keeper_rfd = -1;
       slot->thread.lock_depth = 0u;
       slot->thread.is_vfork_child = 0u;
       return slot;
@@ -79,6 +80,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   slot->rt_stack_top = (sbase + AYANA_SLOT_ALT_OFF + AYANA_SLOT_ALT_SIZE) & ~15ULL;
   ayana_sig_thread_init(&slot->sig);
   ayana_keeper_conn_init(&slot->keeper);
+  slot->keeper_rfd = -1;
   ayana_arena_init(&slot->arena, sp->alloc_pool);
   __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
   return slot;
@@ -135,6 +137,7 @@ void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
     ayana_arena_reset(&s->arena);
     ayana_sig_thread_init(&s->sig);
     ayana_keeper_conn_init(&s->keeper);
+    s->keeper_rfd = -1;
     s->next_free = head_idx;
     head_idx = i;
   }

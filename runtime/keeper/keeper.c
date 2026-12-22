@@ -141,7 +141,10 @@ struct traced_entry {
 
 struct keeper_proc_slot {
   int      in_use;
+  int      reserved;
+  int      reserver_cfd;
   int      pidfd;
+  uint64_t reserve_tok;
   uint32_t pid_real;
   uint32_t pid_virt;
   uint32_t ppid_virt;
@@ -190,6 +193,8 @@ struct keeper_ctx {
   int      ep_fd;
   uint8_t *sh_rw;
   uint64_t sh_size;
+  uint64_t sh_reserved;
+  uint64_t sh_used;
   struct timespec start_ts;
 
   int      tcmd_pipe[2];
@@ -199,20 +204,29 @@ struct keeper_ctx {
   int      tracer_started;
   uint32_t next_tcmd_seq;
 
-  struct keeper_proc_slot procs[AYANA_KEEPER_MAX_PROCS];
-  struct keeper_vfd_slot  vfds[AYANA_KEEPER_MAX_VFDS];
-  struct keeper_port_slot ports[AYANA_KEEPER_MAX_PORTS];
-  struct keeper_unix_slot unix_socks[AYANA_KEEPER_MAX_UNIX];
+  struct keeper_proc_slot *procs;
+  uint32_t procs_cap;
+  uint32_t procs_hard_cap;
+  struct keeper_vfd_slot  *vfds;
+  uint32_t vfds_cap;
+  struct keeper_port_slot *ports;
+  uint32_t ports_cap;
+  struct keeper_unix_slot *unix_socks;
+  uint32_t unix_cap;
+  struct cleanup_waiter   *waiters;
+  uint32_t waiters_cap;
+
   uint64_t container_id;
+  uint64_t next_reserve_tok;
   uint32_t next_unix_seq;
   uint32_t next_hl_seq;
   uint32_t next_cache_tmp_seq;
+  uint32_t overflow_logged;
   uint32_t hl_mutated;
   pthread_mutex_t hl_mu;
   pthread_t recount_th;
   int      recount_started;
   char     root_real[512];
-  struct cleanup_waiter   waiters[AYANA_KEEPER_MAX_WAITERS];
 };
 
 static uint64_t query_sock_cookie_host(int fd) {
@@ -291,8 +305,9 @@ static uint32_t walk_and_clean_robust_list(pid_t pid, uint64_t head_addr) {
 
 static void *tracer_thread_main(void *arg) {
   struct keeper_ctx *k = (struct keeper_ctx *)arg;
-  struct traced_entry table[AYANA_KEEPER_MAX_PROCS];
-  memset(table, 0, sizeof(table));
+  uint32_t table_cap = AYANA_KEEPER_INIT_PROCS;
+  struct traced_entry *table = (struct traced_entry *)calloc(table_cap, sizeof(*table));
+  if (!table) return NULL;
 
   int cmd_fd = k->tcmd_pipe[0];
   int fl = fcntl(cmd_fd, F_GETFL, 0);
@@ -309,9 +324,20 @@ static void *tracer_thread_main(void *arg) {
         int32_t ack = -EINVAL;
         if (cmd.pid_real > 0u) {
           int slot = -1;
-          for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+          for (uint32_t i = 0; i < table_cap; i++) {
             if (table[i].active && table[i].pid_real == cmd.pid_real) { slot = (int)i; break; }
             if (!table[i].active && slot < 0) slot = (int)i;
+          }
+          if (slot < 0 && table_cap < AYANA_KEEPER_HARD_MAX_PROCS) {
+            uint32_t ncap = table_cap * 2u;
+            if (ncap > AYANA_KEEPER_HARD_MAX_PROCS) ncap = AYANA_KEEPER_HARD_MAX_PROCS;
+            struct traced_entry *nt = (struct traced_entry *)realloc(table, (size_t)ncap * sizeof(*table));
+            if (nt) {
+              memset(nt + table_cap, 0, (size_t)(ncap - table_cap) * sizeof(*table));
+              slot = (int)table_cap;
+              table = nt;
+              table_cap = ncap;
+            }
           }
           if (slot < 0) {
             ack = -ENOMEM;
@@ -338,7 +364,7 @@ static void *tracer_thread_main(void *arg) {
         ssize_t aw = write(k->tack_pipe[1], &amsg, sizeof(amsg));
         (void)aw;
       } else if (cmd.kind == TCMD_DETACH && cmd.pid_real > 0u) {
-        for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+        for (uint32_t i = 0; i < table_cap; i++) {
           if (table[i].active && table[i].pid_real == cmd.pid_real) {
             raw_ptrace(PTRACE_DETACH, (pid_t)cmd.pid_real, NULL, NULL);
             table[i].active = 0;
@@ -356,7 +382,7 @@ static void *tracer_thread_main(void *arg) {
       any_event = 1;
 
       int idx = -1;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+      for (uint32_t i = 0; i < table_cap; i++) {
         if (table[i].active && table[i].pid_real == (uint32_t)wp) { idx = (int)i; break; }
       }
 
@@ -395,15 +421,223 @@ static void *tracer_thread_main(void *arg) {
   }
 
   /* Detach cleanly without killing tracees (no PTRACE_O_EXITKILL). */
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < table_cap; i++) {
     if (table[i].active) raw_ptrace(PTRACE_DETACH, (pid_t)table[i].pid_real, NULL, NULL);
   }
+  free(table);
   return NULL;
 }
 
 /* -------------------------------------------------------------------------
  * Shared-state active/draft publishers (4.5)
  * ------------------------------------------------------------------------- */
+
+static uint64_t sh_align_4k(uint64_t v) {
+  return (v + 4095ULL) & ~4095ULL;
+}
+
+static void keeper_log_overflow_once(struct keeper_ctx *k, uint32_t bit, const char *msg) {
+  if (!k || (k->overflow_logged & bit) != 0u) return;
+  k->overflow_logged |= bit;
+  fprintf(stderr, "ayana-keeper: %s\n", msg);
+}
+
+static int keeper_shstate_alloc_pair(struct keeper_ctx *k, uint64_t bytes,
+                                     uint64_t *out_off0, uint64_t *out_off1) {
+  if (!k || !k->sh_rw || bytes == 0ULL) return -EINVAL;
+  uint64_t off0 = sh_align_4k(k->sh_used);
+  uint64_t off1 = sh_align_4k(off0 + bytes);
+  uint64_t end  = sh_align_4k(off1 + bytes);
+  if (end < off0 || end > k->sh_reserved) {
+    keeper_log_overflow_once(k, 1u << 0, "shared-state 16 MB limit reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  if (end > k->sh_size) {
+    if (ftruncate(k->state_fd, (off_t)end) != 0) return -errno;
+    void *m = mmap(k->sh_rw, (size_t)end, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_FIXED, k->state_fd, 0);
+    if (m == MAP_FAILED) return -errno;
+    k->sh_size = end;
+    struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+    __atomic_store_n(&hdr->file_size, end, __ATOMIC_RELEASE);
+  }
+  k->sh_used = end;
+  *out_off0 = off0;
+  *out_off1 = off1;
+  return 0;
+}
+
+static void publish_procs_table(struct keeper_ctx *k);
+static void publish_vfds_table(struct keeper_ctx *k);
+static void publish_ports_table(struct keeper_ctx *k);
+static void publish_unix_table(struct keeper_ctx *k);
+
+static int grow_procs_table(struct keeper_ctx *k) {
+  if (!k || k->procs_cap >= k->procs_hard_cap) {
+    keeper_log_overflow_once(k, 1u << 1, "procs table hard cap reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  uint32_t new_cap = k->procs_cap * 2u;
+  if (new_cap > k->procs_hard_cap) new_cap = k->procs_hard_cap;
+  uint64_t off0 = 0ULL, off1 = 0ULL;
+  int gr = keeper_shstate_alloc_pair(k, (uint64_t)new_cap * sizeof(struct ayana_sh_proc), &off0, &off1);
+  if (gr < 0) return gr;
+  struct keeper_proc_slot *np = (struct keeper_proc_slot *)realloc(
+      k->procs, (size_t)new_cap * sizeof(*k->procs));
+  if (!np) return -ENOMEM;
+  memset(np + k->procs_cap, 0, (size_t)(new_cap - k->procs_cap) * sizeof(*k->procs));
+  for (uint32_t i = k->procs_cap; i < new_cap; i++) {
+    np[i].pidfd = -1;
+    np[i].reserver_cfd = -1;
+  }
+  k->procs = np;
+  k->procs_cap = new_cap;
+
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_proc *cells = (struct ayana_sh_proc *)ayana_shstate_writer_begin_grow(
+      k->sh_rw, k->sh_size, AYANA_TBL_PROCS, new_cap, off0, off1, &drf);
+  if (cells) {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0; i < k->procs_cap && cnt < new_cap; i++) {
+      if (!k->procs[i].in_use) continue;
+      struct ayana_sh_proc *c = &cells[cnt++];
+      memset(c, 0, sizeof(*c));
+      c->pid_real = k->procs[i].pid_real;
+      c->pid_virt = k->procs[i].pid_virt;
+      c->ppid_virt = k->procs[i].ppid_virt;
+      c->pgid_virt = k->procs[i].pgid_virt;
+      c->sid_virt = k->procs[i].sid_virt;
+      c->uid = k->procs[i].uid;
+      c->gid = k->procs[i].gid;
+      c->flags = k->procs[i].flags;
+      c->ns_pid = k->procs[i].ns_pid;
+      c->ns_mnt = 1u; c->ns_user = 1u; c->ns_uts = 1u; c->ns_ipc = 1u; c->ns_net = 1u;
+    }
+    ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_PROCS, drf, new_cap, cnt, off0, off1);
+  }
+  return 0;
+}
+
+static int grow_vfds_table(struct keeper_ctx *k) {
+  if (!k || k->vfds_cap >= AYANA_KEEPER_HARD_MAX_VFDS) {
+    keeper_log_overflow_once(k, 1u << 2, "vfds table hard cap reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  uint32_t new_cap = k->vfds_cap * 2u;
+  if (new_cap > AYANA_KEEPER_HARD_MAX_VFDS) new_cap = AYANA_KEEPER_HARD_MAX_VFDS;
+  uint64_t off0 = 0ULL, off1 = 0ULL;
+  int gr = keeper_shstate_alloc_pair(k, (uint64_t)new_cap * sizeof(struct ayana_sh_vfd), &off0, &off1);
+  if (gr < 0) return gr;
+  struct keeper_vfd_slot *nv = (struct keeper_vfd_slot *)realloc(
+      k->vfds, (size_t)new_cap * sizeof(*k->vfds));
+  if (!nv) return -ENOMEM;
+  memset(nv + k->vfds_cap, 0, (size_t)(new_cap - k->vfds_cap) * sizeof(*k->vfds));
+  for (uint32_t i = k->vfds_cap; i < new_cap; i++) nv[i].owner_end_fd = -1;
+  k->vfds = nv;
+  k->vfds_cap = new_cap;
+
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_vfd *cells = (struct ayana_sh_vfd *)ayana_shstate_writer_begin_grow(
+      k->sh_rw, k->sh_size, AYANA_TBL_VFDS, new_cap, off0, off1, &drf);
+  if (cells) {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0; i < k->vfds_cap && cnt < new_cap; i++) {
+      if (!k->vfds[i].in_use) continue;
+      struct ayana_sh_vfd *c = &cells[cnt++];
+      memset(c, 0, sizeof(*c));
+      c->cookie = k->vfds[i].cookie;
+      c->kind = AYANA_VFD_KIND_GENERATED;
+      c->owner_pid = k->vfds[i].owner_vpid;
+      c->flags = k->vfds[i].open_flags;
+      snprintf(c->path, sizeof(c->path), "%s", k->vfds[i].path);
+    }
+    ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_VFDS, drf, new_cap, cnt, off0, off1);
+  }
+  return 0;
+}
+
+static int grow_ports_table(struct keeper_ctx *k) {
+  if (!k || k->ports_cap >= AYANA_KEEPER_HARD_MAX_PORTS) {
+    keeper_log_overflow_once(k, 1u << 3, "ports table hard cap reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  uint32_t new_cap = k->ports_cap * 2u;
+  if (new_cap > AYANA_KEEPER_HARD_MAX_PORTS) new_cap = AYANA_KEEPER_HARD_MAX_PORTS;
+  uint64_t off0 = 0ULL, off1 = 0ULL;
+  int gr = keeper_shstate_alloc_pair(k, (uint64_t)new_cap * sizeof(struct ayana_sh_port), &off0, &off1);
+  if (gr < 0) return gr;
+  struct keeper_port_slot *np = (struct keeper_port_slot *)realloc(
+      k->ports, (size_t)new_cap * sizeof(*k->ports));
+  if (!np) return -ENOMEM;
+  memset(np + k->ports_cap, 0, (size_t)(new_cap - k->ports_cap) * sizeof(*k->ports));
+  k->ports = np;
+  k->ports_cap = new_cap;
+
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_port *dst = (struct ayana_sh_port *)ayana_shstate_writer_begin_grow(
+      k->sh_rw, k->sh_size, AYANA_TBL_PORTS, new_cap, off0, off1, &drf);
+  if (dst) {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0; i < k->ports_cap && cnt < new_cap; i++) {
+      if (!k->ports[i].in_use) continue;
+      dst[cnt++] = k->ports[i].row;
+    }
+    ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_PORTS, drf, new_cap, cnt, off0, off1);
+  }
+  return 0;
+}
+
+static int grow_unix_table(struct keeper_ctx *k) {
+  if (!k || k->unix_cap >= AYANA_KEEPER_HARD_MAX_UNIX) {
+    keeper_log_overflow_once(k, 1u << 4, "unix table hard cap reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  uint32_t new_cap = k->unix_cap * 2u;
+  if (new_cap > AYANA_KEEPER_HARD_MAX_UNIX) new_cap = AYANA_KEEPER_HARD_MAX_UNIX;
+  uint64_t off0 = 0ULL, off1 = 0ULL;
+  int gr = keeper_shstate_alloc_pair(k, (uint64_t)new_cap * sizeof(struct ayana_sh_unix), &off0, &off1);
+  if (gr < 0) return gr;
+  struct keeper_unix_slot *nu = (struct keeper_unix_slot *)realloc(
+      k->unix_socks, (size_t)new_cap * sizeof(*k->unix_socks));
+  if (!nu) return -ENOMEM;
+  memset(nu + k->unix_cap, 0, (size_t)(new_cap - k->unix_cap) * sizeof(*k->unix_socks));
+  k->unix_socks = nu;
+  k->unix_cap = new_cap;
+
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t drf = 0u;
+  struct ayana_sh_unix *dst = (struct ayana_sh_unix *)ayana_shstate_writer_begin_grow(
+      k->sh_rw, k->sh_size, AYANA_TBL_UNIX, new_cap, off0, off1, &drf);
+  if (dst) {
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0; i < k->unix_cap && cnt < new_cap; i++) {
+      if (!k->unix_socks[i].in_use) continue;
+      dst[cnt++] = k->unix_socks[i].row;
+    }
+    ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_UNIX, drf, new_cap, cnt, off0, off1);
+  }
+  return 0;
+}
+
+static int grow_waiters_table(struct keeper_ctx *k) {
+  if (!k || k->waiters_cap >= AYANA_KEEPER_HARD_MAX_WAITERS) {
+    keeper_log_overflow_once(k, 1u << 5, "waiters table hard cap reached (-ENOMEM)");
+    return -ENOMEM;
+  }
+  uint32_t new_cap = k->waiters_cap * 2u;
+  if (new_cap > AYANA_KEEPER_HARD_MAX_WAITERS) new_cap = AYANA_KEEPER_HARD_MAX_WAITERS;
+  struct cleanup_waiter *nw = (struct cleanup_waiter *)realloc(
+      k->waiters, (size_t)new_cap * sizeof(*k->waiters));
+  if (!nw) return -ENOMEM;
+  memset(nw + k->waiters_cap, 0, (size_t)(new_cap - k->waiters_cap) * sizeof(*k->waiters));
+  k->waiters = nw;
+  k->waiters_cap = new_cap;
+  return 0;
+}
+
 static void publish_procs_table(struct keeper_ctx *k) {
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
   uint32_t drf = 0u;
@@ -411,7 +645,7 @@ static void publish_procs_table(struct keeper_ctx *k) {
       k->sh_rw, k->sh_size, AYANA_TBL_PROCS, &drf);
   if (!cells) return;
   uint32_t cnt = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (!k->procs[i].in_use) continue;
     struct ayana_sh_proc *c = &cells[cnt++];
     memset(c, 0, sizeof(*c));
@@ -440,7 +674,7 @@ static void publish_vfds_table(struct keeper_ctx *k) {
       k->sh_rw, k->sh_size, AYANA_TBL_VFDS, &drf);
   if (!cells) return;
   uint32_t cnt = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
+  for (uint32_t i = 0; i < k->vfds_cap; i++) {
     if (!k->vfds[i].in_use) continue;
     struct ayana_sh_vfd *c = &cells[cnt++];
     memset(c, 0, sizeof(*c));
@@ -460,7 +694,7 @@ static void publish_ports_table(struct keeper_ctx *k) {
       k->sh_rw, k->sh_size, AYANA_TBL_PORTS, &drf);
   if (!dst) return;
   uint32_t cnt = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS && cnt < AYANA_KEEPER_MAX_PORTS; i++) {
+  for (uint32_t i = 0; i < k->ports_cap && cnt < k->ports_cap; i++) {
     if (!k->ports[i].in_use) continue;
     dst[cnt++] = k->ports[i].row;
   }
@@ -470,7 +704,7 @@ static void publish_ports_table(struct keeper_ctx *k) {
 static int upsert_port_row(struct keeper_ctx *k, const struct ayana_sh_port *row) {
   if (!row || row->virt_port == 0u || row->real_port == 0u) return -EINVAL;
   int slot = -1;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+  for (uint32_t i = 0; i < k->ports_cap; i++) {
     if (k->ports[i].in_use &&
         k->ports[i].row.ns_net == row->ns_net &&
         k->ports[i].row.proto == row->proto &&
@@ -483,7 +717,12 @@ static int upsert_port_row(struct keeper_ctx *k, const struct ayana_sh_port *row
     }
     if (!k->ports[i].in_use && slot < 0) slot = (int)i;
   }
-  if (slot < 0) return -ENOMEM;
+  if (slot < 0) {
+    uint32_t old_cap = k->ports_cap;
+    int gr = grow_ports_table(k);
+    if (gr < 0) return gr;
+    slot = (int)old_cap;
+  }
   k->ports[slot].in_use = 1;
   k->ports[slot].row = *row;
   publish_ports_table(k);
@@ -493,7 +732,7 @@ static int upsert_port_row(struct keeper_ctx *k, const struct ayana_sh_port *row
 static void remove_ports_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
   if (owner_pid == 0u) return;
   int removed = 0;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+  for (uint32_t i = 0; i < k->ports_cap; i++) {
     if (k->ports[i].in_use &&
         (k->ports[i].row.flags & AYANA_PORT_F_SYSTEM) == 0u &&
         k->ports[i].row.owner_pid == owner_pid) {
@@ -542,7 +781,7 @@ static void publish_unix_table(struct keeper_ctx *k) {
       k->sh_rw, k->sh_size, AYANA_TBL_UNIX, &drf);
   if (!dst) return;
   uint32_t cnt = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX && cnt < AYANA_KEEPER_MAX_UNIX; i++) {
+  for (uint32_t i = 0; i < k->unix_cap && cnt < k->unix_cap; i++) {
     if (!k->unix_socks[i].in_use) continue;
     dst[cnt++] = k->unix_socks[i].row;
   }
@@ -554,7 +793,7 @@ static int upsert_unix_row(struct keeper_ctx *k, uint32_t ns_net, uint32_t owner
                            char out_real[AYANA_UNIX_RNAME_MAX], uint16_t *out_rlen) {
   if (!vname || vlen == 0u || vlen > AYANA_UNIX_VNAME_MAX) return -EINVAL;
   int slot = -1;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX; i++) {
+  for (uint32_t i = 0; i < k->unix_cap; i++) {
     if (k->unix_socks[i].in_use &&
         k->unix_socks[i].row.ns_net == ns_net &&
         k->unix_socks[i].row.virt_len == vlen &&
@@ -564,7 +803,12 @@ static int upsert_unix_row(struct keeper_ctx *k, uint32_t ns_net, uint32_t owner
     }
     if (!k->unix_socks[i].in_use && slot < 0) slot = (int)i;
   }
-  if (slot < 0) return -ENOMEM;
+  if (slot < 0) {
+    uint32_t old_cap = k->unix_cap;
+    int gr = grow_unix_table(k);
+    if (gr < 0) return gr;
+    slot = (int)old_cap;
+  }
   if (!k->unix_socks[slot].in_use) {
     memset(&k->unix_socks[slot], 0, sizeof(k->unix_socks[slot]));
     k->unix_socks[slot].in_use = 1;
@@ -590,7 +834,7 @@ static int upsert_unix_row(struct keeper_ctx *k, uint32_t ns_net, uint32_t owner
 static void remove_unix_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
   if (owner_pid == 0u) return;
   int removed = 0;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_UNIX; i++) {
+  for (uint32_t i = 0; i < k->unix_cap; i++) {
     if (k->unix_socks[i].in_use && k->unix_socks[i].row.owner_pid == owner_pid) {
       k->unix_socks[i].in_use = 0;
       removed = 1;
@@ -1049,7 +1293,7 @@ static int send_reply_io(int cfd, const struct ayana_keeper_rep *rep,
 
 static void wake_cleanup_waiters(struct keeper_ctx *k, uint32_t pid_real) {
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_WAITERS; i++) {
+  for (uint32_t i = 0; i < k->waiters_cap; i++) {
     if (!k->waiters[i].in_use || k->waiters[i].wait_pid_real != pid_real) continue;
     struct ayana_keeper_rep rep;
     memset(&rep, 0, sizeof(rep));
@@ -1069,7 +1313,7 @@ static int proc_is_gone_esrch(uint32_t pid_real) {
 }
 
 static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, int from_tracer) {
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (!k->procs[i].in_use || k->procs[i].pid_real != pid_real) continue;
     if (k->procs[i].pidfd >= 0) {
       epoll_ctl(k->ep_fd, EPOLL_CTL_DEL, k->procs[i].pidfd, NULL);
@@ -1092,7 +1336,7 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
 }
 
 static int vpid_in_use(const struct keeper_ctx *k, uint32_t vpid, uint32_t ns_pid) {
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].in_use && (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) != 0u &&
         k->procs[i].ns_pid == ns_pid && k->procs[i].pid_virt == vpid) {
       return 1;
@@ -1109,29 +1353,103 @@ static uint32_t alloc_unique_vpid(const struct keeper_ctx *k, uint32_t want, uin
   return want ? want : 2u;
 }
 
-static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint32_t pid_virt_req,
-                                   uint32_t ppid_virt, uint32_t uid, uint32_t gid) {
+static int reserve_proc_slot(struct keeper_ctx *k, int cfd, uint64_t *out_tok) {
   int slot = -1;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
-    if (k->procs[i].in_use && k->procs[i].pid_real == pid_real) { slot = (int)i; break; }
-    if (!k->procs[i].in_use && slot < 0) slot = (int)i;
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
+    if (!k->procs[i].in_use && !k->procs[i].reserved) { slot = (int)i; break; }
   }
   if (slot < 0) {
-    for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
-      if (k->procs[i].in_use && (k->procs[i].flags & AYANA_SHPROC_F_CLEANED) != 0u) {
+    for (uint32_t i = 0; i < k->procs_cap; i++) {
+      if (k->procs[i].in_use && !k->procs[i].reserved &&
+          (k->procs[i].flags & AYANA_SHPROC_F_CLEANED) != 0u) {
         slot = (int)i;
         k->procs[i].in_use = 0;
         break;
       }
     }
   }
-  if (slot < 0) return -ENOMEM;
+  if (slot < 0) {
+    uint32_t old_cap = k->procs_cap;
+    int gr = grow_procs_table(k);
+    if (gr < 0) return gr;
+    slot = (int)old_cap;
+  }
+  uint64_t tok = ++k->next_reserve_tok;
+  if (tok == 0ULL) tok = ++k->next_reserve_tok;
+  k->procs[slot].reserved = 1;
+  k->procs[slot].reserver_cfd = cfd;
+  k->procs[slot].reserve_tok = tok;
+  if (out_tok) *out_tok = tok;
+  return 0;
+}
+
+static void release_proc_reservation_tok(struct keeper_ctx *k, uint64_t tok) {
+  if (!k || tok == 0ULL) return;
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
+    if (k->procs[i].reserved && k->procs[i].reserve_tok == tok) {
+      k->procs[i].reserved = 0;
+      k->procs[i].reserver_cfd = -1;
+      k->procs[i].reserve_tok = 0ULL;
+      return;
+    }
+  }
+}
+
+static void release_proc_reservations_cfd(struct keeper_ctx *k, int cfd) {
+  if (!k || cfd < 0) return;
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
+    if (k->procs[i].reserved && k->procs[i].reserver_cfd == cfd) {
+      k->procs[i].reserved = 0;
+      k->procs[i].reserver_cfd = -1;
+      k->procs[i].reserve_tok = 0ULL;
+    }
+  }
+}
+
+static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, uint32_t pid_virt_req,
+                                      uint32_t ppid_virt, uint32_t uid, uint32_t gid,
+                                      uint64_t reserve_tok) {
+  int slot = -1;
+  if (reserve_tok != 0ULL) {
+    for (uint32_t i = 0; i < k->procs_cap; i++) {
+      if (k->procs[i].reserved && k->procs[i].reserve_tok == reserve_tok) {
+        slot = (int)i;
+        k->procs[i].reserved = 0;
+        k->procs[i].reserver_cfd = -1;
+        k->procs[i].reserve_tok = 0ULL;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    for (uint32_t i = 0; i < k->procs_cap; i++) {
+      if (k->procs[i].in_use && k->procs[i].pid_real == pid_real) { slot = (int)i; break; }
+      if (!k->procs[i].in_use && !k->procs[i].reserved && slot < 0) slot = (int)i;
+    }
+  }
+  if (slot < 0) {
+    for (uint32_t i = 0; i < k->procs_cap; i++) {
+      if (k->procs[i].in_use && !k->procs[i].reserved &&
+          (k->procs[i].flags & AYANA_SHPROC_F_CLEANED) != 0u) {
+        slot = (int)i;
+        k->procs[i].in_use = 0;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    uint32_t old_cap = k->procs_cap;
+    int gr = grow_procs_table(k);
+    if (gr < 0) return gr;
+    slot = (int)old_cap;
+  }
 
   struct keeper_proc_slot *ps = &k->procs[slot];
   if (!ps->in_use) {
     uint32_t vpid = alloc_unique_vpid(k, pid_virt_req ? pid_virt_req : pid_real, 1u);
     memset(ps, 0, sizeof(*ps));
     ps->in_use = 1;
+    ps->reserver_cfd = -1;
     ps->pidfd = -1;
     ps->pid_real = pid_real;
     ps->pid_virt = vpid;
@@ -1160,6 +1478,11 @@ static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint
   return slot;
 }
 
+static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint32_t pid_virt_req,
+                                   uint32_t ppid_virt, uint32_t uid, uint32_t gid) {
+  return register_or_update_proc_ex(k, pid_real, pid_virt_req, ppid_virt, uid, gid, 0ULL);
+}
+
 static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *vs) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1168,7 +1491,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   if (up < 0.01) up = 0.01;
 
   uint32_t alive = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].in_use && (k->procs[i].flags & AYANA_SHPROC_F_ALIVE)) alive++;
   }
   if (alive == 0u) alive = 1u;
@@ -1179,7 +1502,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   }
   uint32_t target_rpid = vs->owner_rpid;
   uint32_t ppid = 0u, pgid = want_vpid, sid = want_vpid, uid = 0u, gid = 0u;
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].in_use && k->procs[i].pid_virt == want_vpid) {
       target_rpid = k->procs[i].pid_real;
       ppid = k->procs[i].ppid_virt;
@@ -1351,7 +1674,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
 }
 
 static void release_vfd_slot(struct keeper_ctx *k, uint32_t idx) {
-  if (idx >= AYANA_KEEPER_MAX_VFDS || !k->vfds[idx].in_use) return;
+  if (idx >= k->vfds_cap || !k->vfds[idx].in_use) return;
   if (k->vfds[idx].owner_end_fd >= 0) {
     epoll_ctl(k->ep_fd, EPOLL_CTL_DEL, k->vfds[idx].owner_end_fd, NULL);
     close(k->vfds[idx].owner_end_fd);
@@ -1372,11 +1695,12 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
 
   ssize_t nr = recvmsg(cfd, &msg, 0);
   if (nr <= 0) {
-    for (uint32_t i = 0; i < AYANA_KEEPER_MAX_WAITERS; i++) {
+    for (uint32_t i = 0; i < k->waiters_cap; i++) {
       if (k->waiters[i].in_use && k->waiters[i].client_fd == cfd) {
         k->waiters[i].in_use = 0;
       }
     }
+    release_proc_reservations_cfd(k, cfd);
     epoll_ctl(k->ep_fd, EPOLL_CTL_DEL, cfd, NULL);
     close(cfd);
     return;
@@ -1403,9 +1727,26 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       send_reply_io(cfd, &rep, NULL, 0u, -1);
       break;
 
+    case AYANA_KOP_PROC_RESERVE: {
+      uint64_t tok = 0ULL;
+      int rc_r = reserve_proc_slot(k, cfd, &tok);
+      if (rc_r < 0) rep.status = rc_r;
+      else rep.val0 = tok;
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
+    case AYANA_KOP_PROC_RELEASE: {
+      release_proc_reservation_tok(k, req.arg0);
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
     case AYANA_KOP_PROC_FORK: {
-      int s = register_or_update_proc(k, req.pid_real, req.pid_virt,
-                                      (uint32_t)req.arg0, 0u, 0u);
+      int s = register_or_update_proc_ex(k, req.pid_real, req.pid_virt,
+                                         (uint32_t)req.arg0, 0u, 0u, req.arg1);
       if (s < 0) rep.status = s;
       else rep.val0 = k->procs[s].pid_virt;
       rep.shstate_seq = hdr->global_seq;
@@ -1440,7 +1781,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
 
     case AYANA_KOP_PROC_SETPGID:
     case AYANA_KOP_PROC_SETSID: {
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+      for (uint32_t i = 0; i < k->procs_cap; i++) {
         if (k->procs[i].in_use && k->procs[i].pid_real == req.pid_real) {
           if (req.op == AYANA_KOP_PROC_SETSID) {
             k->procs[i].pgid_virt = k->procs[i].pid_virt;
@@ -1515,7 +1856,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     case AYANA_KOP_WAIT_CLEANUP: {
       uint32_t target = (uint32_t)req.arg0;
       int already_clean = 1;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+      for (uint32_t i = 0; i < k->procs_cap; i++) {
         if (k->procs[i].in_use && k->procs[i].pid_real == target) {
           if ((k->procs[i].flags & AYANA_SHPROC_F_NEEDS_CLEANUP) != 0u &&
               (k->procs[i].flags & AYANA_SHPROC_F_CLEANED) == 0u) {
@@ -1527,31 +1868,42 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       if (already_clean) {
         send_reply_io(cfd, &rep, NULL, 0u, -1);
       } else {
-        int parked = 0;
-        for (uint32_t i = 0; i < AYANA_KEEPER_MAX_WAITERS; i++) {
-          if (!k->waiters[i].in_use) {
-            k->waiters[i].in_use = 1;
-            k->waiters[i].client_fd = cfd;
-            k->waiters[i].req_seq = req.seq;
-            k->waiters[i].wait_pid_real = target;
-            parked = 1;
-            break;
-          }
+        int wslot = -1;
+        for (uint32_t i = 0; i < k->waiters_cap; i++) {
+          if (!k->waiters[i].in_use) { wslot = (int)i; break; }
         }
-        if (!parked) { rep.status = -ENOMEM; send_reply_io(cfd, &rep, NULL, 0u, -1); }
+        if (wslot < 0) {
+          uint32_t old_w = k->waiters_cap;
+          if (grow_waiters_table(k) == 0) wslot = (int)old_w;
+        }
+        if (wslot >= 0) {
+          k->waiters[wslot].in_use = 1;
+          k->waiters[wslot].client_fd = cfd;
+          k->waiters[wslot].req_seq = req.seq;
+          k->waiters[wslot].wait_pid_real = target;
+        } else {
+          rep.status = -ENOMEM;
+          send_reply_io(cfd, &rep, NULL, 0u, -1);
+        }
       }
       break;
     }
 
     case AYANA_KOP_VFD_OPEN: {
       int slot = -1;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
+      for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (!k->vfds[i].in_use) { slot = (int)i; break; }
       }
       if (slot < 0) {
-        rep.status = -EMFILE;
-        send_reply_io(cfd, &rep, NULL, 0u, -1);
-        break;
+        uint32_t old_v = k->vfds_cap;
+        int gr = grow_vfds_table(k);
+        if (gr == 0) {
+          slot = (int)old_v;
+        } else {
+          rep.status = (gr == -ENOMEM) ? -ENOMEM : -EMFILE;
+          send_reply_io(cfd, &rep, NULL, 0u, -1);
+          break;
+        }
       }
       int sv[2] = { -1, -1 };
       if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
@@ -1593,7 +1945,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     case AYANA_KOP_VFD_READ: {
       uint64_t ck = req.arg0;
       struct keeper_vfd_slot *vs = NULL;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
+      for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
       if (!vs) {
@@ -1618,7 +1970,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     case AYANA_KOP_VFD_LSEEK: {
       uint64_t ck = req.arg0;
       struct keeper_vfd_slot *vs = NULL;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
+      for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
       if (!vs) { rep.status = -EBADF; send_reply_io(cfd, &rep, NULL, 0u, -1); break; }
@@ -1637,7 +1989,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     case AYANA_KOP_VFD_STAT: {
       uint64_t ck = req.arg0;
       struct keeper_vfd_slot *vs = NULL;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
+      for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
       if (!vs) { rep.status = -EBADF; send_reply_io(cfd, &rep, NULL, 0u, -1); break; }
@@ -1670,7 +2022,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       uint16_t vport = (uint16_t)((req.arg0 >> 16) & 0xffffULL);
       uint16_t rport = (uint16_t)((req.arg0 >> 32) & 0xffffULL);
       int removed = 0;
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+      for (uint32_t i = 0; i < k->ports_cap; i++) {
         if (!k->ports[i].in_use) continue;
         if (proto != 0u && k->ports[i].row.proto != proto) continue;
         if ((vport != 0u && k->ports[i].row.virt_port == vport) ||
@@ -1766,19 +2118,38 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
   struct stat st;
   if (fstat(k->state_fd, &st) != 0) return -errno;
   int existing = (st.st_size >= (off_t)AYANA_KEEPER_STATE_SIZE);
+  uint64_t file_sz = existing ? (uint64_t)st.st_size : (uint64_t)AYANA_KEEPER_STATE_SIZE;
+  if (file_sz > AYANA_SHSTATE_MAX_SIZE) return -ENOMEM;
   if (!existing) {
-    if (ftruncate(k->state_fd, (off_t)AYANA_KEEPER_STATE_SIZE) != 0) return -errno;
+    if (ftruncate(k->state_fd, (off_t)file_sz) != 0) return -errno;
   }
 
-  k->sh_size = AYANA_KEEPER_STATE_SIZE;
-  k->sh_rw = (uint8_t *)mmap(NULL, k->sh_size, PROT_READ | PROT_WRITE, MAP_SHARED, k->state_fd, 0);
-  if (k->sh_rw == MAP_FAILED) { k->sh_rw = NULL; return -errno; }
+  void *va = mmap(NULL, (size_t)AYANA_SHSTATE_MAX_SIZE, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (va == MAP_FAILED) return -errno;
+  void *rw = mmap(va, (size_t)file_sz, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_FIXED, k->state_fd, 0);
+  if (rw == MAP_FAILED) {
+    int e = -errno;
+    munmap(va, (size_t)AYANA_SHSTATE_MAX_SIZE);
+    return e;
+  }
+  k->sh_rw = (uint8_t *)va;
+  k->sh_size = file_sz;
+  k->sh_reserved = AYANA_SHSTATE_MAX_SIZE;
+  k->sh_used = file_sz;
 
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  if (existing && hdr->magic == AYANA_SHSTATE_MAGIC && hdr->version != AYANA_SHSTATE_VERSION) {
+    fprintf(stderr, "ayana-keeper: incompatible shared-state ABI version %u (expected %u)\n",
+            hdr->version, AYANA_SHSTATE_VERSION);
+    return -EINVAL;
+  }
   if (existing && hdr->magic == AYANA_SHSTATE_MAGIC && hdr->version == AYANA_SHSTATE_VERSION) {
     __atomic_fetch_add(&hdr->generation, 1u, __ATOMIC_ACQ_REL);
-    struct ayana_shstate_view view = { k->state_fd, 0, k->sh_rw, k->sh_size };
-    for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+    struct ayana_shstate_view view = { k->state_fd, 0u, k->sh_rw, k->sh_size, k->sh_reserved };
+    uint32_t old_pcap = (AYANA_TBL_PROCS < hdr->table_count) ? hdr->tables[AYANA_TBL_PROCS].capacity : k->procs_cap;
+    for (uint32_t i = 0; i < old_pcap; i++) {
       struct ayana_sh_proc cell;
       if (ayana_shstate_read_cell(&view, AYANA_TBL_PROCS, i, &cell, sizeof(cell)) <= 0) break;
       if ((cell.flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
@@ -1790,14 +2161,14 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     publish_vfds_table(k);
     if (hdr->table_count <= AYANA_TBL_PORTS) {
       ayana_shstate_writer_config_table(hdr, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port),
-                                        AYANA_KEEPER_MAX_PORTS, OFF_PORTS_0, OFF_PORTS_1);
+                                        k->ports_cap, OFF_PORTS_0, OFF_PORTS_1);
     } else {
-      for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PORTS; i++) {
+      uint32_t old_ptcap = hdr->tables[AYANA_TBL_PORTS].capacity;
+      for (uint32_t i = 0; i < old_ptcap; i++) {
         struct ayana_sh_port pcell;
         if (ayana_shstate_read_cell(&view, AYANA_TBL_PORTS, i, &pcell, sizeof(pcell)) <= 0) break;
         if ((pcell.flags & AYANA_PORT_F_SYSTEM) != 0u || !proc_is_gone_esrch(pcell.owner_pid)) {
-          k->ports[i].in_use = 1;
-          k->ports[i].row = pcell;
+          (void)upsert_port_row(k, &pcell);
         }
       }
     }
@@ -1805,24 +2176,24 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     seed_dns_proxy_ports(k, cfg);
     if (hdr->table_count <= AYANA_TBL_UNIX) {
       ayana_shstate_writer_config_table(hdr, AYANA_TBL_UNIX, sizeof(struct ayana_sh_unix),
-                                        AYANA_KEEPER_MAX_UNIX, OFF_UNIX_0, OFF_UNIX_1);
+                                        k->unix_cap, OFF_UNIX_0, OFF_UNIX_1);
     }
     publish_unix_table(k);
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
     __atomic_store_n(&hdr->magic, 0u, __ATOMIC_RELAXED);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_PROCS, sizeof(struct ayana_sh_proc),
-                                      AYANA_KEEPER_MAX_PROCS, OFF_PROCS_0, OFF_PROCS_1);
+                                      k->procs_cap, OFF_PROCS_0, OFF_PROCS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_MOUNTS, sizeof(struct ayana_sh_mount),
                                       16u, OFF_MOUNTS_0, OFF_MOUNTS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_NAMESPACES, sizeof(struct ayana_sh_ns),
                                       16u, OFF_NS_0, OFF_NS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_VFDS, sizeof(struct ayana_sh_vfd),
-                                      AYANA_KEEPER_MAX_VFDS, OFF_VFDS_0, OFF_VFDS_1);
+                                      k->vfds_cap, OFF_VFDS_0, OFF_VFDS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_PORTS, sizeof(struct ayana_sh_port),
-                                      AYANA_KEEPER_MAX_PORTS, OFF_PORTS_0, OFF_PORTS_1);
+                                      k->ports_cap, OFF_PORTS_0, OFF_PORTS_1);
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_UNIX, sizeof(struct ayana_sh_unix),
-                                      AYANA_KEEPER_MAX_UNIX, OFF_UNIX_0, OFF_UNIX_1);
+                                      k->unix_cap, OFF_UNIX_0, OFF_UNIX_1);
     publish_default_mounts(k);
     publish_procs_table(k);
     publish_vfds_table(k);
@@ -1893,21 +2264,42 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
     size_t rl = strlen(k.root_real);
     while (rl > 1u && k.root_real[rl - 1u] == '/') k.root_real[--rl] = '\0';
   }
+  int rc = 0;
   pthread_mutex_init(&k.hl_mu, NULL);
   clock_gettime(CLOCK_MONOTONIC, &k.start_ts);
 
+  k.procs_hard_cap = (cfg->max_procs > 0u && cfg->max_procs <= AYANA_KEEPER_HARD_MAX_PROCS)
+                         ? cfg->max_procs
+                         : AYANA_KEEPER_HARD_MAX_PROCS;
+  k.procs_cap = (k.procs_hard_cap < AYANA_KEEPER_INIT_PROCS) ? k.procs_hard_cap : AYANA_KEEPER_INIT_PROCS;
+  k.vfds_cap = AYANA_KEEPER_INIT_VFDS;
+  k.ports_cap = AYANA_KEEPER_INIT_PORTS;
+  k.unix_cap = AYANA_KEEPER_INIT_UNIX;
+  k.waiters_cap = AYANA_KEEPER_INIT_WAITERS;
+  k.procs = (struct keeper_proc_slot *)calloc(k.procs_cap, sizeof(*k.procs));
+  k.vfds = (struct keeper_vfd_slot *)calloc(k.vfds_cap, sizeof(*k.vfds));
+  k.ports = (struct keeper_port_slot *)calloc(k.ports_cap, sizeof(*k.ports));
+  k.unix_socks = (struct keeper_unix_slot *)calloc(k.unix_cap, sizeof(*k.unix_socks));
+  k.waiters = (struct cleanup_waiter *)calloc(k.waiters_cap, sizeof(*k.waiters));
+  if (!k.procs || !k.vfds || !k.ports || !k.unix_socks || !k.waiters) {
+    free(k.procs); free(k.vfds); free(k.ports); free(k.unix_socks); free(k.waiters);
+    pthread_mutex_destroy(&k.hl_mu);
+    free(kp);
+    return -ENOMEM;
+  }
+  for (uint32_t i = 0; i < k.procs_cap; i++) { k.procs[i].pidfd = -1; k.procs[i].reserver_cfd = -1; }
+  for (uint32_t i = 0; i < k.vfds_cap; i++) k.vfds[i].owner_end_fd = -1;
+
   k.lock_fd = open(cfg->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (k.lock_fd < 0) { int e = -errno; free(kp); return e; }
+  if (k.lock_fd < 0) { rc = -errno; goto out; }
 
   int fl_op = LOCK_EX | (cfg->nonblock_lock ? LOCK_NB : 0);
   while (flock(k.lock_fd, fl_op) != 0) {
     if (errno == EINTR && !g_stop) continue;
-    int err = -errno;
-    close(k.lock_fd);
-    free(kp);
-    return err;
+    rc = -errno;
+    goto out;
   }
-  if (g_stop) { close(k.lock_fd); free(kp); return 0; }
+  if (g_stop) { rc = 0; goto out; }
 
   if (ftruncate(k.lock_fd, 0) == 0) {
     char pbuf[32];
@@ -1916,9 +2308,9 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   }
 
   k.ep_fd = epoll_create1(EPOLL_CLOEXEC);
-  if (k.ep_fd < 0) { int e = -errno; close(k.lock_fd); free(kp); return e; }
+  if (k.ep_fd < 0) { rc = -errno; goto out; }
 
-  int rc = init_or_recover_shstate(&k, cfg);
+  rc = init_or_recover_shstate(&k, cfg);
   if (rc < 0) goto out;
 
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
@@ -1973,7 +2365,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
       } else if (kind == EP_KIND_CLIENT) {
         handle_client_msg(&k, (int)val);
       } else if (kind == EP_KIND_PIDFD) {
-        if (val < AYANA_KEEPER_MAX_PROCS && k.procs[val].in_use) {
+        if (val < k.procs_cap && k.procs[val].in_use) {
           mark_proc_dead_and_cleaned(&k, k.procs[val].pid_real, 0);
         }
       } else if (kind == EP_KIND_VFD) {
@@ -2000,12 +2392,17 @@ out:
     (void)w;
     pthread_join(k.tracer_th, NULL);
   }
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
-    if (k.procs[i].in_use && k.procs[i].pidfd >= 0) close(k.procs[i].pidfd);
+  for (uint32_t i = 0; i < k.procs_cap; i++) {
+    if (k.procs && k.procs[i].in_use && k.procs[i].pidfd >= 0) close(k.procs[i].pidfd);
   }
-  for (uint32_t i = 0; i < AYANA_KEEPER_MAX_VFDS; i++) {
-    if (k.vfds[i].in_use && k.vfds[i].owner_end_fd >= 0) close(k.vfds[i].owner_end_fd);
+  for (uint32_t i = 0; i < k.vfds_cap; i++) {
+    if (k.vfds && k.vfds[i].in_use && k.vfds[i].owner_end_fd >= 0) close(k.vfds[i].owner_end_fd);
   }
+  free(k.procs);
+  free(k.vfds);
+  free(k.ports);
+  free(k.unix_socks);
+  free(k.waiters);
   if (k.tcmd_pipe[0] >= 0) close(k.tcmd_pipe[0]);
   if (k.tcmd_pipe[1] >= 0) close(k.tcmd_pipe[1]);
   if (k.tack_pipe[0] >= 0) close(k.tack_pipe[0]);
@@ -2014,7 +2411,7 @@ out:
   if (k.tdone_pipe[1] >= 0) close(k.tdone_pipe[1]);
   if (k.listen_fd >= 0) close(k.listen_fd);
   if (k.ep_fd >= 0) close(k.ep_fd);
-  if (k.sh_rw) munmap(k.sh_rw, k.sh_size);
+  if (k.sh_rw) munmap(k.sh_rw, (size_t)(k.sh_reserved ? k.sh_reserved : k.sh_size));
   if (k.state_fd >= 0) close(k.state_fd);
   if (k.lock_fd >= 0) close(k.lock_fd);
   #undef k

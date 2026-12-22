@@ -212,7 +212,7 @@ static void test_pid_ns_and_kill_scoping(void) {
   p[3].pid_virt = 5030u; p[3].pid_real = 5030u; p[3].pgid_virt = 5010u; p[3].ns_pid = 2u; p[3].flags = AYANA_SHPROC_F_ALIVE;
   ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_PROCS, drf, 4u);
 
-  struct ayana_shstate_view view = { fd, 0, rw, sz };
+  struct ayana_shstate_view view = { fd, 0, rw, sz, sz };
   struct ayana_pid_state ps;
   ayana_pid_init(&ps, 5010u, 5010u, 1u, 5010u, 5010u);
 

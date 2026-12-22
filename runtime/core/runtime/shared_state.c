@@ -10,33 +10,69 @@
 #define E_NOMEM 12
 #define E_INVAL 22
 
-#define PROT_READ_VAL  1L
-#define MAP_SHARED_VAL 1L
+#define PROT_NONE_VAL   0L
+#define PROT_READ_VAL   1L
+#define MAP_SHARED_VAL  1L
+#define MAP_PRIVATE_VAL 0x02L
+#define MAP_FIXED_VAL   0x10L
+#define MAP_ANON_VAL    0x20L
 
 static inline int is_mmap_err(long r) {
   return (r < 0 && r >= -4095L);
+}
+
+static inline void sh_remap_lock(struct ayana_shstate_view *v) {
+  while (__atomic_exchange_n(&v->remap_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+static inline void sh_remap_unlock(struct ayana_shstate_view *v) {
+  __atomic_store_n(&v->remap_lock, 0u, __ATOMIC_RELEASE);
+}
+
+void ayana_shstate_post_fork(struct ayana_shstate_view *v) {
+  if (!v) return;
+  __atomic_store_n(&v->remap_lock, 0u, __ATOMIC_RELEASE);
 }
 
 long ayana_shstate_attach(struct ayana_shstate_view *v,
                           int fd, uint64_t initial_size,
                           ayana_gate_fn gate,
                           const struct ayana_shstate_syscalls *nrs) {
-  if (!v || fd < 0 || !gate || !nrs || initial_size < sizeof(struct ayana_shstate_header)) {
+  if (!v || fd < 0 || !gate || !nrs ||
+      initial_size < sizeof(struct ayana_shstate_header) ||
+      initial_size > AYANA_SHSTATE_MAX_SIZE) {
     return -E_INVAL;
   }
-  long m = gate(nrs->nr_mmap, 0, (long)initial_size, PROT_READ_VAL, MAP_SHARED_VAL, fd, 0);
-  if (is_mmap_err(m)) return m;
+  long res = gate(nrs->nr_mmap, 0, (long)AYANA_SHSTATE_MAX_SIZE, PROT_NONE_VAL,
+                  MAP_PRIVATE_VAL | MAP_ANON_VAL, -1L, 0L);
+  if (is_mmap_err(res)) return res;
 
-  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)(uintptr_t)m;
+  long m = gate(nrs->nr_mmap, res, (long)initial_size, PROT_READ_VAL,
+                MAP_SHARED_VAL | MAP_FIXED_VAL, fd, 0);
+  if (is_mmap_err(m)) {
+    gate(nrs->nr_munmap, res, (long)AYANA_SHSTATE_MAX_SIZE, 0, 0, 0, 0);
+    return m;
+  }
+
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)(uintptr_t)res;
   if (hdr->magic != AYANA_SHSTATE_MAGIC || hdr->version != AYANA_SHSTATE_VERSION ||
-      hdr->file_size < sizeof(struct ayana_shstate_header)) {
-    gate(nrs->nr_munmap, m, (long)initial_size, 0, 0, 0, 0);
+      hdr->file_size < sizeof(struct ayana_shstate_header) ||
+      hdr->file_size > AYANA_SHSTATE_MAX_SIZE) {
+    gate(nrs->nr_munmap, res, (long)AYANA_SHSTATE_MAX_SIZE, 0, 0, 0, 0);
     return -E_INVAL;
   }
 
   v->fd = fd;
-  v->base = (uint8_t *)(uintptr_t)m;
-  v->mapped_size = initial_size;
+  v->remap_lock = 0u;
+  v->base = (uint8_t *)(uintptr_t)res;
+  v->reserved_size = AYANA_SHSTATE_MAX_SIZE;
+  __atomic_store_n(&v->mapped_size, initial_size, __ATOMIC_RELEASE);
 
   if (hdr->file_size > initial_size) {
     int rr = ayana_shstate_check_remap(v, gate, nrs);
@@ -52,9 +88,12 @@ void ayana_shstate_detach(struct ayana_shstate_view *v,
                           ayana_gate_fn gate,
                           const struct ayana_shstate_syscalls *nrs) {
   if (!v || !v->base || !gate || !nrs) return;
-  gate(nrs->nr_munmap, (long)(uintptr_t)v->base, (long)v->mapped_size, 0, 0, 0, 0);
+  uint64_t span = v->reserved_size ? v->reserved_size : v->mapped_size;
+  gate(nrs->nr_munmap, (long)(uintptr_t)v->base, (long)span, 0, 0, 0, 0);
   v->base = NULL;
   v->mapped_size = 0u;
+  v->reserved_size = 0u;
+  v->remap_lock = 0u;
   v->fd = -1;
 }
 
@@ -63,17 +102,31 @@ int ayana_shstate_check_remap(struct ayana_shstate_view *v,
                               const struct ayana_shstate_syscalls *nrs) {
   if (!v || !v->base || v->fd < 0 || !gate || !nrs) return -E_INVAL;
   const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  uint64_t cur_sz = __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE);
   uint64_t want = __atomic_load_n(&hdr->file_size, __ATOMIC_ACQUIRE);
-  if (want <= v->mapped_size) return 0;
+  if (want <= cur_sz) return 0;
+  uint64_t lim = v->reserved_size ? v->reserved_size : AYANA_SHSTATE_MAX_SIZE;
+  if (want > lim) return -E_NOMEM;
 
-  long m = gate(nrs->nr_mmap, 0, (long)want, PROT_READ_VAL, MAP_SHARED_VAL, v->fd, 0);
-  if (is_mmap_err(m)) return (int)m;
-
-  uint8_t *old_base = v->base;
-  uint64_t old_size = v->mapped_size;
-  v->base = (uint8_t *)(uintptr_t)m;
-  v->mapped_size = want;
-  gate(nrs->nr_munmap, (long)(uintptr_t)old_base, (long)old_size, 0, 0, 0, 0);
+  sh_remap_lock(v);
+  cur_sz = __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE);
+  want = __atomic_load_n(&hdr->file_size, __ATOMIC_ACQUIRE);
+  if (want <= cur_sz) {
+    sh_remap_unlock(v);
+    return 0;
+  }
+  if (want > lim) {
+    sh_remap_unlock(v);
+    return -E_NOMEM;
+  }
+  long m = gate(nrs->nr_mmap, (long)(uintptr_t)v->base, (long)want, PROT_READ_VAL,
+                MAP_SHARED_VAL | MAP_FIXED_VAL, v->fd, 0);
+  if (is_mmap_err(m)) {
+    sh_remap_unlock(v);
+    return (int)m;
+  }
+  __atomic_store_n(&v->mapped_size, want, __ATOMIC_RELEASE);
+  sh_remap_unlock(v);
   return 1;
 }
 
@@ -103,7 +156,7 @@ int ayana_shstate_read_cell(const struct ayana_shstate_view *v,
     }
 
     uint64_t cell_off = base_off + (uint64_t)index * (uint64_t)expected_cell_size;
-    if (cell_off < base_off || cell_off + expected_cell_size > v->mapped_size) {
+    if (cell_off < base_off || cell_off + expected_cell_size > __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
       uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
       if (seq1 == seq2) return -E_NOMEM;
@@ -134,7 +187,7 @@ static int find_proc_scan(const struct ayana_shstate_view *v,
     uint64_t base_off = dir->offset[active];
     int found = 0;
 
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_proc) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_proc) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_proc tmp;
         ayana_memcpy(&tmp, v->base + base_off + (uint64_t)i * sizeof(tmp), sizeof(tmp));
@@ -188,7 +241,7 @@ int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t vir
     uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
     uint64_t base_off = dir->offset[active];
     int found = 0;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_port p;
         ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
@@ -214,7 +267,7 @@ int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t rea
     uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
     uint64_t base_off = dir->offset[active];
     int found = 0;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_port p;
         ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
@@ -245,7 +298,7 @@ int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
     uint64_t base_off = dir->offset[active];
     uint16_t exact = 0u;
     uint16_t wild = 0u;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_port p;
         ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
@@ -290,7 +343,7 @@ int ayana_shstate_port_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
     uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
     uint64_t base_off = dir->offset[active];
     uint16_t found = 0u;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_port p;
         ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
@@ -333,7 +386,7 @@ int ayana_shstate_unix_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,
     int found = 0;
     char rbuf[AYANA_UNIX_RNAME_MAX];
     uint16_t rlen = 0u;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_unix u;
         ayana_memcpy(&u, v->base + base_off + (uint64_t)i * sizeof(u), sizeof(u));
@@ -378,7 +431,7 @@ int ayana_shstate_unix_r2v(const struct ayana_shstate_view *v, uint32_t ns_net,
     int found = 0;
     char vbuf[AYANA_UNIX_VNAME_MAX];
     uint16_t vlen = 0u;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= v->mapped_size) {
+    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_unix) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
         struct ayana_sh_unix u;
         ayana_memcpy(&u, v->base + base_off + (uint64_t)i * sizeof(u), sizeof(u));
@@ -469,4 +522,42 @@ void ayana_shstate_writer_commit_draft(struct ayana_shstate_header *hdr,
   __atomic_store_n(&d->active_idx, drf, __ATOMIC_RELEASE);
   __atomic_fetch_add(&d->seq, 1ULL, __ATOMIC_ACQ_REL);
   __atomic_fetch_add(&hdr->global_seq, 1ULL, __ATOMIC_RELEASE);
+}
+
+void *ayana_shstate_writer_begin_grow(uint8_t *rw_base, uint64_t rw_size,
+                                      uint32_t table_id, uint32_t new_capacity,
+                                      uint64_t new_off0, uint64_t new_off1,
+                                      uint32_t *out_draft_idx) {
+  if (!rw_base || !out_draft_idx || table_id >= AYANA_SHSTATE_MAX_TABLES) return NULL;
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)rw_base;
+  if (table_id >= hdr->table_count) return NULL;
+  struct ayana_shstate_table_dir *d = &hdr->tables[table_id];
+  uint32_t active = __atomic_load_n(&d->active_idx, __ATOMIC_RELAXED) & 1u;
+  uint32_t draft = 1u - active;
+  uint64_t off = (draft == 0u) ? new_off0 : new_off1;
+  uint64_t bytes = (uint64_t)new_capacity * (uint64_t)d->cell_size;
+  if (bytes == 0u || off + bytes < off || off + bytes > rw_size) return NULL;
+  *out_draft_idx = draft;
+  return rw_base + off;
+}
+
+void ayana_shstate_writer_commit_grow(struct ayana_shstate_header *hdr,
+                                      uint32_t table_id, uint32_t draft_idx,
+                                      uint32_t new_capacity, uint32_t new_count,
+                                      uint64_t new_off0, uint64_t new_off1) {
+  if (!hdr || table_id >= hdr->table_count) return;
+  struct ayana_shstate_table_dir *d = &hdr->tables[table_id];
+  uint32_t draft = draft_idx & 1u;
+  uint32_t old_active = 1u - draft;
+  uint64_t draft_off = (draft == 0u) ? new_off0 : new_off1;
+  uint64_t other_off = (old_active == 0u) ? new_off0 : new_off1;
+  if (new_count > new_capacity) new_count = new_capacity;
+  __atomic_store_n(&d->offset[draft], draft_off, __ATOMIC_RELAXED);
+  __atomic_store_n(&d->count[draft], new_count, __ATOMIC_RELAXED);
+  __atomic_store_n(&d->capacity, new_capacity, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&d->active_idx, draft, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&d->seq, 1ULL, __ATOMIC_ACQ_REL);
+  __atomic_fetch_add(&hdr->global_seq, 1ULL, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&d->offset[old_active], other_off, __ATOMIC_RELEASE);
 }

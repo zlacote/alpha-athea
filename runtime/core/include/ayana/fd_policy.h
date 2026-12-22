@@ -1,5 +1,6 @@
 /*
- * Virtual RLIMIT_NOFILE and reserved runtime descriptors (4.5, B13, B23).
+ * Virtual RLIMIT_NOFILE, reserved runtime descriptors, and process-wide
+ * reserved keeper-fd bitmap (4.5, B13, B23).
  *
  * The kernel's real soft limit stays pinned to the real hard limit so the
  * runtime can always create internal descriptors in [reserved_floor, real_max).
@@ -10,8 +11,10 @@
 
 #include <stdint.h>
 
-#define AYANA_RESERVED_FD_COUNT 64u
-#define AYANA_DEFAULT_NOFILE    1024ULL
+#define AYANA_RESERVED_FD_COUNT_LARGE  4096u
+#define AYANA_RESERVED_FD_MIN_RLIM     32u
+#define AYANA_DEFAULT_NOFILE           1024ULL
+#define AYANA_RFD_POOL_WORDS           64u   /* 64 * 64 = 4096 bits max */
 
 struct ayana_fd_policy {
   uint64_t real_max;       /* kernel hard limit (also pinned real soft limit) */
@@ -20,45 +23,53 @@ struct ayana_fd_policy {
   uint64_t virt_max;       /* program's virtual hard RLIMIT_NOFILE (<= floor) */
 };
 
-/* Initialise policy given kernel's real hard limit and initial virtual soft. */
+/* Process-wide atomic bitmap of reserved keeper fds [base_fd, base_fd + capacity).
+ * Shared by all threads of the process; reset in fork children. */
+struct ayana_rfd_pool {
+  uint32_t lock;
+  uint32_t capacity;
+  uint64_t base_fd;
+  uint32_t in_use_count;
+  uint32_t pad;
+  uint64_t bits[AYANA_RFD_POOL_WORDS];
+};
+
+/* Unified reserved descriptor count used by both fd_policy_init and main.c:
+ *   real_rlim_max >= 8192 -> 4096 (4088 keeper fds, covering all 3548 slots;
+ *                                  guest virt_max is reduced by 4096)
+ *   32 <= real_rlim_max < 8192 -> real_rlim_max / 2 (proportional split)
+ *   real_rlim_max < 32 -> 0 (too small for runtime reserved descriptors) */
+uint64_t ayana_fd_reserved_count(uint64_t real_rlim_max);
+
 void ayana_fd_policy_init(struct ayana_fd_policy *p,
                           uint64_t real_rlim_max,
                           uint64_t init_virt_cur);
 
-/* Virtual getrlimit / setrlimit for RLIMIT_NOFILE.
- * is_root: 1 if caller has CAP_SYS_RESOURCE (may raise virt_max up to floor).
- * Returns 0 or negative errno (-EINVAL, -EPERM). */
 long ayana_fd_policy_setrlimit(struct ayana_fd_policy *p,
-                               uint64_t new_cur, uint64_t new_max,
+                               uint64_t new_cur,
+                               uint64_t new_max,
                                int is_root);
 
-/* True if fd lies in the runtime's reserved range. */
 static inline int ayana_fd_is_reserved(const struct ayana_fd_policy *p, long fd) {
   return (fd >= 0 && (uint64_t)fd >= p->reserved_floor) ? 1 : 0;
 }
 
-/* Check a newly created kernel fd against virt_cur.
- * Returns 0 if allowed, -EMFILE (-24) if fd >= virt_cur (caller must close). */
 long ayana_fd_check_new(const struct ayana_fd_policy *p, long fd);
-
-/* Check a newly created fd pair (pipe2 / socketpair) against virt_cur.
- * Returns 0 if both allowed, -EMFILE (-24) if either >= virt_cur. */
 long ayana_fd_check_pair(const struct ayana_fd_policy *p, int fd0, int fd1);
-
-/* Validate dup2/dup3 target fd against virt_cur and reserved_floor.
- * Returns 0 if valid, -EBADF (-9) otherwise (Linux dup2/dup3 semantics). */
 long ayana_fd_check_dup_target(const struct ayana_fd_policy *p, long newfd);
-
-/* Validate fcntl F_DUPFD / F_DUPFD_CLOEXEC min_fd argument.
- * Returns 0 if valid, -EINVAL (-22) if min_fd < 0 or >= virt_cur. */
 long ayana_fd_check_fcntl_dup_arg(const struct ayana_fd_policy *p, long min_fd);
+int  ayana_fd_clamp_close_range(const struct ayana_fd_policy *p,
+                                uint32_t first,
+                                uint32_t last,
+                                uint32_t *out_last);
 
-/* Clamp close_range(first, last) so reserved descriptors are never touched.
- * Returns 1 if there is a non-empty range left to pass to the kernel,
- * 0 if the entire requested range was above reserved_floor (succeeds as no-op),
- * or -EINVAL (-22) if first > last. */
-int ayana_fd_clamp_close_range(const struct ayana_fd_policy *p,
-                               uint32_t first, uint32_t last,
-                               uint32_t *out_last);
+/* Process-wide reserved keeper-fd allocator (never aliases across live threads). */
+void    ayana_rfd_pool_init(struct ayana_rfd_pool *rp,
+                            uint64_t reserved_floor,
+                            uint64_t reserved_count,
+                            uint32_t keeper_base);
+int32_t ayana_rfd_pool_alloc(struct ayana_rfd_pool *rp);
+void    ayana_rfd_pool_free(struct ayana_rfd_pool *rp, int32_t fd);
+void    ayana_rfd_pool_post_fork(struct ayana_rfd_pool *rp, int32_t keep_fd);
 
 #endif /* AYANA_FD_POLICY_H */

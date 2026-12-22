@@ -247,7 +247,7 @@ long ayana_pid_kill(struct ayana_thread *t,
     int matched = 0;
     int permitted = 0;
     long last_err = 0;
-    for (uint32_t idx = 0; idx < 4096u; idx++) {
+    for (uint32_t idx = 0; idx < 16384u; idx++) {
       struct ayana_sh_proc p;
       int rc = ayana_shstate_read_cell(sh, AYANA_TBL_PROCS, idx, &p, sizeof(p));
       if (rc <= 0) break;

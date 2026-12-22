@@ -295,6 +295,8 @@ void ayana_patch_mark_unpatchable(struct ayana_patch_table *pt, uint64_t site_pc
   pt->unpatch_next = (idx + 1u) % AYANA_PATCH_MAX_UNPATCH;
   if (pt->unpatch_count < AYANA_PATCH_MAX_UNPATCH) {
     __atomic_store_n(&pt->unpatch_count, pt->unpatch_count + 1u, __ATOMIC_RELEASE);
+  } else {
+    __atomic_fetch_add(&pt->overflow_unpatch, 1u, __ATOMIC_RELAXED);
   }
   pt_unlock(pt);
 }
@@ -340,6 +342,8 @@ void ayana_patch_record_page(struct ayana_patch_table *pt, uint64_t page_addr,
     p->ctime_sec = ctime_sec;
     p->cache_valid = cache_valid;
     __atomic_store_n(&p->in_use, 1u, __ATOMIC_RELEASE);
+  } else {
+    __atomic_fetch_add(&pt->overflow_pages, 1u, __ATOMIC_RELAXED);
   }
   pt_unlock(pt);
 }

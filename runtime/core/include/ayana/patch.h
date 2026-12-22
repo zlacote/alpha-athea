@@ -20,10 +20,10 @@
 #define AYANA_AARCH64_SVC0_INSN  0xd4000001u
 #define AYANA_PATCH_STUB_INSNS   16u
 #define AYANA_PATCH_STUB_BYTES   (AYANA_PATCH_STUB_INSNS * 4u) /* 64 B */
-#define AYANA_PATCH_MAX_BLOCKS   32u
-#define AYANA_PATCH_MAX_SITES    512u
-#define AYANA_PATCH_MAX_PAGES    64u
-#define AYANA_PATCH_MAX_UNPATCH  128u
+#define AYANA_PATCH_MAX_BLOCKS   64u
+#define AYANA_PATCH_MAX_SITES    2048u
+#define AYANA_PATCH_MAX_PAGES    256u
+#define AYANA_PATCH_MAX_UNPATCH  512u
 #define AYANA_PATCH_STUB_FRAME_SZ 160ULL /* 128 B red-zone margin + 32 B save */
 
 /* AArch64 unconditional branch `b #imm26` reach: [-128 MB, +128 MB - 4]. */
@@ -74,6 +74,12 @@ struct ayana_patch_table {
   uint32_t unpatch_count;
   uint32_t unpatch_next;
   uint64_t stub_calls;
+  uint32_t overflow_blocks;
+  uint32_t overflow_sites;
+  uint32_t overflow_pages;
+  uint32_t overflow_unpatch;
+  uint32_t overflow_paths;
+  uint32_t overflow_logged;
   struct ayana_patch_block  blocks[AYANA_PATCH_MAX_BLOCKS];
   struct ayana_patch_site   sites[AYANA_PATCH_MAX_SITES];
   struct ayana_patched_page pages[AYANA_PATCH_MAX_PAGES];

@@ -31,6 +31,8 @@ int main(int argc, char **argv) {
       cfg.root_path = argv[++i];
     } else if (strcmp(argv[i], "--container-id") == 0 && i + 1 < argc) {
       cfg.container_id = strtoull(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--max-procs") == 0 && i + 1 < argc) {
+      cfg.max_procs = (uint32_t)strtoul(argv[++i], NULL, 0);
     } else {
       fprintf(stderr, "usage: ayana-keeper --lock FILE --state FILE --sock PATH [--nonblock] [--dns-ip IP --dns-udp PORT --dns-tcp PORT] [--root DIR] [--container-id N]\n");
       return 2;

@@ -150,7 +150,9 @@ static struct ayana_alloc_pool g_alloc_pool;
 /* Global (not static): start_aarch64.S reads it from the stackless slot scan. */
 struct ayana_stack_pool ayana_g_stack_pool;
 static struct ayana_syscall_mask g_platform_blocked;
-static struct ayana_sock_filter g_filter_buf[512];
+static struct ayana_sock_filter g_filter_buf[4096];
+/* Process-wide reserved keeper-fd bitmap shared across all threads (Unit 3). */
+static struct ayana_rfd_pool g_rfd_pool;
 
 /* Single-threaded one-time startup scratch (keeps ayana_rt_main frame <= 512 B). */
 static struct ayana_elf_info g_init_elf_info;
@@ -163,16 +165,23 @@ static uint32_t g_patch_page_lock = 0u;
 static uint32_t g_cache_io_lock = 0u;
 static uint32_t g_patch_enabled = 1u;
 static uint32_t g_patch_stats = 0u;
+static uint32_t g_sig_drop_logged = 0u;
 static uint64_t g_rt_page_size = 4096ULL;
-static char     g_maps_buf[4096];
-static char     g_vma_path[256];
+static char     g_maps_buf[8192];
+static char     g_vma_path[4096];
 static uint8_t  g_vma_statx[256];
 static uint64_t g_restore_pcs[64];
-static uint64_t g_prepatch_offs[256];
+static uint64_t g_prepatch_offs[1024];
 static uint64_t g_prepatched_vmas[128];
 static uint32_t g_prepatched_vma_cnt = 0u;
 static uint32_t g_prepatched_vma_next = 0u;
-static char     g_cache_path[320];
+static char     g_cache_path[4096];
+
+/* Guarantee static BSS growth stays far inside the 8 MB pre-header window. */
+_Static_assert(sizeof(g_patch_table) + sizeof(g_filter_buf) + sizeof(g_rfd_pool) +
+               sizeof(g_maps_buf) + sizeof(g_vma_path) + sizeof(g_cache_path) +
+               sizeof(g_prepatch_offs) < (2u * 1024u * 1024u),
+               "static runtime BSS fits well below 8 MB header offset");
 static char g_init_self_path[AYANA_TOKEN_PATH_MAX];
 static char g_init_root_real[AYANA_TOKEN_PATH_MAX];
 static char g_init_root_kreal[AYANA_TOKEN_PATH_MAX];
@@ -180,41 +189,102 @@ static char g_init_hostname[AYANA_UTS_NAME_LEN];
 static char g_init_keeper_sock[AYANA_TOKEN_SOCK_MAX];
 static uint32_t g_init_keeper_sock_len;
 static __attribute__((noinline))
-void rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op) {
-  if (!slot || g_init_keeper_sock_len == 0u) return;
+int rt_keeper_reserve_proc(struct ayana_thread_slot *slot, uint64_t *out_tok) {
+  if (!out_tok) return -22;
+  *out_tok = 0ULL;
+  if (!slot || slot->keeper.fd < 0) return 0;
   struct ayana_keeper_syscalls knrs = {
       NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
   };
-  if (ayana_keeper_conn_connect(&slot->keeper, g_init_keeper_sock, g_init_keeper_sock_len,
-                                ayana_gate, &knrs) == 0) {
-    /* Park keeper connection fd in the reserved descriptor range [floor+8..floor+63]
-     * so user close()/close_range()/RLIMIT_NOFILE can never touch it (4.5, B13). */
-    uint64_t floor = slot->thread.header ? slot->thread.header->reserved_fd_floor : 0u;
-    if (floor > 0u) {
-      long dst = (long)(floor + AYANA_RFD_KEEPER_BASE + (slot->index % 56u));
-      if (slot->keeper.fd != dst &&
-          ayana_gate(NR_DUP3, slot->keeper.fd, dst, O_CLOEXEC_VAL, 0, 0, 0) >= 0) {
-        ayana_gate(NR_CLOSE, slot->keeper.fd, 0, 0, 0, 0, 0);
-        slot->keeper.fd = (int32_t)dst;
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PROC_RESERVE;
+  req.pid_real = slot->thread.pid_real;
+  req.tid_real = slot->thread.tid_real;
+  req.pid_virt = slot->thread.pid_virt;
+  long rc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+  if (rc < 0) return (int)rc;
+  *out_tok = rep.val0;
+  return 0;
+}
+
+static __attribute__((noinline))
+void rt_keeper_release_proc(struct ayana_thread_slot *slot, uint64_t tok) {
+  if (!slot || slot->keeper.fd < 0 || tok == 0ULL) return;
+  struct ayana_keeper_syscalls knrs = {
+      NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
+  };
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PROC_RELEASE;
+  req.pid_real = slot->thread.pid_real;
+  req.tid_real = slot->thread.tid_real;
+  req.pid_virt = slot->thread.pid_virt;
+  req.arg0 = tok;
+  (void)ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+}
+
+static __attribute__((noinline))
+int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
+                                   uint64_t reserve_tok) {
+  if (!slot || g_init_keeper_sock_len == 0u) return 0;
+  struct ayana_keeper_syscalls knrs = {
+      NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
+  };
+  long crc = ayana_keeper_conn_connect(&slot->keeper, g_init_keeper_sock, g_init_keeper_sock_len,
+                                       ayana_gate, &knrs);
+  if (crc < 0) return (int)crc;
+
+  if (slot->keeper_rfd < 0) {
+    slot->keeper_rfd = ayana_rfd_pool_alloc(&g_rfd_pool);
+  }
+  if (slot->keeper_rfd >= 0) {
+    long dst = (long)slot->keeper_rfd;
+    if (slot->keeper.fd != dst) {
+      long dr = ayana_gate(NR_DUP3, slot->keeper.fd, dst, O_CLOEXEC_VAL, 0, 0, 0);
+      if (dr < 0) {
+        ayana_keeper_conn_close(&slot->keeper, ayana_gate, NR_CLOSE);
+        ayana_rfd_pool_free(&g_rfd_pool, slot->keeper_rfd);
+        slot->keeper_rfd = -1;
+        return (int)dr;
       }
+      ayana_gate(NR_CLOSE, slot->keeper.fd, 0, 0, 0, 0, 0);
+      slot->keeper.fd = (int32_t)dst;
     }
-    slot->thread.keeper_conn = &slot->keeper;
-    if (op != 0u) {
-      struct ayana_keeper_req req;
-      struct ayana_keeper_rep rep;
-      ayana_memset(&req, 0, sizeof(req));
-      ayana_memset(&rep, 0, sizeof(rep));
-      req.op = op;
-      req.pid_real = slot->thread.pid_real;
-      req.tid_real = slot->thread.tid_real;
-      req.pid_virt = slot->thread.pid_virt;
-      if (ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs) == 0 &&
-          (op == AYANA_KOP_PROC_FORK || op == AYANA_KOP_PROC_EXEC) &&
-          rep.val0 != 0ULL && rep.val0 != (uint64_t)slot->thread.pid_virt) {
-        ayana_min_update_pid_virt(&slot->thread, (uint32_t)rep.val0);
-      }
+  } else {
+    ayana_keeper_conn_close(&slot->keeper, ayana_gate, NR_CLOSE);
+    return -E_AGAIN;
+  }
+
+  slot->thread.keeper_conn = &slot->keeper;
+  if (op != 0u) {
+    struct ayana_keeper_req req;
+    struct ayana_keeper_rep rep;
+    ayana_memset(&req, 0, sizeof(req));
+    ayana_memset(&rep, 0, sizeof(rep));
+    req.op = op;
+    req.pid_real = slot->thread.pid_real;
+    req.tid_real = slot->thread.tid_real;
+    req.pid_virt = slot->thread.pid_virt;
+    req.arg1 = reserve_tok;
+    long rrc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+    if (rrc < 0) {
+      ayana_keeper_conn_close(&slot->keeper, ayana_gate, NR_CLOSE);
+      slot->thread.keeper_conn = NULL;
+      ayana_rfd_pool_free(&g_rfd_pool, slot->keeper_rfd);
+      slot->keeper_rfd = -1;
+      return (int)rrc;
+    }
+    if ((op == AYANA_KOP_PROC_FORK || op == AYANA_KOP_PROC_EXEC) &&
+        rep.val0 != 0ULL && rep.val0 != (uint64_t)slot->thread.pid_virt) {
+      ayana_min_update_pid_virt(&slot->thread, (uint32_t)rep.val0);
     }
   }
+  return 0;
 }
 
 static struct ayana_mount_table g_init_mt;
@@ -394,9 +464,17 @@ int rt_lookup_vma_locked(uint64_t addr, struct rt_vma_info *out) {
         out->is_file_backed = is_file;
         out->cache_valid = 0u;
         if (is_file) {
-          size_t plen = ayana_strnlen(q, sizeof(g_vma_path) - 1u);
-          ayana_memcpy(g_vma_path, q, plen);
-          g_vma_path[plen] = '\0';
+          size_t plen = ayana_strnlen(q, sizeof(g_vma_path));
+          if (plen >= sizeof(g_vma_path)) {
+            __atomic_fetch_add(&g_patch_table.overflow_paths, 1u, __ATOMIC_RELAXED);
+            if ((__atomic_fetch_or(&g_patch_table.overflow_logged, 1u, __ATOMIC_ACQ_REL) & 1u) == 0u) {
+              rt_write_err("ayana-rt: VMA path exceeds 4096 bytes\n");
+            }
+            g_vma_path[0] = '\0';
+          } else {
+            ayana_memcpy(g_vma_path, q, plen);
+            g_vma_path[plen] = '\0';
+          }
         }
         found = 1;
         break;
@@ -593,7 +671,15 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct rt_vma_info
 
   /* Lock order: ALWAYS g_cache_io_lock before rt_patch_lock (never reversed). */
   rt_cache_io_lock();
-  size_t rlen = ayana_strnlen(g_init_root_real, 200u);
+  size_t rlen = ayana_strlen(g_init_root_real);
+  if (rlen + 128u >= sizeof(g_cache_path)) {
+    __atomic_fetch_add(&g_patch_table.overflow_paths, 1u, __ATOMIC_RELAXED);
+    if ((__atomic_fetch_or(&g_patch_table.overflow_logged, 1u, __ATOMIC_ACQ_REL) & 1u) == 0u) {
+      rt_write_err("ayana-rt: patch cache path exceeds 4096 bytes\n");
+    }
+    rt_cache_io_unlock();
+    return;
+  }
   ayana_memcpy(g_cache_path, g_init_root_real, rlen);
   char *p = g_cache_path + rlen;
   char *end = g_cache_path + sizeof(g_cache_path) - 1u;
@@ -627,7 +713,7 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct rt_vma_info
     rt_cache_io_unlock();
     return;
   }
-  uint32_t cnt = (ch.site_count > 256u) ? 256u : ch.site_count;
+  uint32_t cnt = (ch.site_count > 1024u) ? 1024u : ch.site_count;
   long sr = ayana_gate(NR_READ, fd, (long)(uintptr_t)g_prepatch_offs,
                        (long)(cnt * sizeof(uint64_t)), 0, 0, 0);
   ayana_gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
@@ -791,6 +877,10 @@ void rt_try_learn_and_patch_site(struct ayana_thread_slot *slot, long nr, uint64
     }
   }
   if (sidx < 0) {
+    if (sidx == -28 /* -ENOSPC */ &&
+        (__atomic_fetch_or(&g_patch_table.overflow_logged, 2u, __ATOMIC_ACQ_REL) & 2u) == 0u) {
+      rt_write_err("ayana-rt: patch table capacity reached (sites/blocks full)\n");
+    }
     ayana_patch_mark_unpatchable(&g_patch_table, site_pc);
     rt_patch_unlock();
     return;
@@ -834,17 +924,25 @@ void rt_try_learn_and_patch_site(struct ayana_thread_slot *slot, long nr, uint64
 static __attribute__((noinline))
 void rt_log_patch_stats_if_enabled(void) {
   if (!g_patch_stats) return;
-  char buf[128];
+  char buf[224];
   size_t pos = 0u;
   const char *p0 = "ayana-patch: live=";
   while (*p0) buf[pos++] = *p0++;
-  uint64_t vals[4];
+  uint64_t vals[9];
   vals[0] = __atomic_load_n(&g_patch_table.patched_live, __ATOMIC_ACQUIRE);
   vals[1] = __atomic_load_n(&g_patch_table.prepatched_live, __ATOMIC_ACQUIRE);
   vals[2] = __atomic_load_n(&g_patch_table.stub_calls, __ATOMIC_ACQUIRE);
   vals[3] = __atomic_load_n(&g_patch_table.unpatch_count, __ATOMIC_ACQUIRE);
-  const char *seps[4] = { " prepatched=", " stub_calls=", " unpatchable=", "\n" };
-  for (int vi = 0; vi < 4; vi++) {
+  vals[4] = __atomic_load_n(&g_patch_table.overflow_blocks, __ATOMIC_RELAXED);
+  vals[5] = __atomic_load_n(&g_patch_table.overflow_sites, __ATOMIC_RELAXED);
+  vals[6] = __atomic_load_n(&g_patch_table.overflow_pages, __ATOMIC_RELAXED);
+  vals[7] = __atomic_load_n(&g_patch_table.overflow_unpatch, __ATOMIC_RELAXED);
+  vals[8] = __atomic_load_n(&g_patch_table.overflow_paths, __ATOMIC_RELAXED);
+  const char *seps[9] = {
+      " prepatched=", " stub_calls=", " unpatchable=",
+      " ovf_blk=", " ovf_site=", " ovf_pg=", " ovf_unp=", " ovf_path=", "\n"
+  };
+  for (int vi = 0; vi < 9; vi++) {
     uint64_t v = vals[vi];
     char dig[24];
     int dn = 0;
@@ -921,7 +1019,11 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
   if (ayana_sig_should_defer(t, &slot->sig,
                              (uint64_t)uc->uc_mcontext.pc,
                              (uint64_t)uc->uc_mcontext.sp)) {
-    ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si);
+    if (ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si) < 0) {
+      if (__atomic_exchange_n(&g_sig_drop_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        rt_write_err("ayana-rt: deferred RT signal queue full (-EAGAIN)\n");
+      }
+    }
     return;
   }
 
@@ -948,7 +1050,7 @@ uint64_t ayana_thread_child_start(struct ayana_thread_slot *slot) {
   t->tid_virt = t->tid_real;
   t->keeper_conn = NULL;
   if (!t->is_vfork_child && g_init_keeper_sock_len > 0u) {
-    rt_connect_and_register_keeper(slot, 0u);
+    (void)rt_connect_and_register_keeper(slot, 0u, 0ULL);
   }
   if (t->is_vfork_child) {
     t->pid_real = (uint32_t)ayana_gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
@@ -1016,6 +1118,15 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     if (!cslot) return -E_AGAIN;
 
     int is_vfork = ((flags & CLONE_VFORK_BIT) != 0ULL) ? 1 : 0;
+    cslot->keeper_rfd = -1;
+    if (!is_vfork && g_init_keeper_sock_len > 0u) {
+      int32_t rfd = ayana_rfd_pool_alloc(&g_rfd_pool);
+      if (rfd < 0) {
+        ayana_stacks_free(&ayana_g_stack_pool, cslot);
+        return -E_AGAIN;
+      }
+      cslot->keeper_rfd = rfd;
+    }
     cslot->thread = *t;
     cslot->thread.sig_state = &cslot->sig;
     cslot->thread.arena = &cslot->arena;
@@ -1061,18 +1172,31 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     if (r < 0 || is_vfork) {
       /* On CLONE_VFORK the kernel wakes the parent only after the child has
        * exec'd or exited, so reclaiming cslot here is leak-free and race-free. */
+      if (cslot->keeper_rfd >= 0) {
+        ayana_rfd_pool_free(&g_rfd_pool, cslot->keeper_rfd);
+        cslot->keeper_rfd = -1;
+      }
       ayana_stacks_free(&ayana_g_stack_pool, cslot);
     }
     return r;
   }
 
-  /* Case B: fork (no CLONE_VM) -- CoW address space; clean up vanished threads in child. */
+  /* Case B: fork (no CLONE_VM) -- two-phase keeper proc reservation before clone. */
+  uint64_t reserve_tok = 0ULL;
+  if (g_init_keeper_sock_len > 0u && slot->keeper.fd >= 0) {
+    int rrc = rt_keeper_reserve_proc(slot, &reserve_tok);
+    if (rrc < 0) return -E_AGAIN;
+  }
   long r = t->ops->gate(NR_CLONE, args[0], 0, args[2], args[3], args[4], 0);
-  if (r > 0) {
+  if (r < 0) {
+    if (reserve_tok != 0ULL) rt_keeper_release_proc(slot, reserve_tok);
+  } else if (r > 0) {
     ayana_min_record_child(t, (uint32_t)r);
   } else if (r == 0) {
     ayana_stacks_post_fork(&ayana_g_stack_pool, slot);
     ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
+    slot->keeper_rfd = -1;
+    ayana_rfd_pool_post_fork(&g_rfd_pool, -1);
     t->keeper_conn = NULL;
     t->pid_real = (uint32_t)t->ops->gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
     t->pid_virt = t->pid_real;
@@ -1090,7 +1214,10 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
           ps, t->dispatch_table);
       ayana_min_set_disp_rw(t, child_rw);
     }
-    rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK);
+    if (g_init_keeper_sock_len > 0u) {
+      int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
+      if (krc < 0) rt_die("keeper fork registration failed");
+    }
     slot->sig.deferred_head = 0u;
     slot->sig.deferred_tail = 0u;
     slot->sig.deferred_count = 0u;
@@ -1351,6 +1478,10 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
       ret = rt_handle_clone(slot, uc, args);
     } else if (nr == NR_EXIT && !t->is_vfork_child && t->tid_real != t->pid_real) {
       ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
+      if (slot->keeper_rfd >= 0) {
+        ayana_rfd_pool_free(&g_rfd_pool, slot->keeper_rfd);
+        slot->keeper_rfd = -1;
+      }
       ayana_thread_exit_on_user_stack(args[0], (uint64_t)uc->uc_mcontext.sp, &ayana_g_stack_pool, slot);
     } else if (target == t->header->gate_entry &&
                ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
@@ -1446,7 +1577,7 @@ static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayan
   g_init_fcfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
   g_init_fcfg.platform_blocked64 = &g_platform_blocked;
 
-  int flen = ayana_filter_build(&g_init_fcfg, g_filter_buf, 512u);
+  int flen = ayana_filter_build(&g_init_fcfg, g_filter_buf, 4096u);
   if (flen <= 0) rt_die("BPF filter build failed");
 
   if (ayana_gate(NR_PRCTL, PR_SET_NNP, 1, 0, 0, 0, 0) != 0) {
@@ -1544,9 +1675,10 @@ void ayana_rt_main(uint64_t *orig_sp) {
     struct k_rlimit64 raise_rl = {fd_ceiling, rl.rlim_max};
     ayana_gate(NR_PRLIMIT64, 0, RLIMIT_NOFILE_ID, (long)(uintptr_t)&raise_rl, 0, 0, 0);
   }
-  uint64_t reserved_floor = (fd_ceiling > AYANA_RESERVED_FD_COUNT + 32ULL)
-                                ? (fd_ceiling - AYANA_RESERVED_FD_COUNT)
-                                : (fd_ceiling / 2ULL);
+  uint64_t reserved_cnt = ayana_fd_reserved_count(fd_ceiling);
+  if (reserved_cnt == 0ULL) rt_die("RLIMIT_NOFILE too small (< 32)");
+  uint64_t reserved_floor = fd_ceiling - reserved_cnt;
+  ayana_rfd_pool_init(&g_rfd_pool, reserved_floor, reserved_cnt, AYANA_RFD_KEEPER_BASE);
 
   /* Probe for a continuity state token on reserved_floor + AYANA_RFD_TOKEN
    * (execution-model 4.5, B10). Absent (-EBADF) means fresh CLI launch. */
@@ -1851,7 +1983,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
     ayana_min_attach_shstate(t, shstate_fd, page_size);
   }
   if (keeper_len > 0u) {
-    rt_connect_and_register_keeper(slot0, from_token ? AYANA_KOP_PROC_EXEC : AYANA_KOP_PROC_FORK);
+    int krc = rt_connect_and_register_keeper(slot0, from_token ? AYANA_KOP_PROC_EXEC : AYANA_KOP_PROC_FORK, 0ULL);
+    if (krc < 0) rt_die("keeper initial registration failed");
     if (from_token) ayana_min_sync_vfd_cond(t);
   }
   uint64_t *own_tbl_rw = rt_setup_dispatch_ro_alias(

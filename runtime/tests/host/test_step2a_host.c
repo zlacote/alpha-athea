@@ -223,9 +223,13 @@ static void test_stacks(void) {
 static void test_fd_policy(void) {
   struct ayana_fd_policy p;
   ayana_fd_policy_init(&p, 524288u, 1024u);
-  check("fd floor == max-64", p.reserved_floor == 524224u);
+  check("fd floor == max-4096 (unified reserved count)", p.reserved_floor == 520192u);
+  check("fd reserved_count tiers: >=8192->4096, 4096->2048, 16->0",
+        ayana_fd_reserved_count(65536u) == 4096u &&
+        ayana_fd_reserved_count(4096u) == 2048u &&
+        ayana_fd_reserved_count(16u) == 0u);
   check("fd virt_cur == 1024", p.virt_cur == 1024u);
-  check("fd is_reserved", ayana_fd_is_reserved(&p, 524224) == 1 && ayana_fd_is_reserved(&p, 524223) == 0);
+  check("fd is_reserved", ayana_fd_is_reserved(&p, 520192) == 1 && ayana_fd_is_reserved(&p, 520191) == 0);
 
   check("setrlimit lower cur/max", ayana_fd_policy_setrlimit(&p, 16, 32, 0) == 0);
   check("setrlimit cur > max -> EINVAL", ayana_fd_policy_setrlimit(&p, 40, 32, 0) == -EINVAL);

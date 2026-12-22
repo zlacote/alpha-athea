@@ -16,7 +16,8 @@
 #include "ayana/brk.h"
 
 #define AYANA_SHSTATE_MAGIC       0x41595353u /* "AYSS" */
-#define AYANA_SHSTATE_VERSION     1u
+#define AYANA_SHSTATE_VERSION     2u
+#define AYANA_SHSTATE_MAX_SIZE    (16ULL * 1024ULL * 1024ULL)
 #define AYANA_SHSTATE_MAX_TABLES  8u
 
 enum ayana_shstate_table_id {
@@ -141,9 +142,10 @@ struct ayana_shstate_header {
 
 struct ayana_shstate_view {
   int      fd;
-  uint32_t pad;
+  uint32_t remap_lock;
   uint8_t *base;
   uint64_t mapped_size;
+  uint64_t reserved_size;
 };
 
 struct ayana_shstate_syscalls {
@@ -168,6 +170,7 @@ void ayana_shstate_detach(struct ayana_shstate_view *v,
                           ayana_gate_fn gate,
                           const struct ayana_shstate_syscalls *nrs);
 
+void ayana_shstate_post_fork(struct ayana_shstate_view *v);
 int  ayana_shstate_check_remap(struct ayana_shstate_view *v,
                                ayana_gate_fn gate,
                                const struct ayana_shstate_syscalls *nrs);
@@ -221,6 +224,14 @@ void *ayana_shstate_writer_begin_draft(uint8_t *rw_base,
                                        uint32_t table_id,
                                        uint32_t *out_draft_idx);
 
+void *ayana_shstate_writer_begin_grow(uint8_t *rw_base, uint64_t rw_size,
+                                      uint32_t table_id, uint32_t new_capacity,
+                                      uint64_t new_off0, uint64_t new_off1,
+                                      uint32_t *out_draft_idx);
+void ayana_shstate_writer_commit_grow(struct ayana_shstate_header *hdr,
+                                      uint32_t table_id, uint32_t draft_idx,
+                                      uint32_t new_capacity, uint32_t new_count,
+                                      uint64_t new_off0, uint64_t new_off1);
 void ayana_shstate_writer_commit_draft(struct ayana_shstate_header *hdr,
                                        uint32_t table_id,
                                        uint32_t draft_idx,

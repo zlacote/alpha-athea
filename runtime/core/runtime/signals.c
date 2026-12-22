@@ -7,6 +7,7 @@
 #include "ayana/util.h"
 
 #define E_PERM  1
+#define E_AGAIN 11
 #define E_INTR  4
 #define E_NOMEM 12
 #define E_FAULT 14
@@ -305,8 +306,21 @@ int ayana_sig_defer_push(struct ayana_thread_sig_state *ts,
                          struct ayana_header_page *hdr,
                          int sig,
                          const struct ayana_siginfo_raw *info) {
-  if (!ts || sig < 1 || sig > (int)AYANA_NSIG) return 0;
-  if (ts->deferred_count >= AYANA_DEFERRED_CAP) return 0;
+  if (!ts || sig < 1 || sig > (int)AYANA_NSIG) return -E_INVAL;
+  /* Standard signals (1..31) coalesce when already pending, matching Linux. */
+  if (sig < 32) {
+    for (uint32_t i = 0; i < ts->deferred_count; i++) {
+      uint32_t idx = (ts->deferred_head + i) % AYANA_DEFERRED_CAP;
+      if (ts->deferred[idx].sig == sig) {
+        return 1;
+      }
+    }
+  }
+  /* Queue full: fail explicitly with -EAGAIN rather than silently dropping. */
+  if (ts->deferred_count >= AYANA_DEFERRED_CAP) {
+    ts->dropped_rt_count++;
+    return -E_AGAIN;
+  }
   struct ayana_deferred_sig *slot = &ts->deferred[ts->deferred_tail];
   slot->sig = sig;
   slot->pad = 0u;

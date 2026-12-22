@@ -18,7 +18,7 @@
 
 #define AYANA_TOKEN_PATH_MAX   256u
 #define AYANA_TOKEN_SOCK_MAX   108u
-#define AYANA_TOKEN_MAX_VFDS   16u
+#define AYANA_TOKEN_MAX_VFDS   64u
 
 /* Reserved descriptor offsets relative to reserved_floor (4.5, B10, B13). */
 #define AYANA_RFD_TOKEN        0u  /* memfd carrying ayana_state_token across execve */

@@ -122,6 +122,26 @@
 #define NR_GETGROUPS      158
 #define NR_SETGROUPS      159
 #define NR_UNAME          160
+#define NR_IOPRIO_SET            30
+#define NR_IOPRIO_GET            31
+#define NR_PTRACE                117
+#define NR_SCHED_SETPARAM        118
+#define NR_SCHED_SETSCHEDULER    119
+#define NR_SCHED_GETSCHEDULER    120
+#define NR_SCHED_GETPARAM        121
+#define NR_SCHED_SETAFFINITY     122
+#define NR_SCHED_GETAFFINITY     123
+#define NR_SCHED_RR_GET_INTERVAL 127
+#define NR_RT_SIGQUEUEINFO       138
+#define NR_SETPRIORITY           140
+#define NR_GETPRIORITY           141
+#define NR_RT_TGSIGQUEUEINFO     240
+#define NR_PROCESS_VM_READV      270
+#define NR_PROCESS_VM_WRITEV     271
+#define NR_KCMP                  272
+#define NR_SCHED_SETATTR         274
+#define NR_SCHED_GETATTR         275
+#define NR_PIDFD_OPEN            434
 #define NR_SETHOSTNAME    161
 #define NR_SETDOMAINNAME  162
 #define NR_GETRLIMIT      163
@@ -171,6 +191,7 @@
 
 #define E_PERM      1
 #define E_NOENT     2
+#define E_SRCH      3
 #define E_NOEXEC    8
 #define E_BADF      9
 #define E_CHILD     10
@@ -214,7 +235,25 @@
 
 #define RLIMIT_NOFILE_NUM   7
 #define F_DUPFD_CMD         0
+#define F_GETLK_CMD         5
+#define F_SETOWN_CMD        8
+#define F_GETOWN_CMD        9
+#define F_SETOWN_EX_CMD     15
+#define F_GETOWN_EX_CMD     16
+#define F_OFD_GETLK_CMD     36
 #define F_DUPFD_CLOEXEC_CMD 1030
+#define F_UNLCK_VAL         2
+#define F_OWNER_TID_VAL     0
+#define F_OWNER_PID_VAL     1
+#define F_OWNER_PGRP_VAL    2
+#define PRIO_PROCESS_VAL    0
+#define PRIO_PGRP_VAL       1
+#define PRIO_USER_VAL       2
+#define IOPRIO_WHO_PROC_VAL 1
+#define IOPRIO_WHO_PGRP_VAL 2
+#define IOPRIO_WHO_USER_VAL 3
+#define PTRACE_TRACEME_VAL  0
+#define CLOSE_RANGE_CLOEXEC_BIT 4U
 #define MAP_FIXED_BIT       0x10UL
 #define MAP_FIXED_NOREPLACE_BIT 0x100000UL
 #define MREMAP_FIXED_BIT    0x02UL
@@ -295,8 +334,12 @@ struct ayana_min_ctx {
   char     keeper_sock_path[AYANA_TOKEN_SOCK_MAX];
   uint32_t keeper_sock_len;
   uint32_t lock_violation_count;
-  int32_t  proc_fd_dirs[8];
-  int32_t  root_fd_dirs[8];
+  struct ayana_fd_set {
+    uint32_t lock;
+    uint32_t cap;
+    int32_t *fds;
+    int32_t  inline_fds[16];
+  } proc_fd_dirs, root_fd_dirs;
   uint32_t  protect_dispatch;
   uint32_t  disp_lock;
   uint64_t *disp_table_rw;
@@ -322,6 +365,9 @@ void update_dispatch_protected(struct ayana_thread *t, struct ayana_min_ctx *ctx
     ayana_dispatch_update(ctx->disp_table_rw, old_cond, new_cond,
                           t->platform_blocked, &ctx->disp_targets);
     __atomic_store_n(&ctx->disp_lock, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->proc_fd_dirs.lock, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->root_fd_dirs.lock, 0u, __ATOMIC_RELEASE);
+  ayana_shstate_post_fork(&ctx->shstate);
     return;
   }
   if (!ctx->protect_dispatch) {
@@ -424,7 +470,13 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ctx->disp_table_rw = scfg->disp_table_rw;
   ctx->patch_table = scfg->patch_table;
   ctx->patch_restore_range = scfg->patch_restore_range;
-  for (int i = 0; i < 8; i++) { ctx->proc_fd_dirs[i] = -1; ctx->root_fd_dirs[i] = -1; }
+  ctx->proc_fd_dirs.lock = 0u;
+  ctx->proc_fd_dirs.cap = 16u;
+  ctx->proc_fd_dirs.fds = ctx->proc_fd_dirs.inline_fds;
+  ctx->root_fd_dirs.lock = 0u;
+  ctx->root_fd_dirs.cap = 16u;
+  ctx->root_fd_dirs.fds = ctx->root_fd_dirs.inline_fds;
+  for (int i = 0; i < 16; i++) { ctx->proc_fd_dirs.inline_fds[i] = -1; ctx->root_fd_dirs.inline_fds[i] = -1; }
   if (scfg->self_rt_path && scfg->self_rt_path[0]) {
     size_t n = ayana_strnlen(scfg->self_rt_path, AYANA_TOKEN_PATH_MAX - 1u);
     ayana_memcpy(ctx->self_rt_path, scfg->self_rt_path, n);
@@ -832,6 +884,20 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     }
     return 0;
   }
+  if (nr == NR_PRLIMIT64) {
+    int32_t vpid = (int32_t)args[0];
+    long rpid = (long)vpid;
+    if (vpid > 0) {
+      if ((uint32_t)vpid == ctx->pid_ns.pid_virt || (uint32_t)vpid == t->pid_virt) {
+        rpid = 0L;
+      } else {
+        uint32_t tr = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)vpid);
+        if (tr == 0u) return -E_SRCH;
+        rpid = (long)tr;
+      }
+    }
+    return t->ops->gate(nr, rpid, args[1], args[2], args[3], args[4], args[5]);
+  }
   return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
 }
 
@@ -928,6 +994,288 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       *handled = 0;
       return 0;
   }
+}
+
+
+static inline void sync_shstate_if_grown(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
+  if (!ctx || !ctx->shstate.base || !t || !t->ops || !t->ops->gate) return;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)ctx->shstate.base;
+  uint64_t want = __atomic_load_n(&hdr->file_size, __ATOMIC_ACQUIRE);
+  uint64_t cur = __atomic_load_n(&ctx->shstate.mapped_size, __ATOMIC_ACQUIRE);
+  if (want > cur) {
+    struct ayana_shstate_syscalls snrs = { NR_MMAP, NR_MUNMAP };
+    (void)ayana_shstate_check_remap(&ctx->shstate, t->ops->gate, &snrs);
+  }
+}
+
+static int translate_vpid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                              int32_t vpid, long *out_rpid) {
+  if (vpid <= 0) {
+    *out_rpid = (long)vpid;
+    return 0;
+  }
+  uint32_t u = (uint32_t)vpid;
+  if (u == t->tid_virt) {
+    *out_rpid = (long)t->tid_real;
+    return 0;
+  }
+  if (u == ctx->pid_ns.pid_virt || u == t->pid_virt) {
+    *out_rpid = (long)ctx->pid_ns.pid_real;
+    return 0;
+  }
+  sync_shstate_if_grown(t, ctx);
+  uint32_t r = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, u);
+  if (r == 0u) return -E_SRCH;
+  *out_rpid = (long)r;
+  return 0;
+}
+
+static int translate_vpgid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                               int32_t vpgid, long *out_rpgid) {
+  if (vpgid <= 0) {
+    *out_rpgid = (long)vpgid;
+    return 0;
+  }
+  uint32_t u = (uint32_t)vpgid;
+  if (u == ctx->pid_ns.pgid_virt) {
+    uint32_t r = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, u);
+    *out_rpgid = (long)(r ? r : ctx->pid_ns.pid_real);
+    return 0;
+  }
+  sync_shstate_if_grown(t, ctx);
+  uint32_t r = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, u);
+  if (r != 0u) {
+    *out_rpgid = (long)r;
+    return 0;
+  }
+  if (ctx->shstate.base) {
+    const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)ctx->shstate.base;
+    if (hdr->magic == AYANA_SHSTATE_MAGIC && AYANA_TBL_PROCS < hdr->table_count) {
+      uint32_t cap = hdr->tables[AYANA_TBL_PROCS].capacity;
+      for (uint32_t i = 0; i < cap; i++) {
+        struct ayana_sh_proc p;
+        int rc = ayana_shstate_read_cell(&ctx->shstate, AYANA_TBL_PROCS, i, &p, sizeof(p));
+        if (rc <= 0) break;
+        if ((p.flags & AYANA_SHPROC_F_ALIVE) != 0u &&
+            p.ns_pid == ctx->pid_ns.ns_id && p.pgid_virt == u) {
+          *out_rpgid = (long)p.pid_real;
+          return 0;
+        }
+      }
+    }
+  }
+  return -E_SRCH;
+}
+
+enum ayana_pid_rule_kind {
+  PID_RULE_A0_PID = 1,
+  PID_RULE_A0_A1_PID = 2,
+  PID_RULE_A0_TGID_A1_TID = 3,
+  PID_RULE_PRIO = 4,
+  PID_RULE_IOPRIO = 5,
+  PID_RULE_PTRACE = 6,
+};
+
+struct ayana_pid_arg_rule {
+  uint16_t nr;
+  uint8_t  kind;
+  uint8_t  returns_fd;
+};
+
+static const struct ayana_pid_arg_rule g_pid_arg_rules[] = {
+  { NR_IOPRIO_SET,            PID_RULE_IOPRIO,         0u },
+  { NR_IOPRIO_GET,            PID_RULE_IOPRIO,         0u },
+  { NR_PTRACE,                PID_RULE_PTRACE,         0u },
+  { NR_SCHED_SETPARAM,        PID_RULE_A0_PID,         0u },
+  { NR_SCHED_SETSCHEDULER,    PID_RULE_A0_PID,         0u },
+  { NR_SCHED_GETSCHEDULER,    PID_RULE_A0_PID,         0u },
+  { NR_SCHED_GETPARAM,        PID_RULE_A0_PID,         0u },
+  { NR_SCHED_SETAFFINITY,     PID_RULE_A0_PID,         0u },
+  { NR_SCHED_GETAFFINITY,     PID_RULE_A0_PID,         0u },
+  { NR_SCHED_RR_GET_INTERVAL, PID_RULE_A0_PID,         0u },
+  { NR_RT_SIGQUEUEINFO,       PID_RULE_A0_PID,         0u },
+  { NR_SETPRIORITY,           PID_RULE_PRIO,           0u },
+  { NR_GETPRIORITY,           PID_RULE_PRIO,           0u },
+  { NR_RT_TGSIGQUEUEINFO,     PID_RULE_A0_TGID_A1_TID, 0u },
+  { NR_PROCESS_VM_READV,      PID_RULE_A0_PID,         0u },
+  { NR_PROCESS_VM_WRITEV,     PID_RULE_A0_PID,         0u },
+  { NR_KCMP,                  PID_RULE_A0_A1_PID,      0u },
+  { NR_SCHED_SETATTR,         PID_RULE_A0_PID,         0u },
+  { NR_SCHED_GETATTR,         PID_RULE_A0_PID,         0u },
+  { NR_PIDFD_OPEN,            PID_RULE_A0_PID,         1u },
+};
+
+static __attribute__((noinline))
+long handle_pid_arg_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                             long nr, const long args[6], int *handled) {
+  *handled = 0;
+  const struct ayana_pid_arg_rule *rule = NULL;
+  uint32_t nrules = (uint32_t)(sizeof(g_pid_arg_rules) / sizeof(g_pid_arg_rules[0]));
+  for (uint32_t i = 0; i < nrules; i++) {
+    if ((long)g_pid_arg_rules[i].nr == nr) {
+      rule = &g_pid_arg_rules[i];
+      break;
+    }
+  }
+  if (!rule) return 0;
+  *handled = 1;
+
+  long x[6];
+  for (int i = 0; i < 6; i++) x[i] = args[i];
+
+  if (rule->kind == PID_RULE_A0_PID) {
+    int tr = translate_vpid_arg(t, ctx, (int32_t)x[0], &x[0]);
+    if (tr < 0) return tr;
+  } else if (rule->kind == PID_RULE_A0_A1_PID) {
+    int tr0 = translate_vpid_arg(t, ctx, (int32_t)x[0], &x[0]);
+    if (tr0 < 0) return tr0;
+    int tr1 = translate_vpid_arg(t, ctx, (int32_t)x[1], &x[1]);
+    if (tr1 < 0) return tr1;
+  } else if (rule->kind == PID_RULE_A0_TGID_A1_TID) {
+    int32_t tgid32 = (int32_t)x[0];
+    int32_t tid32 = (int32_t)x[1];
+    if (tgid32 > 0) {
+      int tr0 = translate_vpid_arg(t, ctx, tgid32, &x[0]);
+      if (tr0 < 0) return tr0;
+    }
+    if (tid32 > 0) {
+      if (x[0] == (long)ctx->pid_ns.pid_real) {
+        x[1] = ((uint32_t)tid32 == t->tid_virt) ? (long)t->tid_real : (long)(uint32_t)tid32;
+      } else {
+        int tr1 = translate_vpid_arg(t, ctx, tid32, &x[1]);
+        if (tr1 < 0) return tr1;
+      }
+    }
+  } else if (rule->kind == PID_RULE_PRIO) {
+    int32_t which = (int32_t)x[0];
+    if (which == PRIO_PROCESS_VAL) {
+      int tr = translate_vpid_arg(t, ctx, (int32_t)x[1], &x[1]);
+      if (tr < 0) return tr;
+    } else if (which == PRIO_PGRP_VAL) {
+      int tr = translate_vpgid_arg(t, ctx, (int32_t)x[1], &x[1]);
+      if (tr < 0) return tr;
+    }
+  } else if (rule->kind == PID_RULE_IOPRIO) {
+    int32_t which = (int32_t)x[0];
+    if (which == IOPRIO_WHO_PROC_VAL) {
+      int tr = translate_vpid_arg(t, ctx, (int32_t)x[1], &x[1]);
+      if (tr < 0) return tr;
+    } else if (which == IOPRIO_WHO_PGRP_VAL) {
+      int tr = translate_vpgid_arg(t, ctx, (int32_t)x[1], &x[1]);
+      if (tr < 0) return tr;
+    }
+  } else if (rule->kind == PID_RULE_PTRACE) {
+    if (x[0] != PTRACE_TRACEME_VAL) {
+      int tr = translate_vpid_arg(t, ctx, (int32_t)x[1], &x[1]);
+      if (tr < 0) return tr;
+    }
+  }
+
+  if (is_platform_blocked(t, nr)) return -E_NOSYS;
+  long r = t->ops->gate(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
+  if (rule->returns_fd && r >= 0 && ayana_fd_check_new(&ctx->fd_policy, r) < 0) {
+    t->ops->gate(NR_CLOSE, r, 0, 0, 0, 0, 0);
+    return -E_MFILE;
+  }
+  return r;
+}
+
+struct ayana_flock64_abi {
+  int16_t l_type;
+  int16_t l_whence;
+  int32_t pad0;
+  int64_t l_start;
+  int64_t l_len;
+  int32_t l_pid;
+  int32_t pad1;
+};
+
+struct ayana_f_owner_ex_abi {
+  int32_t type;
+  int32_t pid;
+};
+
+static __attribute__((noinline))
+long handle_fcntl_pid_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                          long fd0, long cmd, long arg2, int *handled) {
+  *handled = 0;
+  if (cmd == F_GETLK_CMD || cmd == F_OFD_GETLK_CMD) {
+    *handled = 1;
+    long r = t->ops->gate(NR_FCNTL, fd0, cmd, arg2, 0, 0, 0);
+    if (r == 0 && arg2 != 0 && t->ops->copy_from_user && t->ops->copy_to_user) {
+      struct ayana_flock64_abi fl;
+      if (t->ops->copy_from_user(&fl, (const void *)(uintptr_t)arg2, sizeof(fl)) == 0) {
+        if (fl.l_type != F_UNLCK_VAL && fl.l_pid > 0) {
+          sync_shstate_if_grown(t, ctx);
+          fl.l_pid = (int32_t)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)fl.l_pid);
+          long cr = t->ops->copy_to_user((void *)(uintptr_t)arg2, &fl, sizeof(fl));
+          if (cr < 0) return cr;
+        }
+      }
+    }
+    return r;
+  }
+  if (cmd == F_SETOWN_CMD) {
+    *handled = 1;
+    int32_t v = (int32_t)arg2;
+    long targ = 0;
+    if (v > 0) {
+      int tr = translate_vpid_arg(t, ctx, v, &targ);
+      if (tr < 0) return tr;
+    } else if (v < 0) {
+      if (v == (-2147483647 - 1)) return -E_SRCH;
+      long rpg = 0;
+      int tr = translate_vpgid_arg(t, ctx, -v, &rpg);
+      if (tr < 0) return tr;
+      targ = -rpg;
+    }
+    return t->ops->gate(NR_FCNTL, fd0, cmd, targ, 0, 0, 0);
+  }
+  if (cmd == F_GETOWN_CMD) {
+    *handled = 1;
+    long r = t->ops->gate(NR_FCNTL, fd0, cmd, arg2, 0, 0, 0);
+    if (r > 0) {
+      sync_shstate_if_grown(t, ctx);
+      return (long)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)r);
+    }
+    if (r < -4095L) {
+      sync_shstate_if_grown(t, ctx);
+      uint32_t vp = ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)(-r));
+      return -(long)vp;
+    }
+    return r;
+  }
+  if (cmd == F_SETOWN_EX_CMD) {
+    *handled = 1;
+    if (!t->ops->copy_from_user) return -E_FAULT;
+    struct ayana_f_owner_ex_abi own;
+    long cr = t->ops->copy_from_user(&own, (const void *)(uintptr_t)arg2, sizeof(own));
+    if (cr < 0) return cr;
+    if (own.pid > 0) {
+      long tr_val = 0;
+      int tr = (own.type == F_OWNER_PGRP_VAL)
+                   ? translate_vpgid_arg(t, ctx, own.pid, &tr_val)
+                   : translate_vpid_arg(t, ctx, own.pid, &tr_val);
+      if (tr < 0) return tr;
+      own.pid = (int32_t)tr_val;
+    }
+    return t->ops->gate(NR_FCNTL, fd0, cmd, (long)(uintptr_t)&own, 0, 0, 0);
+  }
+  if (cmd == F_GETOWN_EX_CMD) {
+    *handled = 1;
+    if (!t->ops->copy_to_user) return -E_FAULT;
+    struct ayana_f_owner_ex_abi own;
+    ayana_memset(&own, 0, sizeof(own));
+    long r = t->ops->gate(NR_FCNTL, fd0, cmd, (long)(uintptr_t)&own, 0, 0, 0);
+    if (r < 0) return r;
+    if (own.pid > 0) {
+      sync_shstate_if_grown(t, ctx);
+      own.pid = (int32_t)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)own.pid);
+    }
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)arg2, &own, sizeof(own));
+    return (cr < 0) ? cr : r;
+  }
+  return 0;
 }
 
 struct ayana_exec_scratch {
@@ -1324,22 +1672,88 @@ int fd_points_into_hidden_ayana(struct ayana_thread *t, const struct ayana_min_c
   return hidden;
 }
 
-static void track_root_dir(struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return;
-  for (int i = 0; i < 8; i++) if (ctx->root_fd_dirs[i] == fd) return;
-  for (int i = 0; i < 8; i++) if (ctx->root_fd_dirs[i] < 0) { ctx->root_fd_dirs[i] = fd; return; }
-  ctx->root_fd_dirs[0] = fd;
+static inline void fd_set_lock(uint32_t *lk) {
+  while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+static inline void fd_set_unlock(uint32_t *lk) {
+  __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+static int fd_set_add(struct ayana_min_ctx *ctx, struct ayana_fd_set *s, int fd) {
+  if (!ctx || !s || fd < 0) return 0;
+  fd_set_lock(&s->lock);
+  for (uint32_t i = 0; i < s->cap; i++) {
+    if (s->fds[i] == fd) { fd_set_unlock(&s->lock); return 0; }
+  }
+  for (uint32_t i = 0; i < s->cap; i++) {
+    if (s->fds[i] < 0) { s->fds[i] = fd; fd_set_unlock(&s->lock); return 0; }
+  }
+  uint32_t new_cap = (s->cap < 16u) ? 16u : (s->cap * 2u);
+  if (new_cap < s->cap || new_cap > 65536u || !ctx->pool) {
+    fd_set_unlock(&s->lock);
+    return -E_MFILE;
+  }
+  int32_t *nb = (int32_t *)ayana_alloc_pool_carve(ctx->pool, (uint64_t)new_cap * sizeof(int32_t));
+  if (!nb) {
+    fd_set_unlock(&s->lock);
+    return -E_MFILE;
+  }
+  for (uint32_t i = 0; i < s->cap; i++) nb[i] = s->fds[i];
+  for (uint32_t i = s->cap; i < new_cap; i++) nb[i] = -1;
+  nb[s->cap] = fd;
+  s->fds = nb;
+  s->cap = new_cap;
+  fd_set_unlock(&s->lock);
+  return 0;
+}
+
+static void fd_set_remove(struct ayana_fd_set *s, int fd) {
+  if (!s || fd < 0) return;
+  fd_set_lock(&s->lock);
+  for (uint32_t i = 0; i < s->cap; i++) {
+    if (s->fds[i] == fd) s->fds[i] = -1;
+  }
+  fd_set_unlock(&s->lock);
+}
+
+static void fd_set_remove_range(struct ayana_fd_set *s, uint32_t first, uint32_t last) {
+  if (!s || first > last) return;
+  fd_set_lock(&s->lock);
+  for (uint32_t i = 0; i < s->cap; i++) {
+    int32_t f = s->fds[i];
+    if (f >= 0 && (uint32_t)f >= first && (uint32_t)f <= last) s->fds[i] = -1;
+  }
+  fd_set_unlock(&s->lock);
+}
+
+static int fd_set_has(struct ayana_fd_set *s, int fd) {
+  if (!s || fd < 0) return 0;
+  fd_set_lock(&s->lock);
+  int found = 0;
+  for (uint32_t i = 0; i < s->cap; i++) {
+    if (s->fds[i] == fd) { found = 1; break; }
+  }
+  fd_set_unlock(&s->lock);
+  return found;
+}
+
+static int track_root_dir(struct ayana_min_ctx *ctx, int fd) {
+  return fd_set_add(ctx, ctx ? &ctx->root_fd_dirs : NULL, fd);
 }
 
 static void untrack_root_dir(struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return;
-  for (int i = 0; i < 8; i++) if (ctx->root_fd_dirs[i] == fd) ctx->root_fd_dirs[i] = -1;
+  fd_set_remove(ctx ? &ctx->root_fd_dirs : NULL, fd);
 }
 
-static int is_tracked_root_dir(const struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return 0;
-  for (int i = 0; i < 8; i++) if (ctx->root_fd_dirs[i] == fd) return 1;
-  return 0;
+static int is_tracked_root_dir(struct ayana_min_ctx *ctx, int fd) {
+  return fd_set_has(ctx ? &ctx->root_fd_dirs : NULL, fd);
 }
 
 static __attribute__((noinline))
@@ -1438,30 +1852,16 @@ long handle_hl_unlink_or_rename(struct ayana_thread *t, struct ayana_min_ctx *ct
   return r;
 }
 
-static void track_proc_fd_dir(struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return;
-  for (int i = 0; i < 8; i++) {
-    if (ctx->proc_fd_dirs[i] == fd) return;
-  }
-  for (int i = 0; i < 8; i++) {
-    if (ctx->proc_fd_dirs[i] < 0) { ctx->proc_fd_dirs[i] = fd; return; }
-  }
-  ctx->proc_fd_dirs[0] = fd;
+static int track_proc_fd_dir(struct ayana_min_ctx *ctx, int fd) {
+  return fd_set_add(ctx, ctx ? &ctx->proc_fd_dirs : NULL, fd);
 }
 
 static void untrack_proc_fd_dir(struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return;
-  for (int i = 0; i < 8; i++) {
-    if (ctx->proc_fd_dirs[i] == fd) ctx->proc_fd_dirs[i] = -1;
-  }
+  fd_set_remove(ctx ? &ctx->proc_fd_dirs : NULL, fd);
 }
 
-static int is_tracked_proc_fd_dir(const struct ayana_min_ctx *ctx, int fd) {
-  if (!ctx || fd < 0) return 0;
-  for (int i = 0; i < 8; i++) {
-    if (ctx->proc_fd_dirs[i] == fd) return 1;
-  }
-  return 0;
+static int is_tracked_proc_fd_dir(struct ayana_min_ctx *ctx, int fd) {
+  return fd_set_has(ctx ? &ctx->proc_fd_dirs : NULL, fd);
 }
 
 static int is_proc_fd_dir_path(const char *p) {
@@ -1503,16 +1903,16 @@ long handle_getdents64_procfd(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   }
   uint64_t floor = ctx->fd_policy.reserved_floor;
   struct ayana_arena *ar = thread_arena(t, ctx);
-  if (!ar) return t->ops->gate(NR_GETDENTS64, fd, args[1], args[2], 0, 0, 0);
+  if (!ar) return -E_NOMEM;
 
   for (int iter = 0; iter < 64; iter++) {
     long r = t->ops->gate(NR_GETDENTS64, fd, args[1], args[2], 0, 0, 0);
     if (r <= 0) return r;
     uint8_t *buf = (uint8_t *)ayana_arena_alloc(ar, (size_t)r);
-    if (!buf) return r;
+    if (!buf) return -E_NOMEM;
     if (t->ops->copy_from_user(buf, (const void *)(uintptr_t)args[1], (uint64_t)r) < 0) {
       ayana_arena_free(ar, buf, (size_t)r);
-      return r;
+      return -E_FAULT;
     }
     size_t in_pos = 0u, out_pos = 0u;
     int modified = 0;
@@ -1547,7 +1947,11 @@ long handle_getdents64_procfd(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     }
     if (out_pos > 0u) {
       if (modified) {
-        t->ops->copy_to_user((void *)(uintptr_t)args[1], buf, (uint64_t)out_pos);
+        long cr = t->ops->copy_to_user((void *)(uintptr_t)args[1], buf, (uint64_t)out_pos);
+        if (cr < 0) {
+          ayana_arena_free(ar, buf, (size_t)r);
+          return -E_FAULT;
+        }
       }
       ayana_arena_free(ar, buf, (size_t)r);
       return (long)out_pos;
@@ -2464,8 +2868,15 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
       return -E_MFILE;
     }
-    if (track_pfd) track_proc_fd_dir(ctx, (int)fd);
-    if (track_rt) track_root_dir(ctx, (int)fd);
+    if (track_pfd && track_proc_fd_dir(ctx, (int)fd) < 0) {
+      t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+      return -E_MFILE;
+    }
+    if (track_rt && track_root_dir(ctx, (int)fd) < 0) {
+      untrack_proc_fd_dir(ctx, (int)fd);
+      t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+      return -E_MFILE;
+    }
     return fd;
   }
 
@@ -3697,7 +4108,12 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
                                           (uint32_t)args[0], (uint32_t)args[1], &clamped);
       if (rc < 0) return rc;
       if (rc == 0) return 0;
-      return t->ops->gate(NR_CLOSE_RANGE, args[0], (long)clamped, args[2], 0, 0, 0);
+      long cr = t->ops->gate(NR_CLOSE_RANGE, args[0], (long)clamped, args[2], 0, 0, 0);
+      if (cr == 0 && ((uint32_t)args[2] & CLOSE_RANGE_CLOEXEC_BIT) == 0u) {
+        fd_set_remove_range(&ctx->proc_fd_dirs, (uint32_t)args[0], clamped);
+        fd_set_remove_range(&ctx->root_fd_dirs, (uint32_t)args[0], clamped);
+      }
+      return cr;
     } else if (nr == NR_DUP) {
       long fd0 = (long)(int32_t)args[0];
       if (ayana_fd_is_reserved(&ctx->fd_policy, fd0)) return -E_BADF;
@@ -3706,11 +4122,41 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
         t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
         return -E_MFILE;
       }
+      if (nfd >= 0) {
+        if (is_tracked_proc_fd_dir(ctx, (int)fd0) && track_proc_fd_dir(ctx, (int)nfd) < 0) {
+          t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
+          return -E_MFILE;
+        }
+        if (is_tracked_root_dir(ctx, (int)fd0) && track_root_dir(ctx, (int)nfd) < 0) {
+          untrack_proc_fd_dir(ctx, (int)nfd);
+          t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
+          return -E_MFILE;
+        }
+      }
       return nfd;
     } else if (nr == NR_DUP3) {
-      if (ayana_fd_is_reserved(&ctx->fd_policy, (long)(int32_t)args[0])) return -E_BADF;
-      long dc = ayana_fd_check_dup_target(&ctx->fd_policy, (long)(int32_t)args[1]);
+      long oldfd = (long)(int32_t)args[0];
+      long newfd = (long)(int32_t)args[1];
+      if (ayana_fd_is_reserved(&ctx->fd_policy, oldfd)) return -E_BADF;
+      long dc = ayana_fd_check_dup_target(&ctx->fd_policy, newfd);
       if (dc < 0) return dc;
+      int old_pfd = is_tracked_proc_fd_dir(ctx, (int)oldfd);
+      int old_rt = is_tracked_root_dir(ctx, (int)oldfd);
+      long dr = t->ops->gate(NR_DUP3, oldfd, newfd, args[2], 0, 0, 0);
+      if (dr >= 0) {
+        if (!old_pfd) untrack_proc_fd_dir(ctx, (int)newfd);
+        else if (track_proc_fd_dir(ctx, (int)newfd) < 0) {
+          t->ops->gate(NR_CLOSE, newfd, 0, 0, 0, 0, 0);
+          return -E_MFILE;
+        }
+        if (!old_rt) untrack_root_dir(ctx, (int)newfd);
+        else if (track_root_dir(ctx, (int)newfd) < 0) {
+          untrack_proc_fd_dir(ctx, (int)newfd);
+          t->ops->gate(NR_CLOSE, newfd, 0, 0, 0, 0, 0);
+          return -E_MFILE;
+        }
+      }
+      return dr;
     } else if (nr == NR_FCNTL) {
       long fd0 = (long)(int32_t)args[0];
       long cmd = (long)(int32_t)args[1];
@@ -3724,10 +4170,28 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
           return -E_MFILE;
         }
+        if (nfd >= 0) {
+          if (is_tracked_proc_fd_dir(ctx, (int)fd0) && track_proc_fd_dir(ctx, (int)nfd) < 0) {
+            t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
+            return -E_MFILE;
+          }
+          if (is_tracked_root_dir(ctx, (int)fd0) && track_root_dir(ctx, (int)nfd) < 0) {
+            untrack_proc_fd_dir(ctx, (int)nfd);
+            t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
+            return -E_MFILE;
+          }
+        }
         return nfd;
       }
+      int fh = 0;
+      long fr = handle_fcntl_pid_ops(t, ctx, fd0, cmd, args[2], &fh);
+      if (fh) return fr;
     } else if (nr == NR_IOCTL) {
       return handle_ioctl_tty_pid(t, ctx, args);
+    } else {
+      int ph = 0;
+      long pr = handle_pid_arg_syscalls(t, ctx, nr, args, &ph);
+      if (ph) return pr;
     }
   }
 

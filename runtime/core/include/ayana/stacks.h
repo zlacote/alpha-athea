@@ -47,6 +47,8 @@ struct ayana_thread_slot {
   uint64_t child_entry_frame;
   uint64_t saved_ret_pc;
   uint64_t saved_ret_sp;
+  int32_t  keeper_rfd;
+  int32_t  keeper_rfd_pad;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -60,6 +62,8 @@ _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayan
 _Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
+_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 2568u, "slot keeper_rfd offset");
+_Static_assert(sizeof(struct ayana_thread_slot) == 2576u, "slot exact size");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");
 #endif
 
