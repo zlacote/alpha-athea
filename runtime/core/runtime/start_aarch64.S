@@ -444,7 +444,7 @@ ayana_stub_c_trampoline:
   add  x6, x5, #0x0c            /* &slot->in_use */
   ldar w6, [x6]
   cbz  w6, .Lstub_slot_next
-  ldr  w6, [x5, #2380]          /* slot->thread.tid_real */
+  ldr  w6, [x5, #8908]          /* slot->thread.tid_real */
   cmp  w6, w0
   b.eq .Lstub_slot_found
 .Lstub_slot_next:
@@ -473,7 +473,7 @@ ayana_stub_c_trampoline:
   /* If a shared syscall() site invoked a trap-only syscall (clone/exit/etc.),
    * dispatch restored `svc #0` at site_pc and installed a 5-insn retry tail
    * in the stub block whose address is in slot->saved_ret_pc. */
-  ldr  x9, [x21, #2552]
+  ldr  x9, [x21, #9096]
   cbnz x9, .Lstub_retry_site
 
   mov  sp, x19
@@ -503,7 +503,7 @@ ayana_stub_c_trampoline:
    * and jump via BTI-safe `ret x17` to the 5-insn retry tail in the stub block.
    * The retry tail restores original guest x16, x17, x30 from the 160 B stub
    * frame, releases sp (+160), and executes direct `b <site_pc>` -> ZERO regs lost. */
-  str xzr, [x21, #2552]
+  str xzr, [x21, #9096]
   mov sp, x19
   mov x17, x9
   ldp x21, x22, [sp, #0xb0]

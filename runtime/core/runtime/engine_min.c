@@ -94,6 +94,7 @@
 #define NR_WAITID         95
 #define NR_UNSHARE        97
 #define NR_SET_ROBUST     99
+#define NR_GET_ROBUST     100
 #define NR_CLOCK_SETTIME  112
 #define NR_CLOCK_GETTIME  113
 #define NR_CLOCK_NSLEEP   115
@@ -201,6 +202,7 @@
 #define E_BUSY      16
 #define E_NOTDIR    20
 #define E_ISDIR     21
+#define E_NODEV     19
 #define E_INVAL     22
 #define E_CONNREFUSED 111
 #define E_MFILE     24
@@ -259,6 +261,7 @@
 #define MREMAP_FIXED_BIT    0x02UL
 
 #define MS_RDONLY_BIT       0x0001UL
+#define MS_REMOUNT_BIT      0x0020UL
 #define MS_BIND_BIT         0x1000UL
 
 #define CLONE_NEWTIME_BIT   0x00000080UL
@@ -2113,23 +2116,51 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
                                      t->ops->gate, &g_mnt_nrs);
     if (trc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return trc; }
 
-    if ((mflags & MS_BIND_BIT) != 0ULL && args[0] != 0) {
-      struct ayana_mount_scratch *sc2 =
-          (struct ayana_mount_scratch *)ayana_arena_alloc(ar, sizeof(*sc2));
-      if (!sc2) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_NOMEM; }
-      long sn = t->ops->copy_str_from_user(sc2->tmp, (const char *)(uintptr_t)args[0], sizeof(sc2->tmp));
-      if (sn < 0) {
+    if ((mflags & MS_BIND_BIT) != 0ULL) {
+      if (args[0] == 0) {
+        r = -E_FAULT;
+      } else {
+        struct ayana_mount_scratch *sc2 =
+            (struct ayana_mount_scratch *)ayana_arena_alloc(ar, sizeof(*sc2));
+        if (!sc2) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_NOMEM; }
+        long sn = t->ops->copy_str_from_user(sc2->tmp, (const char *)(uintptr_t)args[0], sizeof(sc2->tmp));
+        if (sn < 0) {
+          ayana_arena_free(ar, sc2, sizeof(*sc2));
+          ayana_arena_free(ar, sc, sizeof(*sc));
+          return sn;
+        }
+        struct ayana_mount_match sm;
+        int src_rc = ayana_mount_resolve_at(&ctx->mount, AT_FDCWD_VAL, sc2->tmp, sc2, &sm,
+                                            t->ops->gate, &g_mnt_nrs);
+        r = (src_rc < 0) ? src_rc : ayana_mount_add(&ctx->mount, sc->virt, sc2->real, AYANA_MNT_DIR, rflags, -1);
         ayana_arena_free(ar, sc2, sizeof(*sc2));
-        ayana_arena_free(ar, sc, sizeof(*sc));
-        return sn;
       }
-      struct ayana_mount_match sm;
-      int src_rc = ayana_mount_resolve_at(&ctx->mount, AT_FDCWD_VAL, sc2->tmp, sc2, &sm,
-                                          t->ops->gate, &g_mnt_nrs);
-      r = (src_rc < 0) ? src_rc : ayana_mount_add(&ctx->mount, sc->virt, sc2->real, AYANA_MNT_DIR, rflags, -1);
-      ayana_arena_free(ar, sc2, sizeof(*sc2));
+    } else if ((mflags & MS_REMOUNT_BIT) != 0ULL) {
+      r = ayana_mount_remount(&ctx->mount, sc->virt, (mflags & MS_RDONLY_BIT) ? 1u : 0u);
     } else {
-      r = ayana_mount_add(&ctx->mount, sc->virt, sc->real, AYANA_MNT_DIR, rflags, -1);
+      if (args[2] == 0) {
+        r = -E_FAULT;
+      } else {
+        char fstype[64];
+        long fn = t->ops->copy_str_from_user(fstype, (const char *)(uintptr_t)args[2], sizeof(fstype));
+        if (fn < 0) {
+          r = fn;
+        } else if (fstype[0] == '\0' || ayana_strcmp(fstype, "none") == 0) {
+          r = -E_INVAL;
+        } else if (ayana_strcmp(fstype, "tmpfs") == 0 || ayana_strcmp(fstype, "ramfs") == 0) {
+          r = ayana_mount_add(&ctx->mount, sc->virt, sc->real, AYANA_MNT_DIR, rflags, -1);
+        } else if (ayana_strcmp(fstype, "proc") == 0) {
+          r = ayana_mount_add(&ctx->mount, sc->virt, "/proc", AYANA_MNT_PASSTHROUGH, rflags, -1);
+        } else if (ayana_strcmp(fstype, "sysfs") == 0) {
+          r = ayana_mount_add(&ctx->mount, sc->virt, "/sys", AYANA_MNT_PASSTHROUGH, rflags, -1);
+        } else if (ayana_strcmp(fstype, "devtmpfs") == 0) {
+          r = ayana_mount_add(&ctx->mount, sc->virt, "/dev", AYANA_MNT_PASSTHROUGH, rflags, -1);
+        } else if (ayana_strcmp(fstype, "devpts") == 0) {
+          r = ayana_mount_add(&ctx->mount, sc->virt, "/dev/pts", AYANA_MNT_PASSTHROUGH, rflags, -1);
+        } else {
+          r = -E_NODEV;
+        }
+      }
     }
   }
   ayana_arena_free(ar, sc, sizeof(*sc));
@@ -3897,7 +3928,32 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   }
 
   if (d && (d->flags & AYANA_SCF_ENOSYS)) return -E_NOSYS;
-  if (nr == NR_SET_ROBUST) return -E_NOSYS;
+  if (nr == NR_SET_ROBUST) {
+    /* Linux 64-bit sizeof(struct robust_list_head) == 24 bytes. */
+    if ((uint64_t)args[1] != 24ULL) return -E_INVAL;
+    t->robust_list_head = (uint64_t)args[0];
+    t->robust_list_len = (uint64_t)args[1];
+    return 0;
+  }
+  if (nr == NR_GET_ROBUST) {
+    int32_t qpid = (int32_t)args[0];
+    if (qpid < 0) return -E_INVAL;
+    uint64_t rhead = 0ULL, rlen = 0ULL;
+    if (qpid == 0 || (uint32_t)qpid == t->tid_virt || (uint32_t)qpid == t->pid_virt) {
+      rhead = t->robust_list_head;
+      rlen = t->robust_list_len;
+    } else {
+      if (!ctx) return -E_SRCH;
+      uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)qpid);
+      if (rpid == 0u) return -E_SRCH;
+      if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) return -E_PERM;
+    }
+    if (!args[1] || !args[2]) return -E_FAULT;
+    long c1 = t->ops->copy_to_user((void *)(uintptr_t)args[1], &rhead, sizeof(rhead));
+    if (c1 < 0) return c1;
+    long c2 = t->ops->copy_to_user((void *)(uintptr_t)args[2], &rlen, sizeof(rlen));
+    return (c2 < 0) ? c2 : 0;
+  }
 
   /* Virtual descriptor I/O (4.9) when AYANA_COND_VFD is active. */
   if (ctx && (t->cond_flags & AYANA_COND_VFD) != 0u &&

@@ -170,8 +170,8 @@ static uint64_t g_rt_page_size = 4096ULL;
 static char     g_maps_buf[8192];
 static char     g_vma_path[4096];
 static uint8_t  g_vma_statx[256];
-static uint64_t g_prepatch_offs[1024];
-static uint64_t g_prepatched_vmas[128];
+static uint64_t g_prepatch_offs[4096];
+static uint64_t g_prepatched_vmas[512];
 static uint32_t g_prepatched_vma_cnt = 0u;
 static uint32_t g_prepatched_vma_next = 0u;
 static char     g_cache_path[4096];
@@ -499,7 +499,7 @@ int rt_patch_restore_range(uint64_t addr, uint64_t len) {
   int rc = ayana_patch_restore_range(&g_patch_table, addr, len, ps, rt_patch_write_cb, NULL);
   if (rc == 0) {
     uint32_t vn = g_prepatched_vma_cnt;
-    if (vn > 128u) vn = 128u;
+    if (vn > 512u) vn = 512u;
     for (uint32_t i = 0u; i < vn; i++) {
       if (g_prepatched_vmas[i] >= lo && g_prepatched_vmas[i] < hi) {
         g_prepatched_vmas[i] = 0ULL;
@@ -529,17 +529,17 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct ayana_vma_i
   uint64_t vlen = vma->end - vma->start;
 
   rt_patch_lock();
-  uint32_t vn = (g_prepatched_vma_cnt > 128u) ? 128u : g_prepatched_vma_cnt;
+  uint32_t vn = (g_prepatched_vma_cnt > 512u) ? 512u : g_prepatched_vma_cnt;
   for (uint32_t i = 0u; i < vn; i++) {
     if (g_prepatched_vmas[i] == vma->start) {
       rt_patch_unlock();
       return;
     }
   }
-  uint32_t vidx = g_prepatched_vma_next % 128u;
+  uint32_t vidx = g_prepatched_vma_next % 512u;
   g_prepatched_vmas[vidx] = vma->start;
-  g_prepatched_vma_next = (vidx + 1u) % 128u;
-  if (g_prepatched_vma_cnt < 128u) g_prepatched_vma_cnt++;
+  g_prepatched_vma_next = (vidx + 1u) % 512u;
+  if (g_prepatched_vma_cnt < 512u) g_prepatched_vma_cnt++;
   rt_patch_unlock();
 
   rt_cache_io_lock();
@@ -583,7 +583,7 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct ayana_vma_i
     rt_cache_io_unlock();
     return;
   }
-  uint32_t cnt = (ch.site_count > 1024u) ? 1024u : ch.site_count;
+  uint32_t cnt = (ch.site_count > 4096u) ? 4096u : ch.site_count;
   long sr = ayana_gate(NR_READ, fd, (long)(uintptr_t)g_prepatch_offs,
                        (long)(cnt * sizeof(uint64_t)), 0, 0, 0);
   ayana_gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
@@ -1208,6 +1208,9 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     } else if (act == AYANA_SECCOMP_RET_ERRNO) {
       ret = -(long)(data & 0xfffu);
       ran = 0;
+    } else if (act == AYANA_SECCOMP_RET_USER_NOTIF) {
+      ret = -38L; /* -ENOSYS when no listener is attached */
+      ran = 0;
     } else {
       enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
           (uint32_t)nr, t->cond_flags, t->platform_blocked);
@@ -1307,6 +1310,9 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
       rt_die_signal(AYANA_SIGSYS);
     } else if (act == AYANA_SECCOMP_RET_ERRNO) {
       ret = -(long)(data & 0xfffu);
+      ran_syscall = 0;
+    } else if (act == AYANA_SECCOMP_RET_USER_NOTIF) {
+      ret = -38L; /* -ENOSYS when no listener is attached */
       ran_syscall = 0;
     } else {
       /* ALLOW / LOG: continue to base dispatch route. */
@@ -1568,7 +1574,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
         parse_census_csv(argv[argi + 1], &g_platform_blocked);
         argi += 2;
       } else if (ayana_strcmp(argv[argi], "--root") == 0 && argi + 1 < argc) {
-        size_t rn = ayana_strnlen(argv[argi + 1], sizeof(g_init_root_real) - 1u);
+        size_t rn = ayana_strnlen(argv[argi + 1], sizeof(g_init_root_real));
+        if (rn >= sizeof(g_init_root_real)) rt_die("--root path exceeds maximum length");
         ayana_memcpy(g_init_root_real, argv[argi + 1], rn);
         g_init_root_real[rn] = '\0';
         argi += 2;

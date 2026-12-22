@@ -16,9 +16,9 @@
 #define AYANA_TOKEN_MAGIC      0x4159544bu /* "AYTK" */
 #define AYANA_TOKEN_VERSION    1u
 
-#define AYANA_TOKEN_PATH_MAX   256u
+#define AYANA_TOKEN_PATH_MAX   512u
 #define AYANA_TOKEN_SOCK_MAX   108u
-#define AYANA_TOKEN_MAX_VFDS   64u
+#define AYANA_TOKEN_MAX_VFDS   128u
 
 /* Reserved descriptor offsets relative to reserved_floor (4.5, B10, B13). */
 #define AYANA_RFD_TOKEN        0u  /* memfd carrying ayana_state_token across execve */

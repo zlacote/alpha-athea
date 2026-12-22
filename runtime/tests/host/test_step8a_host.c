@@ -431,7 +431,7 @@ int main(void) {
     memset(&ehdr, 0, sizeof(ehdr));
     struct ayana_alloc_pool eap;
     struct ayana_arena ear;
-    static uint8_t eap_mem[131072];
+    static uint8_t eap_mem[524288];
     ayana_alloc_pool_init(&eap, eap_mem, sizeof(eap_mem));
     ayana_arena_init(&ear, &eap);
     struct ayana_runtime_ops eops = { host_gate, NULL, NULL, NULL };
@@ -507,7 +507,7 @@ int main(void) {
     if (code_pg != MAP_FAILED && dst_pg != MAP_FAILED) {
       uint64_t code_va = (uint64_t)(uintptr_t)code_pg;
       uint64_t site_va = code_va + 64ULL;
-      struct ayana_patch_table rpt;
+      static struct ayana_patch_table rpt;
       ayana_patch_table_init(&rpt);
       ayana_patch_add_block(&rpt, code_va + (uint64_t)ps * 4ULL, 65536ULL, code_va, (uint64_t)ps);
       uint64_t spc_out = 0ULL;

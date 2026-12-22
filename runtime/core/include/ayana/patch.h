@@ -20,10 +20,10 @@
 #define AYANA_AARCH64_SVC0_INSN  0xd4000001u
 #define AYANA_PATCH_STUB_INSNS   16u
 #define AYANA_PATCH_STUB_BYTES   (AYANA_PATCH_STUB_INSNS * 4u) /* 64 B */
-#define AYANA_PATCH_MAX_BLOCKS   64u
-#define AYANA_PATCH_MAX_SITES    2048u
-#define AYANA_PATCH_MAX_PAGES    256u
-#define AYANA_PATCH_MAX_UNPATCH  512u
+#define AYANA_PATCH_MAX_BLOCKS   128u
+#define AYANA_PATCH_MAX_SITES    8192u
+#define AYANA_PATCH_MAX_PAGES    1024u
+#define AYANA_PATCH_MAX_UNPATCH  2048u
 #define AYANA_PATCH_STUB_FRAME_SZ 160ULL /* 128 B red-zone margin + 32 B save */
 
 /* AArch64 unconditional branch `b #imm26` reach: [-128 MB, +128 MB - 4]. */

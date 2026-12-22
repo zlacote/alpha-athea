@@ -100,13 +100,16 @@ void ayana_mount_init(struct ayana_mount_table *mt,
   ayana_mount_add(mt, "/dev", "/dev", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
   {
     /* Android has no /dev/shm; back /dev/shm inside container rootfs for POSIX
-     * sem_open / shm_open (Python multiprocessing.Lock, glibc semaphores). */
+     * sem_open / shm_open (Python multiprocessing.Lock, glibc semaphores).
+     * Populate directly in the row to avoid a 512 B stack buffer. */
     size_t rl = ayana_strlen(mt->root_real);
-    if (rl + 9u < AYANA_MOUNT_RPATH_MAX) {
-      char shm_real[AYANA_MOUNT_RPATH_MAX];
-      ayana_memcpy(shm_real, mt->root_real, rl);
-      ayana_memcpy(shm_real + rl, "/dev/shm", 9u);
-      ayana_mount_add(mt, "/dev/shm", shm_real, AYANA_MNT_DIR, 0u, -1);
+    if (rl + 9u < AYANA_MOUNT_RPATH_MAX && ayana_mount_add(mt, "/dev/shm", mt->root_real, AYANA_MNT_DIR, 0u, -1) == 0) {
+      for (uint32_t i = 0; i < AYANA_MAX_MOUNTS; i++) {
+        if (mt->rows[i].active && ayana_strcmp(mt->rows[i].vprefix, "/dev/shm") == 0) {
+          ayana_memcpy(mt->rows[i].real_path + rl, "/dev/shm", 9u);
+          break;
+        }
+      }
     }
   }
   ayana_mount_add(mt, "/system", "/system", AYANA_MNT_PASSTHROUGH, 0u, -1);
@@ -165,6 +168,24 @@ long ayana_mount_add(struct ayana_mount_table *mt,
   if ((flags & AYANA_MNT_F_RUNTIME) != 0u) mt->has_runtime_mounts = 1u;
   mnt_unlock(mt);
   return 0;
+}
+
+long ayana_mount_remount(struct ayana_mount_table *mt, const char *vprefix, uint32_t rdonly) {
+  if (!mt || !vprefix || vprefix[0] != '/') return -E_INVAL;
+  size_t vlen = trim_len(vprefix, AYANA_MOUNT_VPREFIX_MAX - 1u);
+  mnt_lock(mt);
+  for (uint32_t i = 0; i < AYANA_MAX_MOUNTS; i++) {
+    if (mt->rows[i].active &&
+        ayana_strlen(mt->rows[i].vprefix) == vlen &&
+        ayana_memcmp(mt->rows[i].vprefix, vprefix, vlen) == 0) {
+      if (rdonly) mt->rows[i].flags |= AYANA_MNT_F_RDONLY;
+      else mt->rows[i].flags &= ~AYANA_MNT_F_RDONLY;
+      mnt_unlock(mt);
+      return 0;
+    }
+  }
+  mnt_unlock(mt);
+  return -E_INVAL;
 }
 
 long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,

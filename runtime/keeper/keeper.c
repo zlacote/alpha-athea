@@ -1171,7 +1171,7 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
                             uint64_t fsize, uint64_t ctime_sec, uint64_t site_off,
                             uint32_t *out_total) {
   if (!k || k->root_real[0] == '\0' || (site_off & 3ULL) != 0ULL) return -EINVAL;
-  char top[600], cdir[640];
+  char top[1024], cdir[1088];
   int n1 = snprintf(top, sizeof(top), "%s/.ayana", k->root_real);
   if (n1 <= 0 || (size_t)n1 >= sizeof(top)) return -ENAMETOOLONG;
   int rc1 = ensure_real_dir_nofollow(top);
@@ -1181,7 +1181,7 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
   int rc2 = ensure_real_dir_nofollow(cdir);
   if (rc2 < 0) return rc2;
 
-  char final_p[768], tmp_p[816];
+  char final_p[1280], tmp_p[1344];
   int fn = snprintf(final_p, sizeof(final_p), "%s/%llx_%llx_%llx_%llx.sites",
                     cdir, (unsigned long long)dev, (unsigned long long)ino,
                     (unsigned long long)fsize, (unsigned long long)ctime_sec);
@@ -1190,7 +1190,9 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
   int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d.%u", final_p, (int)getpid(), tseq);
   if (tn <= 0 || (size_t)tn >= sizeof(tmp_p)) return -ENAMETOOLONG;
 
-  uint64_t sites[1024];
+  const uint32_t max_sites = 4096u;
+  uint64_t *sites = (uint64_t *)malloc((size_t)max_sites * sizeof(uint64_t));
+  if (!sites) return -ENOMEM;
   uint32_t count = 0u;
   int rfd = open(final_p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (rfd >= 0) {
@@ -1198,7 +1200,7 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
     if (read(rfd, &ch, sizeof(ch)) == (ssize_t)sizeof(ch) &&
         ch.magic == 0x41594343u && ch.version == 1u &&
         ch.dev == dev && ch.ino == ino && ch.size == fsize && ch.ctime_sec == ctime_sec) {
-      uint32_t to_read = (ch.site_count < 1024u) ? ch.site_count : 1024u;
+      uint32_t to_read = (ch.site_count < max_sites) ? ch.site_count : max_sites;
       ssize_t rn = read(rfd, sites, (size_t)to_read * sizeof(uint64_t));
       if (rn > 0) count = (uint32_t)((size_t)rn / sizeof(uint64_t));
     }
@@ -1208,14 +1210,22 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
   for (uint32_t i = 0; i < count; i++) {
     if (sites[i] == site_off) {
       if (out_total) *out_total = count;
+      free(sites);
       return 0;
     }
   }
-  if (count >= 1024u) return -ENOMEM;
+  if (count >= max_sites) {
+    free(sites);
+    return -ENOMEM;
+  }
   sites[count++] = site_off;
 
   int wfd = open(tmp_p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (wfd < 0) return -errno;
+  if (wfd < 0) {
+    int err = -errno;
+    free(sites);
+    return err;
+  }
   struct ayana_cache_file_hdr ch;
   memset(&ch, 0, sizeof(ch));
   ch.magic = 0x41594343u;
@@ -1228,6 +1238,7 @@ static int cache_learn_site(struct keeper_ctx *k, uint64_t dev, uint64_t ino,
   ssize_t w1 = write(wfd, &ch, sizeof(ch));
   ssize_t w2 = write(wfd, sites, (size_t)count * sizeof(uint64_t));
   close(wfd);
+  free(sites);
   if (w1 != (ssize_t)sizeof(ch) || w2 != (ssize_t)((size_t)count * sizeof(uint64_t))) {
     unlink(tmp_p);
     return -EIO;

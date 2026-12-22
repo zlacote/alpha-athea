@@ -10,9 +10,9 @@
 #include <stdint.h>
 #include "ayana/brk.h"
 
-#define AYANA_MAX_MOUNTS         64u
+#define AYANA_MAX_MOUNTS         128u
 #define AYANA_MOUNT_VPREFIX_MAX  128u
-#define AYANA_MOUNT_RPATH_MAX    256u
+#define AYANA_MOUNT_RPATH_MAX    512u
 #define AYANA_PATH_MAX           1024u
 
 enum ayana_mount_kind {
@@ -99,6 +99,7 @@ long ayana_mount_add(struct ayana_mount_table *mt,
                      uint32_t flags,
                      int32_t dir_fd);
 
+long ayana_mount_remount(struct ayana_mount_table *mt, const char *vprefix, uint32_t rdonly);
 long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix);
 long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,
                            int32_t *out_dir_fd);

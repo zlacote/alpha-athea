@@ -63,6 +63,8 @@ struct ayana_thread {
   uint32_t is_vfork_child;
   struct ayana_vfork_shadow vfork;
   void *engine_ctx;
+  uint64_t robust_list_head;
+  uint64_t robust_list_len;
 };
 
 struct ayana_mem {

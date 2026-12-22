@@ -459,14 +459,14 @@ static void test_unit5_signals_and_shstate_abi(void) {
   check("u5: 17 standard SIGUSR1 coalesce into 1 delivery",
         std_ok && p1 == 1 && out.sig == AYANA_SIGUSR1 && p2 == 0 && hdr.pending_exit_work == 0ULL);
 
-  int rt_16 = 1;
-  for (int i = 0; i < 16; i++) {
+  int rt_cap = 1;
+  for (uint32_t i = 0; i < AYANA_DEFERRED_CAP; i++) {
     si.si_signo = 35;
-    if (ayana_sig_defer_push(&ts, &hdr, 35, &si) != 1) rt_16 = 0;
+    if (ayana_sig_defer_push(&ts, &hdr, 35, &si) != 1) rt_cap = 0;
   }
-  int rt_17 = ayana_sig_defer_push(&ts, &hdr, 35, &si);
-  check("u5: 16 RT signals queue cleanly, 17th returns -EAGAIN",
-        rt_16 && rt_17 == -EAGAIN && ts.dropped_rt_count == 1u);
+  int rt_over = ayana_sig_defer_push(&ts, &hdr, 35, &si);
+  check("u5: AYANA_DEFERRED_CAP RT signals queue cleanly, next returns -EAGAIN",
+        rt_cap && rt_over == -EAGAIN && ts.dropped_rt_count == 1u);
 
   int v1fd = (int)syscall(__NR_memfd_create, "v1-sh", 1u);
   check("u5: memfd ftruncate(8192) succeeds", ftruncate(v1fd, 8192) == 0);

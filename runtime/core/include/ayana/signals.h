@@ -66,7 +66,7 @@
 #define AYANA_SIG_SETMASK  2
 
 #define AYANA_SIGFRAME_MAGIC 0x4159534652414d45ULL /* "AYSFRAME" */
-#define AYANA_DEFERRED_CAP   16u
+#define AYANA_DEFERRED_CAP   64u
 
 static inline uint64_t ayana_sig_bit(int sig) {
   if (sig < 1 || sig > (int)AYANA_NSIG) return 0ULL;

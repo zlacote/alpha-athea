@@ -48,6 +48,8 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
       slot->keeper_rfd = -1;
       slot->thread.lock_depth = 0u;
       slot->thread.is_vfork_child = 0u;
+      slot->thread.robust_list_head = 0ULL;
+      slot->thread.robust_list_len = 0ULL;
       return slot;
     }
   }
