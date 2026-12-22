@@ -88,6 +88,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
 
 void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *slot) {
   if (!sp || !slot || slot->magic != AYANA_SLOT_MAGIC) return;
+  ayana_arena_reset(&slot->arena);
   __atomic_store_n(&slot->in_use, 0u, __ATOMIC_RELEASE);
 
   uint64_t head = __atomic_load_n(&sp->free_head, __ATOMIC_ACQUIRE);

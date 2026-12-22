@@ -1,9 +1,11 @@
 /*
  * Freestanding engine allocator (execution-model section 5, decision G15).
  *
- * Carves fixed slabs from the runtime window's arena region:
- *   - Per-thread arenas (lock-free, fast bump + reset/free-list) for per-call
- *     and per-thread engine work.
+ * Carves fixed 64 KB slabs from the runtime window's arena region:
+ *   - Per-thread arenas (lock-free small bins, intrusive slab list returned to
+ *     the process pool on reset/slot free).
+ *   - Process-wide pool free-slab list and segregated power-of-two large-block
+ *     bins (8 KB .. 1 MB) behind a fork-safe atomic spinlock.
  *   - One process-wide cache arena behind an atomic spinlock that records its
  *     owner tid, dropped cleanly after fork if a vanished thread held it.
  *
@@ -16,24 +18,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AYANA_ALLOC_SLAB_SIZE   65536u  /* 64 KB slab */
-#define AYANA_ALLOC_CLASSES     8u      /* 32, 64, 128, 256, 512, 1024, 2048, 4096 */
-#define AYANA_ALLOC_MIN_SHIFT   5u      /* 32 B minimum block */
-#define AYANA_ALLOC_MAX_CLASS   4096u
+#define AYANA_ALLOC_SLAB_SIZE     65536u  /* 64 KB slab */
+#define AYANA_ALLOC_CLASSES       8u      /* 32, 64, 128, 256, 512, 1024, 2048, 4096 */
+#define AYANA_ALLOC_MIN_SHIFT     5u      /* 32 B minimum block */
+#define AYANA_ALLOC_MAX_CLASS     4096u
+#define AYANA_ALLOC_LARGE_SHIFT   13u     /* 8192 B (8 KB) first large class */
+#define AYANA_ALLOC_LARGE_CLASSES 8u      /* 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M */
+#define AYANA_ALLOC_LARGE_MAX     (1u << (AYANA_ALLOC_LARGE_SHIFT + AYANA_ALLOC_LARGE_CLASSES - 1u))
 
 struct ayana_alloc_free_node {
   struct ayana_alloc_free_node *next;
+};
+
+struct ayana_slab_hdr {
+  struct ayana_slab_hdr *next;
+  uint64_t pad;
 };
 
 struct ayana_alloc_pool {
   uint8_t *base;
   uint64_t size;
   uint64_t bump; /* atomic byte offset into [base, base + size) */
+  uint32_t lock; /* spinlock protecting free_slabs and large_bins */
+  uint32_t owner_tid;
+  struct ayana_slab_hdr *free_slabs;
+  struct ayana_alloc_free_node *large_bins[AYANA_ALLOC_LARGE_CLASSES];
+  uint64_t slabs_carved;
+  uint64_t slabs_reused;
+  uint64_t slabs_returned;
+  uint64_t large_carved;
+  uint64_t large_reused;
 };
 
+/* Keep sizeof(struct ayana_arena) unchanged so ayana_thread_slot offsets stay fixed. */
 struct ayana_arena {
   struct ayana_alloc_pool *pool;
-  uint8_t *cur_slab;
+  uint8_t *cur_slab; /* head of intrusive ayana_slab_hdr chain owned by this arena */
   uint32_t cur_off;
   uint32_t cur_cap;
   struct ayana_alloc_free_node *bins[AYANA_ALLOC_CLASSES];
@@ -47,27 +67,23 @@ struct ayana_cache_arena {
   struct ayana_arena arena;
 };
 
-/* Initialise backing pool over a contiguous window region (64 KB aligned). */
-void ayana_alloc_pool_init(struct ayana_alloc_pool *pool, void *base, uint64_t size);
-
-/* Carve `bytes` (rounded up to 16 B) atomically from the pool; NULL if full. */
+void  ayana_alloc_pool_init(struct ayana_alloc_pool *pool, void *base, uint64_t size);
+void  ayana_alloc_pool_post_fork(struct ayana_alloc_pool *pool);
 void *ayana_alloc_pool_carve(struct ayana_alloc_pool *pool, uint64_t bytes);
 
-/* Per-thread arena operations (no lock needed). */
+uint8_t *ayana_alloc_pool_get_slab(struct ayana_alloc_pool *pool);
+void     ayana_alloc_pool_put_slab(struct ayana_alloc_pool *pool, uint8_t *slab);
+
 void  ayana_arena_init(struct ayana_arena *a, struct ayana_alloc_pool *pool);
 void *ayana_arena_alloc(struct ayana_arena *a, size_t size);
 void  ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size);
 void  ayana_arena_reset(struct ayana_arena *a);
 
-/* Process-wide cache arena operations (locked; updates *lock_depth if non-NULL). */
 void  ayana_cache_arena_init(struct ayana_cache_arena *ca, struct ayana_alloc_pool *pool);
 void *ayana_cache_alloc(struct ayana_cache_arena *ca, uint32_t tid,
                         uint32_t *lock_depth, size_t size);
 void  ayana_cache_free(struct ayana_cache_arena *ca, uint32_t tid,
                        uint32_t *lock_depth, void *ptr, size_t size);
-
-/* Called in the child right after fork(): if a vanished thread held the cache
- * lock, drops the cache arena cleanly and resets the lock (decision G15). */
 void  ayana_cache_post_fork(struct ayana_cache_arena *ca, uint32_t child_tid);
 
 #endif /* AYANA_ALLOC_H */

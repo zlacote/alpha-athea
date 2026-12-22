@@ -163,4 +163,70 @@ uint64_t ayana_doorbell_consume(struct ayana_header_page *hdr);
 uint64_t ayana_doorbell_handle(struct ayana_header_page *hdr,
                                ayana_doorbell_work_fn cb, void *ctx);
 
+
+typedef int (*ayana_patch_write_fn)(uint64_t page_addr, uint64_t page_size,
+                                    uint64_t page_off, const void *bytes,
+                                    uint32_t len, void *ctx);
+
+int ayana_patch_restore_range(struct ayana_patch_table *pt,
+                              uint64_t addr, uint64_t len, uint64_t page_size,
+                              ayana_patch_write_fn write_cb, void *ctx);
+
+uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
+                                            uint64_t stub_ret_pc,
+                                            uint64_t page_size,
+                                            ayana_patch_write_fn write_cb,
+                                            void *ctx);
+
+int ayana_patch_fault_rollback(const struct ayana_patch_table *pt,
+                               uint64_t fault_pc, uint64_t sp_in,
+                               uint64_t *out_site_pc, uint64_t *out_sp);
+
+struct ayana_vma_info {
+  uint64_t start;
+  uint64_t end;
+  uint64_t file_off;
+  uint64_t ino;
+  uint64_t file_size;
+  uint64_t ctime_sec;
+  uint32_t dev_maj;
+  uint32_t dev_min;
+  int      is_exec;
+  int      is_write;
+  int      is_file_backed;
+  uint32_t cache_valid;
+};
+
+int ayana_patch_parse_maps_line(const char *line, uint64_t addr,
+                                struct ayana_vma_info *out,
+                                char *out_path, size_t out_path_cap,
+                                int *out_path_truncated);
+int ayana_patch_is_deleted_path(const char *path);
+int ayana_patch_apply_statx_buf(struct ayana_vma_info *vma,
+                                const uint8_t statx_buf[256]);
+
+#define AYANA_CACHE_FILE_MAGIC   0x41594343u /* "AYCC" */
+#define AYANA_CACHE_FILE_VERSION 1u
+
+struct ayana_cache_file_hdr {
+  uint32_t magic;
+  uint32_t version;
+  uint64_t dev;
+  uint64_t ino;
+  uint64_t size;
+  uint64_t ctime_sec;
+  uint32_t site_count;
+  uint32_t pad;
+};
+
+int ayana_patch_validate_cache_hdr(const struct ayana_cache_file_hdr *ch,
+                                   uint64_t dev, uint64_t ino,
+                                   uint64_t file_size, uint64_t ctime_sec);
+int ayana_patch_site_off_to_pc(const struct ayana_vma_info *vma,
+                               uint64_t site_off, uint64_t *out_site_pc);
+
+void ayana_patch_spin_lock(uint32_t *lk);
+void ayana_patch_spin_unlock(uint32_t *lk);
+void ayana_patch_spin_post_fork(uint32_t *lk);
+
 #endif /* AYANA_PATCH_H */

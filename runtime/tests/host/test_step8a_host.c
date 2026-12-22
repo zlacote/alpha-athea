@@ -69,21 +69,25 @@ static long host_mremap_gate(long nr, long a0, long a1, long a2, long a3, long a
   return (r == -1) ? -errno : r;
 }
 
-static int host_patch_restore_range(uint64_t addr, uint64_t len) {
-  if (!g_host_restore_pt || len == 0ULL) return 0;
-  uint64_t pcs[32];
-  uint32_t n = ayana_patch_collect_sites_in_range(g_host_restore_pt, addr, len, pcs, 32u);
-  for (uint32_t i = 0u; i < n; i++) {
-    uint64_t pg = pcs[i] & ~((uint64_t)g_host_restore_ps - 1ULL);
-    if (mprotect((void *)(uintptr_t)pg, (size_t)g_host_restore_ps, PROT_READ | PROT_WRITE) != 0) {
-      return -ENOMEM;
-    }
-    *(uint32_t *)(uintptr_t)pcs[i] = AYANA_AARCH64_SVC0_INSN;
-    if (mprotect((void *)(uintptr_t)pg, (size_t)g_host_restore_ps, PROT_READ | PROT_EXEC) != 0) {
-      return -ENOMEM;
-    }
+static int host_patch_write_cb(uint64_t page_addr, uint64_t page_size,
+                               uint64_t page_off, const void *bytes,
+                               uint32_t len, void *ctx) {
+  (void)ctx;
+  if (mprotect((void *)(uintptr_t)page_addr, (size_t)page_size, PROT_READ | PROT_WRITE) != 0) {
+    return -ENOMEM;
+  }
+  memcpy((uint8_t *)(uintptr_t)page_addr + page_off, bytes, len);
+  if (mprotect((void *)(uintptr_t)page_addr, (size_t)page_size, PROT_READ | PROT_EXEC) != 0) {
+    return -ENOMEM;
   }
   return 0;
+}
+
+static int host_patch_restore_range(uint64_t addr, uint64_t len) {
+  if (!g_host_restore_pt || len == 0ULL) return 0;
+  return ayana_patch_restore_range(g_host_restore_pt, addr, len,
+                                   (uint64_t)g_host_restore_ps,
+                                   host_patch_write_cb, NULL);
 }
 
 int main(void) {
@@ -220,10 +224,61 @@ int main(void) {
     if (geteuid() == 0 && !preserved) break;
     usleep(20000);
   }
-  if (geteuid() != 0) {
-    check("hl_recount: incomplete walk (chmod 0000 dir) never unlinks store entry", conn_ok && preserved);
+  if (geteuid() == 0) {
+    check("hl_recount (root): complete walk cleans genuine orphan entry", conn_ok && !preserved);
+    char tmp_nr[] = "/tmp/ayana-hl-nr-XXXXXX";
+    int nr_preserved = 0;
+    if (mkdtemp(tmp_nr) != NULL) {
+      if (chown(tmp_nr, 65534, 65534) == 0 && chmod(tmp_nr, 0755) == 0) {
+        char nr_ay[256], nr_hl[280], nr_fk[320], nr_unr[280], nr_lk[280], nr_st[280], nr_sk[108];
+        snprintf(nr_ay, sizeof(nr_ay), "%s/.ayana", tmp_nr);
+        snprintf(nr_hl, sizeof(nr_hl), "%s/.ayana/hl", tmp_nr);
+        snprintf(nr_fk, sizeof(nr_fk), "%s/0001_00000001", nr_hl);
+        snprintf(nr_unr, sizeof(nr_unr), "%s/unreadable_dir", tmp_nr);
+        snprintf(nr_lk, sizeof(nr_lk), "%s/keeper.lock", tmp_nr);
+        snprintf(nr_st, sizeof(nr_st), "%s/state", tmp_nr);
+        snprintf(nr_sk, sizeof(nr_sk), "/tmp/ayana-hlnr-%d.sock", (int)getpid());
+        unlink(nr_sk);
+        int ch_ok = (mkdir(nr_ay, 0700) == 0 && chown(nr_ay, 65534, 65534) == 0 &&
+                     mkdir(nr_hl, 0700) == 0 && chown(nr_hl, 65534, 65534) == 0);
+        int fkf = open(nr_fk, O_CREAT | O_RDWR, 0600);
+        if (fkf >= 0) {
+          ssize_t w = write(fkf, "keep", 4);
+          close(fkf);
+          if (w != 4 || chown(nr_fk, 65534, 65534) != 0) ch_ok = 0;
+        } else { ch_ok = 0; }
+        if (mkdir(nr_unr, 0000) != 0 || chown(nr_unr, 65534, 65534) != 0) ch_ok = 0;
+        (void)ch_ok;
+        pid_t k_nr = fork();
+        if (k_nr == 0) {
+          if (setgid(65534) != 0 || setuid(65534) != 0) _exit(126);
+          execl("./build/bin/ayana-keeper", "ayana-keeper",
+                "--lock", nr_lk, "--state", nr_st, "--sock", nr_sk,
+                "--root", tmp_nr, "--container-id", "10", (char *)NULL);
+          _exit(127);
+        }
+        struct ayana_keeper_conn knr_c;
+        ayana_keeper_conn_init(&knr_c);
+        int nr_conn = 0;
+        for (int w = 0; w < 60; w++) {
+          if (ayana_keeper_conn_connect(&knr_c, nr_sk, (uint32_t)strlen(nr_sk), host_gate, &knrs) == 0) {
+            nr_conn = 1; break;
+          }
+          usleep(20000);
+        }
+        usleep(120000);
+        struct stat st_nr;
+        nr_preserved = (nr_conn && lstat(nr_fk, &st_nr) == 0);
+        ayana_keeper_conn_close(&knr_c, host_gate, __NR_close);
+        if (k_nr > 0) { kill(k_nr, SIGTERM); waitpid(k_nr, NULL, 0); }
+        chmod(nr_unr, 0700); rmdir(nr_unr); unlink(nr_fk); rmdir(nr_hl); rmdir(nr_ay);
+        unlink(nr_sk); unlink(nr_lk); unlink(nr_st); rmdir(tmp_nr);
+      }
+    }
+    check("hl_recount (chmod 0000): incomplete walk never unlinks store entry", nr_preserved);
   } else {
-    check("hl_recount: complete walk (root) cleans genuine orphan entry", conn_ok && !preserved);
+    check("hl_recount (chmod 0000): incomplete walk never unlinks store entry", conn_ok && preserved);
+    printf("  hl_recount (root): SKIP (geteuid != 0; complete-walk orphan cleanup requires root)\n");
   }
 
   struct ayana_keeper_req req;

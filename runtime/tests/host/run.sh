@@ -81,4 +81,7 @@ $TO ./build/bin/test_step8a_host
 
 "$CC" $CFLAGS_HOST tests/host/test_round_a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_round_a_host
 $TO ./build/bin/test_round_a_host
+
+"$CC" $CFLAGS_HOST tests/host/test_round_b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_round_b_host
+$TO ./build/bin/test_round_b_host
 $TO ./build/bin/ayana-census >/dev/null && echo "  ayana_census: OK"

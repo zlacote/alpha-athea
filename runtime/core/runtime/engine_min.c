@@ -555,6 +555,7 @@ void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw) {
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
   if (!t || !t->engine_ctx) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  ayana_alloc_pool_post_fork(ctx->pool);
   ayana_cache_post_fork(&ctx->cache, child_tid);
   __atomic_store_n(&ctx->brk.lock, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&ctx->sig_table.lock, 0u, __ATOMIC_RELEASE);

@@ -1,11 +1,23 @@
 /*
- * Freestanding engine allocator (section 5, decision G15).
- *
- * Uses segregated power-of-two size classes (32 B .. 4096 B) backed by
- * 64 KB slabs carved atomically from the runtime window's arena region.
+ * Freestanding engine allocator with 64 KB slab reclamation and segregated
+ * large-block reuse (section 5, decision G15, Unit 6).
  */
 #include "ayana/alloc.h"
 #include "ayana/util.h"
+
+static inline void pool_lock(struct ayana_alloc_pool *p) {
+  while (__atomic_exchange_n(&p->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+static inline void pool_unlock(struct ayana_alloc_pool *p) {
+  __atomic_store_n(&p->lock, 0u, __ATOMIC_RELEASE);
+}
 
 static inline uint32_t size_to_class(size_t size, size_t *out_block) {
   size_t blk = 1u << AYANA_ALLOC_MIN_SHIFT;
@@ -20,11 +32,38 @@ static inline uint32_t size_to_class(size_t size, size_t *out_block) {
   return AYANA_ALLOC_CLASSES;
 }
 
+static inline uint32_t size_to_large_class(size_t size, size_t *out_block) {
+  size_t blk = 1u << AYANA_ALLOC_LARGE_SHIFT;
+  for (uint32_t c = 0; c < AYANA_ALLOC_LARGE_CLASSES; c++) {
+    if (size <= blk) {
+      if (out_block) *out_block = blk;
+      return c;
+    }
+    blk <<= 1;
+  }
+  if (out_block) *out_block = 0u;
+  return AYANA_ALLOC_LARGE_CLASSES;
+}
+
 void ayana_alloc_pool_init(struct ayana_alloc_pool *pool, void *base, uint64_t size) {
   if (!pool) return;
+  ayana_memset(pool, 0, sizeof(*pool));
   pool->base = (uint8_t *)base;
   pool->size = size;
   __atomic_store_n(&pool->bump, 0ULL, __ATOMIC_RELEASE);
+}
+
+void ayana_alloc_pool_post_fork(struct ayana_alloc_pool *pool) {
+  if (!pool) return;
+  uint32_t held = __atomic_load_n(&pool->lock, __ATOMIC_RELAXED);
+  if (held != 0u) {
+    pool->free_slabs = NULL;
+    for (uint32_t i = 0; i < AYANA_ALLOC_LARGE_CLASSES; i++) {
+      pool->large_bins[i] = NULL;
+    }
+  }
+  __atomic_store_n(&pool->owner_tid, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&pool->lock, 0u, __ATOMIC_RELEASE);
 }
 
 void *ayana_alloc_pool_carve(struct ayana_alloc_pool *pool, uint64_t bytes) {
@@ -42,6 +81,77 @@ void *ayana_alloc_pool_carve(struct ayana_alloc_pool *pool, uint64_t bytes) {
   }
 }
 
+uint8_t *ayana_alloc_pool_get_slab(struct ayana_alloc_pool *pool) {
+  if (!pool) return NULL;
+  pool_lock(pool);
+  struct ayana_slab_hdr *sh = pool->free_slabs;
+  if (sh) {
+    pool->free_slabs = sh->next;
+    pool->slabs_reused++;
+    pool_unlock(pool);
+    sh->next = NULL;
+    return (uint8_t *)sh;
+  }
+  pool_unlock(pool);
+  uint8_t *slab = (uint8_t *)ayana_alloc_pool_carve(pool, AYANA_ALLOC_SLAB_SIZE);
+  if (slab) {
+    __atomic_fetch_add(&pool->slabs_carved, 1ULL, __ATOMIC_RELAXED);
+  }
+  return slab;
+}
+
+void ayana_alloc_pool_put_slab(struct ayana_alloc_pool *pool, uint8_t *slab) {
+  if (!pool || !slab) return;
+  struct ayana_slab_hdr *sh = (struct ayana_slab_hdr *)slab;
+  pool_lock(pool);
+  sh->next = pool->free_slabs;
+  pool->free_slabs = sh;
+  pool->slabs_returned++;
+  pool_unlock(pool);
+}
+
+static void *pool_alloc_large(struct ayana_alloc_pool *pool, size_t size, size_t *out_blk) {
+  size_t blk = 0u;
+  uint32_t lcls = size_to_large_class(size, &blk);
+  if (lcls < AYANA_ALLOC_LARGE_CLASSES) {
+    pool_lock(pool);
+    struct ayana_alloc_free_node *n = pool->large_bins[lcls];
+    if (n) {
+      pool->large_bins[lcls] = n->next;
+      pool->large_reused++;
+      pool_unlock(pool);
+      if (out_blk) *out_blk = blk;
+      return (void *)n;
+    }
+    pool_unlock(pool);
+    void *p = ayana_alloc_pool_carve(pool, (uint64_t)blk);
+    if (p) {
+      __atomic_fetch_add(&pool->large_carved, 1ULL, __ATOMIC_RELAXED);
+      if (out_blk) *out_blk = blk;
+    }
+    return p;
+  }
+  uint64_t aligned = ayana_align_up((uint64_t)size, 16ULL);
+  void *p = ayana_alloc_pool_carve(pool, aligned);
+  if (p && out_blk) *out_blk = (size_t)aligned;
+  return p;
+}
+
+static void pool_free_large(struct ayana_alloc_pool *pool, void *ptr, size_t size, size_t *out_blk) {
+  size_t blk = 0u;
+  uint32_t lcls = size_to_large_class(size, &blk);
+  if (lcls < AYANA_ALLOC_LARGE_CLASSES) {
+    struct ayana_alloc_free_node *n = (struct ayana_alloc_free_node *)ptr;
+    pool_lock(pool);
+    n->next = pool->large_bins[lcls];
+    pool->large_bins[lcls] = n;
+    pool_unlock(pool);
+    if (out_blk) *out_blk = blk;
+    return;
+  }
+  if (out_blk) *out_blk = (size_t)ayana_align_up((uint64_t)size, 16ULL);
+}
+
 void ayana_arena_init(struct ayana_arena *a, struct ayana_alloc_pool *pool) {
   if (!a) return;
   a->pool = pool;
@@ -54,7 +164,7 @@ void ayana_arena_init(struct ayana_arena *a, struct ayana_alloc_pool *pool) {
 
 void *ayana_arena_alloc(struct ayana_arena *a, size_t size) {
   if (!a || !a->pool || size == 0u) return NULL;
-  size_t blk = 0;
+  size_t blk = 0u;
   uint32_t cls = size_to_class(size, &blk);
   if (cls < AYANA_ALLOC_CLASSES) {
     if (a->bins[cls]) {
@@ -64,10 +174,13 @@ void *ayana_arena_alloc(struct ayana_arena *a, size_t size) {
       return (void *)n;
     }
     if (!a->cur_slab || a->cur_off + blk > a->cur_cap) {
-      uint8_t *slab = (uint8_t *)ayana_alloc_pool_carve(a->pool, AYANA_ALLOC_SLAB_SIZE);
+      uint8_t *slab = ayana_alloc_pool_get_slab(a->pool);
       if (!slab) return NULL;
+      struct ayana_slab_hdr *sh = (struct ayana_slab_hdr *)slab;
+      sh->next = (struct ayana_slab_hdr *)a->cur_slab;
+      sh->pad = 0ULL;
       a->cur_slab = slab;
-      a->cur_off = 0u;
+      a->cur_off = (uint32_t)sizeof(struct ayana_slab_hdr);
       a->cur_cap = AYANA_ALLOC_SLAB_SIZE;
     }
     void *p = a->cur_slab + a->cur_off;
@@ -75,15 +188,15 @@ void *ayana_arena_alloc(struct ayana_arena *a, size_t size) {
     a->bytes_live += blk;
     return p;
   }
-  /* Large allocation (> 4096 B): carve directly from pool. */
-  void *p = ayana_alloc_pool_carve(a->pool, (uint64_t)size);
-  if (p) a->bytes_live += ayana_align_up((uint64_t)size, 16ULL);
+  size_t lblk = 0u;
+  void *p = pool_alloc_large(a->pool, size, &lblk);
+  if (p) a->bytes_live += lblk;
   return p;
 }
 
 void ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size) {
   if (!a || !ptr || size == 0u) return;
-  size_t blk = 0;
+  size_t blk = 0u;
   uint32_t cls = size_to_class(size, &blk);
   if (cls < AYANA_ALLOC_CLASSES) {
     struct ayana_alloc_free_node *n = (struct ayana_alloc_free_node *)ptr;
@@ -91,18 +204,31 @@ void ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size) {
     a->bins[cls] = n;
     if (a->bytes_live >= blk) a->bytes_live -= blk;
   } else {
-    uint64_t aligned = ayana_align_up((uint64_t)size, 16ULL);
-    if (a->bytes_live >= aligned) a->bytes_live -= aligned;
+    size_t lblk = 0u;
+    if (a->pool) {
+      pool_free_large(a->pool, ptr, size, &lblk);
+    } else {
+      lblk = (size_t)ayana_align_up((uint64_t)size, 16ULL);
+    }
+    if (a->bytes_live >= lblk) a->bytes_live -= lblk;
   }
 }
 
 void ayana_arena_reset(struct ayana_arena *a) {
   if (!a) return;
+  struct ayana_slab_hdr *sh = (struct ayana_slab_hdr *)a->cur_slab;
   a->cur_slab = NULL;
   a->cur_off = 0u;
   a->cur_cap = 0u;
   for (uint32_t i = 0; i < AYANA_ALLOC_CLASSES; i++) a->bins[i] = NULL;
   a->bytes_live = 0u;
+  if (a->pool) {
+    while (sh) {
+      struct ayana_slab_hdr *nxt = sh->next;
+      ayana_alloc_pool_put_slab(a->pool, (uint8_t *)sh);
+      sh = nxt;
+    }
+  }
 }
 
 static inline void cache_lock(struct ayana_cache_arena *ca, uint32_t tid, uint32_t *lock_depth) {
@@ -153,8 +279,6 @@ void ayana_cache_post_fork(struct ayana_cache_arena *ca, uint32_t child_tid) {
   uint32_t held = __atomic_load_n(&ca->lock, __ATOMIC_RELAXED);
   uint32_t owner = __atomic_load_n(&ca->owner_tid, __ATOMIC_RELAXED);
   if (held != 0u && owner != child_tid) {
-    /* A vanished thread held the cache lock during fork(); drop the cache
-     * arena as a whole (it holds only rebuildable caches, decision G15). */
     ayana_arena_reset(&ca->arena);
     ca->dropped_count++;
   }

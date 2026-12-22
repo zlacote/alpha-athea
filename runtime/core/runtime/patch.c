@@ -514,3 +514,225 @@ uint64_t ayana_doorbell_handle(struct ayana_header_page *hdr,
   }
   return work;
 }
+
+void ayana_patch_spin_lock(uint32_t *lk) {
+  if (!lk) return;
+  while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+void ayana_patch_spin_unlock(uint32_t *lk) {
+  if (!lk) return;
+  __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+void ayana_patch_spin_post_fork(uint32_t *lk) {
+  if (!lk) return;
+  __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+int ayana_patch_restore_range(struct ayana_patch_table *pt,
+                              uint64_t addr, uint64_t len, uint64_t page_size,
+                              ayana_patch_write_fn write_cb, void *ctx) {
+  if (!pt || !write_cb) return -12;
+  if (len == 0ULL) return 0;
+  uint64_t lo = ayana_strip_tag(addr);
+  uint64_t hi = lo + len;
+  if (hi < lo) hi = ~0ULL;
+  uint64_t ps = page_size ? page_size : 4096ULL;
+  uint32_t svc_word = AYANA_AARCH64_SVC0_INSN;
+  uint64_t pcs[16];
+
+  for (;;) {
+    uint32_t n = ayana_patch_collect_sites_in_range(pt, lo, hi - lo, pcs, 16u);
+    if (n == 0u) break;
+    for (uint32_t i = 0u; i < n; i++) {
+      uint64_t spc = pcs[i];
+      uint64_t cpage = spc & ~(ps - 1ULL);
+      if (write_cb(cpage, ps, spc - cpage, &svc_word, 4u, ctx) != 0) {
+        return -12;
+      }
+      ayana_patch_untrack_range(pt, spc, 4ULL);
+    }
+    if (n < 16u) break;
+  }
+  ayana_patch_untrack_range(pt, lo, hi - lo);
+  return 0;
+}
+
+uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
+                                            uint64_t stub_ret_pc,
+                                            uint64_t page_size,
+                                            ayana_patch_write_fn write_cb,
+                                            void *ctx) {
+  if (!pt || !write_cb || stub_ret_pc < 4ULL) return 0ULL;
+  uint64_t retry_site = 0ULL;
+  if (!ayana_patch_stub_to_site(pt, stub_ret_pc - 4ULL, &retry_site, NULL)) {
+    return 0ULL;
+  }
+  uint64_t ps = page_size ? page_size : 4096ULL;
+  uint32_t svc_word = AYANA_AARCH64_SVC0_INSN;
+  uint64_t code_page = retry_site & ~(ps - 1ULL);
+  int urc = write_cb(code_page, ps, retry_site - code_page, &svc_word, 4u, ctx);
+  ayana_patch_mark_unpatchable(pt, retry_site);
+  if (urc != 0) return 0ULL;
+
+  uint64_t retry_pc = 0ULL;
+  uint32_t retry_insns[AYANA_PATCH_STUB_INSNS];
+  if (ayana_patch_alloc_retry_tail(pt, retry_site, &retry_pc, retry_insns) != 0) {
+    return 0ULL;
+  }
+  uint64_t rpage = retry_pc & ~(ps - 1ULL);
+  int rrc = write_cb(rpage, ps, retry_pc - rpage, retry_insns, AYANA_PATCH_STUB_BYTES, ctx);
+  if (rrc != 0) {
+    ayana_patch_rollback_last_slot(pt, retry_pc);
+    return 0ULL;
+  }
+  return retry_pc;
+}
+
+int ayana_patch_fault_rollback(const struct ayana_patch_table *pt,
+                               uint64_t fault_pc, uint64_t sp_in,
+                               uint64_t *out_site_pc, uint64_t *out_sp) {
+  if (!pt) return 0;
+  uint64_t fault_site = 0ULL;
+  int fault_retired = 0;
+  if (!ayana_patch_stub_to_site(pt, fault_pc, &fault_site, &fault_retired)) {
+    return 0;
+  }
+  uint64_t stub_off = ayana_strip_tag(fault_pc) & (AYANA_PATCH_STUB_BYTES - 1ULL);
+  if (stub_off >= 0x0cULL) return 0;
+  if (out_site_pc) *out_site_pc = fault_site;
+  if (out_sp) *out_sp = (stub_off >= 4ULL) ? (sp_in + AYANA_PATCH_STUB_FRAME_SZ) : sp_in;
+  return 1;
+}
+
+static const char *patch_parse_hex_u64(const char *p, uint64_t *out) {
+  uint64_t v = 0ULL;
+  int any = 0;
+  while (*p) {
+    uint64_t d;
+    if (*p >= '0' && *p <= '9') d = (uint64_t)(*p - '0');
+    else if (*p >= 'a' && *p <= 'f') d = (uint64_t)(*p - 'a' + 10);
+    else if (*p >= 'A' && *p <= 'F') d = (uint64_t)(*p - 'A' + 10);
+    else break;
+    v = (v << 4) | d;
+    p++;
+    any = 1;
+  }
+  if (!any) return NULL;
+  *out = v;
+  return p;
+}
+
+static const char *patch_parse_dec_u64(const char *p, uint64_t *out) {
+  uint64_t v = 0ULL;
+  int any = 0;
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10ULL + (uint64_t)(*p - '0');
+    p++;
+    any = 1;
+  }
+  if (!any) return NULL;
+  *out = v;
+  return p;
+}
+
+int ayana_patch_parse_maps_line(const char *line, uint64_t addr,
+                                struct ayana_vma_info *out,
+                                char *out_path, size_t out_path_cap,
+                                int *out_path_truncated) {
+  if (out_path_truncated) *out_path_truncated = 0;
+  if (!line || !out) return 0;
+  uint64_t lo = 0ULL, hi = 0ULL, foff = 0ULL, dmaj = 0ULL, dmin = 0ULL, ino = 0ULL;
+  const char *q = patch_parse_hex_u64(line, &lo);
+  if (!q || *q != '-') return 0;
+  q = patch_parse_hex_u64(q + 1, &hi);
+  if (!q || *q != ' ' || addr < lo || addr >= hi) return 0;
+  q++;
+  int is_w = (q[0] && q[1] == 'w') ? 1 : 0;
+  int is_x = (q[0] && q[1] && q[2] == 'x') ? 1 : 0;
+  while (*q && *q != ' ') q++;
+  if (*q == ' ') q = patch_parse_hex_u64(q + 1, &foff);
+  if (q && *q == ' ') q = patch_parse_hex_u64(q + 1, &dmaj);
+  if (q && *q == ':') q = patch_parse_hex_u64(q + 1, &dmin);
+  if (q && *q == ' ') q = patch_parse_dec_u64(q + 1, &ino);
+  while (q && *q == ' ') q++;
+  int is_file = (ino != 0ULL && q && q[0] == '/') ? 1 : 0;
+  out->start = lo;
+  out->end = hi;
+  out->file_off = foff;
+  out->ino = ino;
+  out->file_size = 0ULL;
+  out->ctime_sec = 0ULL;
+  out->dev_maj = (uint32_t)dmaj;
+  out->dev_min = (uint32_t)dmin;
+  out->is_exec = is_x;
+  out->is_write = is_w;
+  out->is_file_backed = is_file;
+  out->cache_valid = 0u;
+  if (out_path && out_path_cap > 0u) {
+    out_path[0] = '\0';
+    if (is_file) {
+      size_t plen = ayana_strnlen(q, out_path_cap);
+      if (plen >= out_path_cap) {
+        if (out_path_truncated) *out_path_truncated = 1;
+      } else {
+        ayana_memcpy(out_path, q, plen);
+        out_path[plen] = '\0';
+      }
+    }
+  }
+  return 1;
+}
+
+int ayana_patch_is_deleted_path(const char *path) {
+  if (!path) return 0;
+  size_t plen = ayana_strlen(path);
+  return (plen >= 10u && ayana_strcmp(path + plen - 10u, " (deleted)") == 0) ? 1 : 0;
+}
+
+int ayana_patch_apply_statx_buf(struct ayana_vma_info *vma,
+                                const uint8_t statx_buf[256]) {
+  if (!vma || !statx_buf) return 0;
+  uint64_t stx_ino = 0ULL, stx_sz = 0ULL;
+  int64_t stx_ct = 0LL;
+  ayana_memcpy(&stx_ino, statx_buf + 32u, 8u);
+  ayana_memcpy(&stx_sz,  statx_buf + 40u, 8u);
+  ayana_memcpy(&stx_ct,  statx_buf + 96u, 8u);
+  if (stx_ino == vma->ino && stx_sz > 0ULL) {
+    vma->file_size = stx_sz;
+    vma->ctime_sec = (uint64_t)stx_ct;
+    vma->cache_valid = 1u;
+    return 1;
+  }
+  vma->cache_valid = 0u;
+  return 0;
+}
+
+int ayana_patch_validate_cache_hdr(const struct ayana_cache_file_hdr *ch,
+                                   uint64_t dev, uint64_t ino,
+                                   uint64_t file_size, uint64_t ctime_sec) {
+  if (!ch) return 0;
+  if (ch->magic != AYANA_CACHE_FILE_MAGIC || ch->version != AYANA_CACHE_FILE_VERSION) return 0;
+  if (ch->dev != dev || ch->ino != ino ||
+      ch->size != file_size || ch->ctime_sec != ctime_sec) return 0;
+  if (ch->site_count == 0u) return 0;
+  return 1;
+}
+
+int ayana_patch_site_off_to_pc(const struct ayana_vma_info *vma,
+                               uint64_t site_off, uint64_t *out_site_pc) {
+  if (!vma || vma->end <= vma->start) return 0;
+  if (site_off < vma->file_off || (site_off & 3ULL) != 0ULL) return 0;
+  uint64_t vlen = vma->end - vma->start;
+  uint64_t delta = site_off - vma->file_off;
+  if (delta + 4ULL < delta || delta + 4ULL > vlen) return 0;
+  if (out_site_pc) *out_site_pc = vma->start + delta;
+  return 1;
+}
