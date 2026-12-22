@@ -170,7 +170,7 @@ jobs:
       - name: Install aarch64 cross-toolchain and qemu-user-static
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
 
       - name: Generate syscall headers
         run: python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
@@ -185,7 +185,8 @@ jobs:
           done
           aarch64-linux-gnu-gcc -DAYANA_TEST_NO_START -c runtime/core/runtime/start_aarch64.S -o runtime/build/obj-qemu/start_aarch64.o
           aarch64-linux-gnu-gcc -std=c11 -O2 -static -Wall -Wextra -Werror             -Iruntime/core/include -Iruntime/build/gen             runtime/tests/host/test_aarch64_trampoline.c             runtime/build/obj-qemu/start_aarch64.o             runtime/build/obj-qemu/patch.o             runtime/build/obj-qemu/stacks.o             runtime/build/obj-qemu/alloc.o             runtime/build/obj-qemu/signals.o             runtime/build/obj-qemu/keeper_ipc.o             runtime/build/obj-qemu/util.o             -o runtime/build/bin-qemu/test_aarch64_trampoline
-          qemu-aarch64-static runtime/build/bin-qemu/test_aarch64_trampoline
+          QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          "$QEMU" runtime/build/bin-qemu/test_aarch64_trampoline
 
   release:
     name: release
