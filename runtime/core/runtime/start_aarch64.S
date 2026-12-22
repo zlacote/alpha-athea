@@ -88,12 +88,14 @@ ayana_gate_end:
 
 .text
 .balign 16
+#ifndef AYANA_TEST_NO_START
 .globl _start
 .type _start, %function
 _start:
   mov x0, sp
   bl ayana_rt_main
   brk #0
+#endif
 
 /* Guarded user memory copy leaf functions (touch no stack). */
 .balign 16

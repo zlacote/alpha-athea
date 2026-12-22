@@ -1,8 +1,10 @@
 # Ayana - Execution Model (v7)
 
-Status: design complete, foundation verified on device, implementation not
-started (the code in `launcher/` and `probe/` is a prototype and a test
-harness, not the product). This document supersedes the v1 "Full Execution
+Status: design complete; Milestones 1-3 (freestanding arm64 runtime, keeper,
+Android app bridge, live learned patching, and Step 8c persistent code cache)
+plus Rounds A-C hardening are implemented and verified in CI and on device
+(minSdk 31, Android 12+); Milestone 4 layers (Steps 9-13) remain on the
+roadmap. This document supersedes the v1 "Full Execution
 Model". It is the single source of truth for how Ayana runs Linux programs.
 The reasons behind every decision, and the alternatives that were
 considered and rejected, are in `decisions.md`; read it before proposing a
@@ -13,9 +15,12 @@ not a list of postponed decisions: no part is a temporary stand-in that a
 later part replaces, and every interface a later part needs exists from the
 start.
 
-Reference device for all measurements: Samsung SM-S911B (Galaxy S23),
+Reference device for initial probe measurements: Samsung SM-S911B (Galaxy S23),
 Android 17 (SDK 37), kernel 5.15, page size 4 KB, app targetSdk 35
-(SELinux domain `untrusted_app_34`).
+(SELinux domain `untrusted_app_34`). Note: the app now builds with targetSdk 37
+and minSdk 31; W^X (`mprotect` RW->RX / `mremap`) and native-library `exec`
+measurements recorded at targetSdk 35 require a dedicated re-measurement pass
+at targetSdk 37 on device.
 
 --------------------------------------------------------------------------
 ## 0. What Ayana is
@@ -128,7 +133,7 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 - **Engine processes**: each runs a foreground service and is the parent
   and child subreaper of the container processes it starts. Android
   processes of an app must be declared in its manifest in advance, so the
-  engines are a fixed pool of declared slots (32; an unused slot costs
+  engines are a fixed pool of declared slots (8, `:engine0`..`:engine7` in `AndroidManifest.xml`; an unused slot costs
   nothing); a session beyond the pool shares the least loaded engine.
   Device probe K runs eight at once. Engine processes
   are kept lean (no UI, no libraries beyond the service), so their real
@@ -2210,8 +2215,18 @@ has (dispatch entries, the keeper, the shared state).
    observation surfaces (8), unix socket names and long paths.
 
 **Milestone 3: speed.**
-8. Patched syscall sites (4.8): learned patching, the code cache, stub
-   blocks and their retirement, the doorbell.
+8. Patched syscall sites (4.8):
+   - **8a:** stub blocks, retirement on `mmap`/`mremap`/`mprotect`, doorbell
+     mechanism, RO-alias dispatch table, and `hl_recount` safety.
+   - **8b:** live learned patching of eligible `svc #0` sites via strict W^X
+     page replacement (`mremap(MREMAP_FIXED)`), `-mgeneral-regs-only` 192 B
+     trampoline, and 5-instruction retry tail for shared `syscall()` sites.
+   - **8c:** persistent per-binary learned-site cache in
+     `<root>/.ayana/cache/<dev>_<ino>_<size>_<ctime>.sites` (validated via
+     `statx(2)` against inode/size/ctime and rejecting ` (deleted)` mappings,
+     read under a dedicated `cache_io_lock` outside `patch_lock`, and batch
+     pre-patched on first VMA touch), plus `svc #0` restoration before guest
+     `mremap`/`mprotect`.
 
 **Milestone 4: the layers.**
 9. 32-bit (arm) build.
@@ -2220,3 +2235,23 @@ has (dispatch entries, the keeper, the shared state).
 12. cgroup v2, the network helper for nested namespaces, overlay, image
     and FUSE owners; systemd as init.
 13. Display, GPU forwarding and Mesa, audio, desktop integration.
+
+### Open namespace limitations (tracked to roadmap)
+
+By explicit user decision, the following namespace operations remain open
+limitations until their corresponding roadmap steps are implemented (no runtime
+code changes are made before those steps):
+
+1. `unshare(2)` with `CLONE_NEWNS`, `CLONE_NEWNET`, or `CLONE_NEWIPC` returns
+   `0` without creating isolated mount, network, or IPC namespaces (only
+   `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWTIME`, and `CLONE_NEWPID` update
+   virtual namespace IDs). Closed by **Step 3** (virtual mount namespaces §3.1
+   and keeper IPC namespaces §3.6) and **Step 12** (nested network namespaces
+   §3.5).
+2. `CLONE_NEW*` namespace flags passed to `clone(2)` are forwarded to the host
+   kernel without creating virtual Ayana namespaces. Closed by **Step 3**
+   (mount/IPC namespaces) and **Step 12** (nested network and cgroup v2
+   namespaces).
+3. `setns(2)` (aarch64 syscall `268`) is not handled by the engine and falls
+   through to the host kernel. Closed by **Step 3** (joining virtual namespace
+   objects) and **Step 12** (nested network and cgroup namespaces).

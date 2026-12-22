@@ -15,7 +15,7 @@ mkdir -p "$OUT" runtime/build/gen runtime/build/obj-arm64
 
 CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
 NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
-TGT="--target=aarch64-linux-android29"
+TGT="--target=aarch64-linux-android31"
 PAGE="-Wl,-z,max-page-size=16384"
 
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen

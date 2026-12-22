@@ -61,6 +61,27 @@ jobs:
           set -o pipefail
           bash runtime/build_android.sh 2>&1 | tee -a build_out/build.log
 
+      - name: Verify 16 KB page alignment of arm64 runtime binaries
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          bins = [
+              "app/src/main/jniLibs/arm64-v8a/libayanart.so",
+              "app/src/main/jniLibs/arm64-v8a/libayanakeeper.so",
+              "app/src/main/jniLibs/arm64-v8a/libayanacensus.so",
+          ]
+          for b in bins:
+              out = subprocess.check_output(["readelf", "-W", "-l", b], text=True)
+              loads = [ln.split() for ln in out.splitlines() if ln.strip().startswith("LOAD")]
+              if not loads:
+                  sys.exit(f"ERROR: no LOAD segments in {b}")
+              for parts in loads:
+                  align = int(parts[-1], 0)
+                  if align < 0x4000:
+                      sys.exit(f"ERROR: {b} LOAD segment has p_align={parts[-1]} (< 0x4000)")
+              print(f"OK: {b} ({len(loads)} LOAD segments, all p_align >= 0x4000)")
+          PY
+
       - name: Export Debian 13 (trixie-slim) arm64 rootfs
         run: |
           docker pull --platform linux/arm64 debian:trixie-slim
@@ -139,10 +160,37 @@ jobs:
           path: app/build/test-results/testDebugUnitTest
           if-no-files-found: ignore
 
+  aarch64-qemu:
+    name: aarch64-qemu-trampoline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install aarch64 cross-toolchain and qemu-user-static
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+
+      - name: Generate syscall headers
+        run: python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
+
+      - name: Build and run aarch64 trampoline and retry-tail tests under qemu-user
+        run: |
+          set -euo pipefail
+          mkdir -p runtime/build/obj-qemu runtime/build/bin-qemu
+          CFLAGS_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
+          for mod in util alloc stacks signals keeper_ipc patch; do
+            aarch64-linux-gnu-gcc $CFLAGS_FS -c "runtime/core/runtime/${mod}.c" -o "runtime/build/obj-qemu/${mod}.o"
+          done
+          aarch64-linux-gnu-gcc -DAYANA_TEST_NO_START -c runtime/core/runtime/start_aarch64.S -o runtime/build/obj-qemu/start_aarch64.o
+          aarch64-linux-gnu-gcc -std=c11 -O2 -static -Wall -Wextra -Werror             -Iruntime/core/include -Iruntime/build/gen             runtime/tests/host/test_aarch64_trampoline.c             runtime/build/obj-qemu/start_aarch64.o             runtime/build/obj-qemu/patch.o             runtime/build/obj-qemu/stacks.o             runtime/build/obj-qemu/alloc.o             runtime/build/obj-qemu/signals.o             runtime/build/obj-qemu/keeper_ipc.o             runtime/build/obj-qemu/util.o             -o runtime/build/bin-qemu/test_aarch64_trampoline
+          qemu-aarch64-static runtime/build/bin-qemu/test_aarch64_trampoline
+
   release:
     name: release
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, aarch64-qemu]
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     permissions:
       contents: write

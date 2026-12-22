@@ -1033,8 +1033,8 @@ as its tab [2.2].** Jobs started with `&`, `nohup`, `tmux` outlive their
 terminal on Linux. Seventh outside review.
 
 **E3. Engine grouping is a user setting: one per session (default) or
-shared (with a warning) [2.2]; engines are a fixed pool of 32 declared
-slots.** The author asked for a choice. The default was first "shared", on
+shared (with a warning) [2.2]; engines are a fixed pool of 8 declared
+slots (`:engine0`..`:engine7`).** The author asked for a choice. The default was first "shared", on
 a guess of 10-20 MB per engine; the measurement gave ~3 MB private (~4 MB
 proportional), so separate engines cost almost nothing and became the
 default. Engines are kept lean (no UI, no extra libraries). Android
@@ -1302,8 +1302,15 @@ The author asked whether to target only the newest Android and leave older
 versions to the community; that would gain nothing in the core and leave
 most phones (and potential contributors) unable to run Ayana at all; the
 Android-version differences live in a few lines of the bridge.
-*Rejected:* fallback code for old kernels - a second implementation of the
-core; Android 17 only - no architectural gain.
+*Clarification:* Ayana requires `minSdk = 31` (Android 12+, kernel 5.10+) and
+does not maintain a second core implementation for pre-5.10 kernels (e.g.
+pre-4.17 `brk` fallback without `MAP_FIXED_NOREPLACE` is removed). Inside
+`mount.c`, `openat2(RESOLVE_IN_ROOT)` remains the fast path for the root
+directory mount, with a structured fallback to user-space normalized path
+resolution only when runtime mounts are active, a fixed-mount tripwire returns
+`EACCES`, cross-mount `EXDEV` occurs, or a legacy symlink carries a host prefix.
+*Rejected:* a second core implementation for old kernels; Android 17 only - no
+architectural gain.
 
 **G5. Platform census on first start and when the build fingerprint
 changes [7].** The blocked-syscall list, address layout and GPU path differ

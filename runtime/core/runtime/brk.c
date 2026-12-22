@@ -76,10 +76,6 @@ uint64_t ayana_brk_set(struct ayana_brk_state *b,
                   (long)(AYANA_MAP_PRIVATE | AYANA_MAP_ANONYMOUS | AYANA_MAP_FIXED_NOREPLACE),
                   -1L, 0L);
     if ((uint64_t)r != b->mapped_end) {
-      /* On older kernels without MAP_FIXED_NOREPLACE, kernel may map elsewhere. */
-      if (r >= 0 || r < -4095L) {
-        gate(nr_munmap, r, (long)grow, 0, 0, 0, 0);
-      }
       brk_unlock(b);
       return cur;
     }

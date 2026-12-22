@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.Exec
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -17,10 +19,10 @@ android {
 
     defaultConfig {
         applicationId = "iatheiya.ayana"
-        minSdk = 29
+        minSdk = 31
         targetSdk = 37
-        versionCode = 24
-        versionName = "1.0.13"
+        versionCode = 25
+        versionName = "1.0.14"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -106,4 +108,36 @@ dependencies {
     testImplementation(libs.junit.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.arch.core.testing)
+}
+
+// Self-contained local APK build: compile the arm64 native container runtime
+// binaries via runtime/build_android.sh before packaging jniLibs.
+val ndkDirProvider = androidComponents.sdkComponents.ndkDirectory
+val buildNativeRuntime = tasks.register<Exec>("buildNativeRuntime") {
+    group = "build"
+    description = "Build arm64 container runtime binaries (libayanart.so, libayanakeeper.so, libayanacensus.so)."
+    workingDir = rootProject.projectDir
+    commandLine("bash", "runtime/build_android.sh")
+    inputs.dir(rootProject.file("runtime/core"))
+    inputs.dir(rootProject.file("runtime/keeper"))
+    inputs.dir(rootProject.file("runtime/census"))
+    inputs.dir(rootProject.file("runtime/tools"))
+    inputs.file(rootProject.file("runtime/build_android.sh"))
+    outputs.files(
+        file("src/main/jniLibs/arm64-v8a/libayanart.so"),
+        file("src/main/jniLibs/arm64-v8a/libayanakeeper.so"),
+        file("src/main/jniLibs/arm64-v8a/libayanacensus.so"),
+    )
+    doFirst {
+        val ndkDir = ndkDirProvider.orNull?.asFile
+        if (ndkDir != null && ndkDir.isDirectory) {
+            environment("NDK_HOME", ndkDir.absolutePath)
+        }
+    }
+}
+
+tasks.matching {
+    it.name == "mergeDebugJniLibFolders" || it.name == "mergeReleaseJniLibFolders"
+}.configureEach {
+    dependsOn(buildNativeRuntime)
 }

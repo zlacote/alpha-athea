@@ -76,6 +76,8 @@ void     ayana_alloc_pool_put_slab(struct ayana_alloc_pool *pool, uint8_t *slab)
 
 void  ayana_arena_init(struct ayana_arena *a, struct ayana_alloc_pool *pool);
 void *ayana_arena_alloc(struct ayana_arena *a, size_t size);
+/* Contract: `size` MUST match the size passed to ayana_arena_alloc() so
+ * small and segregated large-block bins never recycle an undersized block. */
 void  ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size);
 void  ayana_arena_reset(struct ayana_arena *a);
 
