@@ -68,4 +68,10 @@ int  ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_s
 struct ayana_sig_table *ayana_min_get_sig_table(struct ayana_thread *t);
 const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_thread *t);
 
+/* Linux robust futex list walk on thread exit (execution-model 4.2, 10):
+ * walks t->robust_list_head using guarded uaccess, marks owned futex words
+ * with FUTEX_OWNER_DIED, and wakes one waiter via `nr_futex`. */
+void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex);
+void ayana_min_exit_robust_list(struct ayana_thread *t);
+
 #endif /* AYANA_ENGINE_MIN_H */

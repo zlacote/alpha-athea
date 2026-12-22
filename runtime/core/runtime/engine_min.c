@@ -93,6 +93,9 @@
 #define NR_CAPSET         91
 #define NR_WAITID         95
 #define NR_UNSHARE        97
+#define NR_EXIT           93
+#define NR_EXIT_GROUP     94
+#define NR_FUTEX          98
 #define NR_SET_ROBUST     99
 #define NR_GET_ROBUST     100
 #define NR_CLOCK_SETTIME  112
@@ -556,6 +559,10 @@ void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw) {
 }
 
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
+  if (t) {
+    t->robust_list_head = 0ULL;
+    t->robust_list_len = 0ULL;
+  }
   if (!t || !t->engine_ctx) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
   ayana_alloc_pool_post_fork(ctx->pool);
@@ -3912,6 +3919,115 @@ long handle_socket_port_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return 0;
 }
 
+
+#define AYANA_FUTEX_WAITERS         0x80000000u
+#define AYANA_FUTEX_OWNER_DIED      0x40000000u
+#define AYANA_FUTEX_TID_MASK        0x3fffffffu
+#define AYANA_ROBUST_LIST_LIMIT     2048u
+#define AYANA_FUTEX_WAKE_OP         1L
+#define AYANA_FUTEX_UNLOCK_PI_OP    7L
+#define AYANA_FUTEX_PRIVATE_BIT     128L
+
+struct ayana_robust_list_head {
+  uint64_t next;
+  int64_t  futex_offset;
+  uint64_t list_op_pending;
+};
+
+static __attribute__((noinline))
+void robust_handle_death(struct ayana_thread *t, uint64_t entry_addr,
+                         int64_t futex_offset, int pi, long nr_futex) {
+  if (!t || !t->ops || !t->ops->copy_from_user || !t->ops->copy_to_user || !t->ops->gate) {
+    return;
+  }
+  uint64_t uaddr = ayana_strip_tag(entry_addr) + (uint64_t)futex_offset;
+  if (uaddr == 0ULL || (uaddr & 3ULL) != 0ULL) return;
+  if (t->window_size != 0ULL &&
+      ayana_overlaps_window(uaddr, 4ULL, t->window_base, t->window_size)) {
+    return;
+  }
+  uint32_t uval = 0u;
+  if (t->ops->copy_from_user(&uval, (const void *)(uintptr_t)uaddr, sizeof(uval)) != 0) {
+    return;
+  }
+  uint32_t owner = uval & AYANA_FUTEX_TID_MASK;
+  uint32_t my_vtid = t->tid_virt ? t->tid_virt : t->tid_real;
+  if (owner == 0u || (owner != my_vtid && owner != t->tid_real)) {
+    return;
+  }
+  uint32_t nval = (uval & AYANA_FUTEX_WAITERS) | AYANA_FUTEX_OWNER_DIED;
+  if (t->ops->copy_to_user((void *)(uintptr_t)uaddr, &nval, sizeof(nval)) != 0) {
+    return;
+  }
+  if (pi) {
+    long up = t->ops->gate(nr_futex, (long)uaddr,
+                           AYANA_FUTEX_UNLOCK_PI_OP | AYANA_FUTEX_PRIVATE_BIT,
+                           0, 0, 0, 0);
+    if (up < 0) {
+      (void)t->ops->gate(nr_futex, (long)uaddr, AYANA_FUTEX_UNLOCK_PI_OP, 0, 0, 0, 0);
+    }
+  }
+  long w = t->ops->gate(nr_futex, (long)uaddr,
+                        AYANA_FUTEX_WAKE_OP | AYANA_FUTEX_PRIVATE_BIT,
+                        1L, 0, 0, 0);
+  if (w <= 0) {
+    (void)t->ops->gate(nr_futex, (long)uaddr, AYANA_FUTEX_WAKE_OP, 1L, 0, 0, 0);
+  }
+}
+
+void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex) {
+  if (!t || !t->ops || !t->ops->copy_from_user || t->robust_list_head == 0ULL) {
+    return;
+  }
+  uint64_t head_addr = ayana_strip_tag(t->robust_list_head);
+  t->robust_list_head = 0ULL;
+  t->robust_list_len = 0ULL;
+  if (head_addr == 0ULL || (head_addr & 7ULL) != 0ULL) return;
+  if (t->window_size != 0ULL &&
+      ayana_overlaps_window(head_addr, sizeof(struct ayana_robust_list_head),
+                            t->window_base, t->window_size)) {
+    return;
+  }
+
+  struct ayana_robust_list_head head;
+  if (t->ops->copy_from_user(&head, (const void *)(uintptr_t)head_addr, sizeof(head)) != 0) {
+    return;
+  }
+
+  uint64_t pending_raw = head.list_op_pending;
+  uint64_t pending_addr = ayana_strip_tag(pending_raw) & ~1ULL;
+  int pending_pi = (int)(pending_raw & 1ULL);
+
+  uint64_t entry_raw = head.next;
+  for (uint32_t count = 0u; count < AYANA_ROBUST_LIST_LIMIT; count++) {
+    uint64_t entry_addr = ayana_strip_tag(entry_raw) & ~1ULL;
+    int pi = (int)(entry_raw & 1ULL);
+    if (entry_addr == 0ULL || entry_addr == head_addr) break;
+    if (t->window_size != 0ULL &&
+        ayana_overlaps_window(entry_addr, sizeof(uint64_t),
+                              t->window_base, t->window_size)) {
+      break;
+    }
+    uint64_t next_raw = 0ULL;
+    if (t->ops->copy_from_user(&next_raw, (const void *)(uintptr_t)entry_addr, sizeof(next_raw)) != 0) {
+      break;
+    }
+    if (entry_addr != pending_addr) {
+      robust_handle_death(t, entry_addr, head.futex_offset, pi, nr_futex);
+    }
+    if ((ayana_strip_tag(next_raw) & ~1ULL) == entry_addr) break; /* self-loop guard */
+    entry_raw = next_raw;
+  }
+
+  if (pending_addr != 0ULL && pending_addr != head_addr) {
+    robust_handle_death(t, pending_addr, head.futex_offset, pending_pi, nr_futex);
+  }
+}
+
+void ayana_min_exit_robust_list(struct ayana_thread *t) {
+  ayana_robust_list_exit(t, NR_FUTEX);
+}
+
 long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigned long site) {
   (void)site;
   if (!t || !t->ops || !t->ops->gate) return -E_NOSYS;
@@ -3935,13 +4051,16 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     t->robust_list_len = (uint64_t)args[1];
     return 0;
   }
+  if (nr == NR_EXIT || nr == NR_EXIT_GROUP) {
+    ayana_min_exit_robust_list(t);
+  }
   if (nr == NR_GET_ROBUST) {
     int32_t qpid = (int32_t)args[0];
     if (qpid < 0) return -E_INVAL;
-    uint64_t rhead = 0ULL, rlen = 0ULL;
+    uint64_t rhead = 0ULL, rlen = 24ULL;
     if (qpid == 0 || (uint32_t)qpid == t->tid_virt || (uint32_t)qpid == t->pid_virt) {
       rhead = t->robust_list_head;
-      rlen = t->robust_list_len;
+      rlen = 24ULL;
     } else {
       if (!ctx) return -E_SRCH;
       uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)qpid);

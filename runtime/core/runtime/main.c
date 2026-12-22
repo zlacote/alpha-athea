@@ -1324,11 +1324,13 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
 
   if (ran_syscall) {
     if (nr == NR_EXIT_GROUP) {
+      ayana_min_exit_robust_list(t);
       rt_log_patch_stats_if_enabled();
     }
     if (nr == NR_CLONE) {
       ret = rt_handle_clone(slot, uc, args);
     } else if (nr == NR_EXIT && !t->is_vfork_child && t->tid_real != t->pid_real) {
+      ayana_min_exit_robust_list(t);
       ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
       if (slot->keeper_rfd >= 0) {
         ayana_rfd_pool_free(&g_rfd_pool, slot->keeper_rfd);

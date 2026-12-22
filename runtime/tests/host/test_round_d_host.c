@@ -12,6 +12,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <pthread.h>
+#include <time.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -217,7 +220,13 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   ayana_engine_init(&t, -1);
   ayana_min_engine_setup(&t, &scfg);
 
-  /* D3: set_robust_list (99) & get_robust_list (100) */
+  /* D3: get_robust_list BEFORE set_robust_list returns head==0, len==24 (Linux ABI) */
+  uint64_t pre_h = 0xdeadULL, pre_l = 0ULL;
+  long grl_pre = ayana_engine_syscall(&t, 100, (long[6]){0, (long)(uintptr_t)&pre_h, (long)(uintptr_t)&pre_l, 0, 0, 0}, 0);
+  check("d3: get_robust_list on thread without list returns head==0 and len==24",
+        grl_pre == 0 && pre_h == 0ULL && pre_l == 24ULL);
+
+  /* set_robust_list (99) & get_robust_list (100) after setting */
   uint64_t fake_head = 0x0000007000123450ULL;
   long srl_bad = ayana_engine_syscall(&t, 99, (long[6]){(long)fake_head, 16, 0, 0, 0, 0}, 0);
   long srl_ok  = ayana_engine_syscall(&t, 99, (long[6]){(long)fake_head, 24, 0, 0, 0, 0}, 0);
@@ -253,7 +262,8 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   uint32_t act_errno  = AYANA_SECCOMP_RET_ERRNO;
   long avail_unotif = ayana_engine_syscall(&t, 277, (long[6]){2, 0, (long)(uintptr_t)&act_unotif, 0, 0, 0}, 0);
   long avail_errno  = ayana_engine_syscall(&t, 277, (long[6]){2, 0, (long)(uintptr_t)&act_errno, 0, 0, 0}, 0);
-  struct { uint16_t len; uint16_t p[3]; uint64_t filter; } fp = { 1, {0,0,0}, 0x1000ULL };
+  static struct ayana_sock_filter valid_allow[1] = { { 0x06, 0, 0, AYANA_SECCOMP_RET_ALLOW } };
+  struct { uint16_t len; uint16_t p[3]; uint64_t filter; } fp = { 1, {0,0,0}, (uint64_t)(uintptr_t)valid_allow };
   long new_list = ayana_engine_syscall(&t, 277, (long[6]){1, (1u << 3), (long)(uintptr_t)&fp, 0, 0, 0}, 0);
   check("d5: seccomp GET_ACTION_AVAIL(RET_USER_NOTIF) & NEW_LISTENER return -EOPNOTSUPP while RET_ERRNO returns 0",
         nnp_ok == 0 && avail_unotif == -EOPNOTSUPP && avail_errno == 0 && new_list == -EOPNOTSUPP);
@@ -336,11 +346,206 @@ static void test_d6_keeper_long_root_and_4096_cache(void) {
   unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
 }
 
+
+struct d7_futex_ctx {
+  uint32_t futex_word;
+  volatile int waiter_ready;
+  volatile int waiter_woke;
+  volatile uint32_t seen_after_wake;
+};
+
+static void *d7_futex_waiter_fn(void *arg) {
+  struct d7_futex_ctx *c = (struct d7_futex_ctx *)arg;
+  uint32_t cur = __atomic_load_n(&c->futex_word, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&c->waiter_ready, 1, __ATOMIC_RELEASE);
+  struct timespec rel = { 0, 500000000L }; /* 500 ms bounded wait */
+  for (int tries = 0; tries < 2 && (cur & FUTEX_OWNER_DIED) == 0u; tries++) {
+    long fr = syscall(__NR_futex, &c->futex_word, FUTEX_WAIT_PRIVATE, cur, &rel, NULL, 0);
+    cur = __atomic_load_n(&c->futex_word, __ATOMIC_ACQUIRE);
+    if (fr == -1 && errno == ETIMEDOUT) break;
+  }
+  c->seen_after_wake = cur;
+  if ((cur & FUTEX_OWNER_DIED) != 0u) {
+    __atomic_store_n(&c->waiter_woke, 1, __ATOMIC_RELEASE);
+  }
+  return NULL;
+}
+
+struct d7_pthread_ctx {
+  pthread_mutex_t mtx;
+  volatile int owner_locked;
+  volatile int owner_release;
+  volatile int waiter_ready;
+  volatile int waiter_rc;
+  uint64_t owner_rhead;
+  uint32_t owner_tid;
+};
+
+static void *d7_robust_owner_fn(void *arg) {
+  struct d7_pthread_ctx *c = (struct d7_pthread_ctx *)arg;
+  if (pthread_mutex_lock(&c->mtx) != 0) return NULL;
+  void *h = NULL;
+  size_t l = 0;
+  if (syscall(__NR_get_robust_list, 0, &h, &l) == 0) {
+    c->owner_rhead = (uint64_t)(uintptr_t)h;
+  }
+  c->owner_tid = (uint32_t)syscall(__NR_gettid);
+  __atomic_store_n(&c->owner_locked, 1, __ATOMIC_RELEASE);
+  /* Hold thread alive until test runs ayana_robust_list_exit on its list! */
+  while (!__atomic_load_n(&c->owner_release, __ATOMIC_ACQUIRE)) {
+    usleep(2000);
+  }
+  return NULL;
+}
+
+static void *d7_robust_waiter_fn(void *arg) {
+  struct d7_pthread_ctx *c = (struct d7_pthread_ctx *)arg;
+  __atomic_store_n(&c->waiter_ready, 1, __ATOMIC_RELEASE);
+  struct timespec dl;
+  clock_gettime(CLOCK_REALTIME, &dl);
+  dl.tv_nsec += 500000000L;
+  if (dl.tv_nsec >= 1000000000L) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000L; }
+  int rc = pthread_mutex_timedlock(&c->mtx, &dl);
+  c->waiter_rc = rc;
+  if (rc == EOWNERDEAD) {
+    pthread_mutex_consistent(&c->mtx);
+    pthread_mutex_unlock(&c->mtx);
+  } else if (rc == 0) {
+    pthread_mutex_unlock(&c->mtx);
+  }
+  return NULL;
+}
+
+static void test_d7_robust_list_exit_walk(void) {
+  struct ayana_runtime_ops ops = { raw_host_gate, host_copy_from, host_copy_to, host_copy_str };
+
+  /* Part A: Synthetic robust_list with owned node + non-owned node + list_op_pending + live FUTEX_WAIT waiter */
+  struct {
+    uint64_t next;
+    uint32_t futex_word;
+    uint32_t pad;
+  } node_owned, node_other, node_pending;
+  struct {
+    uint64_t next;
+    int64_t  futex_offset;
+    uint64_t list_op_pending;
+  } rhead;
+
+  struct d7_futex_ctx fctx;
+  memset(&fctx, 0, sizeof(fctx));
+  const uint32_t dying_tid = 4242u;
+  fctx.futex_word = dying_tid | FUTEX_WAITERS;
+
+  /* Link: rhead -> node_owned -> node_other -> &rhead; pending -> node_pending */
+  rhead.next = (uint64_t)(uintptr_t)&node_owned;
+  rhead.futex_offset = 8;
+  rhead.list_op_pending = (uint64_t)(uintptr_t)&node_pending;
+
+  node_owned.next = (uint64_t)(uintptr_t)&node_other;
+  node_owned.futex_word = dying_tid;
+  node_other.next = (uint64_t)(uintptr_t)&rhead;
+  node_other.futex_word = 9999u; /* owned by a different thread -> MUST stay untouched */
+  node_pending.next = (uint64_t)(uintptr_t)&rhead;
+  node_pending.futex_word = dying_tid | FUTEX_WAITERS;
+
+  struct ayana_thread t;
+  memset(&t, 0, sizeof(t));
+  t.ops = &ops;
+  t.tid_real = dying_tid;
+  t.tid_virt = dying_tid;
+  t.robust_list_head = (uint64_t)(uintptr_t)&rhead;
+  t.robust_list_len = 24ULL;
+
+  ayana_robust_list_exit(&t, __NR_futex);
+  check("d7a: exit_robust_list marks owned & pending FUTEX_OWNER_DIED, leaves other-thread lock intact, clears head",
+        (node_owned.futex_word == FUTEX_OWNER_DIED) &&
+        (node_pending.futex_word == (FUTEX_WAITERS | FUTEX_OWNER_DIED)) &&
+        (node_other.futex_word == 9999u) &&
+        t.robust_list_head == 0ULL && t.robust_list_len == 0ULL);
+
+  /* Part B: Live blocked FUTEX_WAIT_PRIVATE waiter wakes immediately when ayana_robust_list_exit runs */
+  struct {
+    uint64_t next;
+    int64_t  futex_offset;
+    uint64_t list_op_pending;
+  } rhead_live;
+  struct {
+    uint64_t next;
+  } node_live;
+  node_live.next = (uint64_t)(uintptr_t)&rhead_live;
+  rhead_live.next = (uint64_t)(uintptr_t)&node_live;
+  rhead_live.futex_offset = (int64_t)((intptr_t)&fctx.futex_word - (intptr_t)&node_live);
+  rhead_live.list_op_pending = 0ULL;
+
+  pthread_t wth;
+  int w_cr = (pthread_create(&wth, NULL, d7_futex_waiter_fn, &fctx) == 0);
+  while (w_cr && !__atomic_load_n(&fctx.waiter_ready, __ATOMIC_ACQUIRE)) usleep(1000);
+  usleep(20000); /* ensure waiter entered FUTEX_WAIT_PRIVATE */
+
+  t.robust_list_head = (uint64_t)(uintptr_t)&rhead_live;
+  t.robust_list_len = 24ULL;
+  ayana_robust_list_exit(&t, __NR_futex);
+  if (w_cr) pthread_join(wth, NULL);
+  check("d7b: exit_robust_list wakes blocked FUTEX_WAIT_PRIVATE waiter with FUTEX_OWNER_DIED",
+        w_cr && fctx.waiter_woke == 1 && (fctx.seen_after_wake & FUTEX_OWNER_DIED) != 0u);
+
+  /* Part C: Real glibc PTHREAD_MUTEX_ROBUST -> waiter receives EOWNERDEAD! */
+  struct d7_pthread_ctx pctx;
+  memset(&pctx, 0, sizeof(pctx));
+  pctx.waiter_rc = -1;
+  pthread_mutexattr_t mattr;
+  pthread_mutexattr_init(&mattr);
+  pthread_mutexattr_setrobust(&mattr, PTHREAD_MUTEX_ROBUST);
+  int m_ok = (pthread_mutex_init(&pctx.mtx, &mattr) == 0);
+  pthread_mutexattr_destroy(&mattr);
+
+  pthread_t oth, w2th;
+  int o_cr = m_ok && (pthread_create(&oth, NULL, d7_robust_owner_fn, &pctx) == 0);
+  while (o_cr && !__atomic_load_n(&pctx.owner_locked, __ATOMIC_ACQUIRE)) usleep(1000);
+  int w2_cr = o_cr && (pthread_create(&w2th, NULL, d7_robust_waiter_fn, &pctx) == 0);
+  while (w2_cr && !__atomic_load_n(&pctx.waiter_ready, __ATOMIC_ACQUIRE)) usleep(1000);
+  usleep(30000); /* let glibc waiter block on robust futex */
+
+  if (w2_cr && pctx.owner_rhead != 0ULL) {
+    struct ayana_thread td;
+    memset(&td, 0, sizeof(td));
+    td.ops = &ops;
+    td.tid_real = pctx.owner_tid;
+    td.tid_virt = pctx.owner_tid;
+    td.robust_list_head = pctx.owner_rhead;
+    td.robust_list_len = 24ULL;
+    ayana_robust_list_exit(&td, __NR_futex);
+    pthread_join(w2th, NULL);
+  }
+  __atomic_store_n(&pctx.owner_release, 1, __ATOMIC_RELEASE);
+  if (o_cr) pthread_join(oth, NULL);
+  if (m_ok) pthread_mutex_destroy(&pctx.mtx);
+  check("d7c: real glibc PTHREAD_MUTEX_ROBUST waiter wakes up with EOWNERDEAD",
+        m_ok && o_cr && w2_cr && pctx.owner_rhead != 0ULL && pctx.waiter_rc == EOWNERDEAD);
+
+  /* Part D: Self-loop termination & post_fork clearing */
+  struct { uint64_t next; } loop_node;
+  loop_node.next = (uint64_t)(uintptr_t)&loop_node;
+  rhead.next = (uint64_t)(uintptr_t)&loop_node;
+  rhead.futex_offset = 0;
+  rhead.list_op_pending = 0ULL;
+  t.robust_list_head = (uint64_t)(uintptr_t)&rhead;
+  t.robust_list_len = 24ULL;
+  ayana_robust_list_exit(&t, __NR_futex);
+
+  t.robust_list_head = 0x12345678ULL;
+  t.robust_list_len = 24ULL;
+  ayana_min_post_fork(&t, 777u);
+  check("d7d: self-loop terminates cleanly and ayana_min_post_fork clears robust_list_head",
+        t.robust_list_head == 0ULL && t.robust_list_len == 0ULL);
+}
+
 int main(void) {
   test_d1_rt_signal_queue_64();
   test_d2_raised_capacities();
   test_d3_d4_d5_engine_syscalls();
   test_d6_keeper_long_root_and_4096_cache();
+  test_d7_robust_list_exit_walk();
 
   printf("  round_d_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {
