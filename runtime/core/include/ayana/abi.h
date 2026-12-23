@@ -89,6 +89,7 @@ static inline int ayana_is_runtime_tag(uint32_t data) {
 
 /* Doorbell work bits (execution-model 4.8, 9). */
 #define AYANA_DOORBELL_PAGEOUT   (1ULL << 0)
+#define AYANA_DOORBELL_STOP       (1ULL << 1)
 
 /* Pending exit-work bits checked in one load on runtime exit (4.4, 9). */
 #define AYANA_EXIT_DEFERRED_SIG  (1ULL << 0)

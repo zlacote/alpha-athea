@@ -101,6 +101,7 @@
 #define NR_GET_ROBUST     100
 #define NR_CLOCK_SETTIME  112
 #define NR_CLOCK_GETTIME  113
+#define NR_NANOSLEEP      101
 #define NR_CLOCK_NSLEEP   115
 #define NR_KILL           129
 #define NR_TKILL          130
@@ -3470,7 +3471,7 @@ long handle_vfd_io(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     void *kbuf = ayana_arena_alloc(ar, (size_t)want);
     if (!kbuf) return -E_NOMEM;
     long cr = t->ops->copy_from_user(kbuf, (const void *)(uintptr_t)args[1], want);
-    long n = (cr < 0) ? cr : ayana_vfd_write(kc, vfd.cookie, kbuf, (uint32_t)want,
+    long n = (cr < 0) ? cr : ayana_vfd_write(kc, t->pid_real, vfd.cookie, kbuf, (uint32_t)want,
                                              t->ops->gate, &g_vfd_nrs);
     if (n > 0 && ayana_strcmp(vfd.path, "/proc/sys/kernel/hostname") == 0) {
       size_t hlen = (size_t)n;
@@ -5500,6 +5501,74 @@ void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex) {
   }
 }
 
+#define AYANA_FUTEX_WAIT_OP         0L
+
+/* Park thread cleanly at a stop boundary until AYANA_EXIT_STOP_BOUNDARY is
+ * cleared on t->header->pending_exit_work (execution-model section 9).
+ * Uses a bounded 10 ms futex wait on the low 32-bit word so FUTEX_WAKE wakes
+ * immediately and cross-process process_vm_writev clears wake within <= 10 ms. */
+__attribute__((noinline))
+void ayana_min_wait_stop_boundary(struct ayana_thread *t) {
+  if (!t || !t->header || !t->ops || !t->ops->gate) return;
+  for (;;) {
+    uint64_t work = __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE);
+    if ((work & AYANA_EXIT_STOP_BOUNDARY) == 0ULL) break;
+    uint32_t cur_lo = (uint32_t)work;
+    struct ayana_timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 10000000LL; /* 10 ms */
+    (void)t->ops->gate(NR_FUTEX, (long)(uintptr_t)&t->header->pending_exit_work,
+                       AYANA_FUTEX_WAIT_OP, (long)cur_lo, (long)(uintptr_t)&ts, 0, 0);
+  }
+}
+
+static __attribute__((noinline))
+long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                                long nr, const long args[6]) {
+  int clk_id = (nr == NR_CLOCK_NSLEEP) ? (int)args[0] : 1;
+  int flags = (nr == NR_CLOCK_NSLEEP) ? (int)args[1] : 0;
+  const void *ureq = (const void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[2] : args[0]);
+  void *urem = (void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[3] : args[1]);
+
+  if ((flags & 1) != 0) {
+    for (;;) {
+      long r = (nr == NR_CLOCK_NSLEEP && ctx)
+                   ? ayana_time_clock_nanosleep(t, &ctx->time_ns, clk_id, flags, ureq, urem, NR_CLOCK_NSLEEP)
+                   : t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+      if (r == -E_INTR && t->header &&
+          (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+        ayana_min_wait_stop_boundary(t);
+        continue;
+      }
+      return r;
+    }
+  }
+
+  struct ayana_timespec req, rem;
+  long cr = t->ops->copy_from_user(&req, ureq, sizeof(req));
+  if (cr < 0) return cr;
+  if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000LL) return -E_INVAL;
+
+  for (;;) {
+    rem.tv_sec = 0;
+    rem.tv_nsec = 0;
+    long r = (nr == NR_CLOCK_NSLEEP)
+                 ? t->ops->gate(NR_CLOCK_NSLEEP, clk_id, 0, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0)
+                 : t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0, 0, 0);
+    if (r == -E_INTR && t->header &&
+        (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+      ayana_min_wait_stop_boundary(t);
+      if (rem.tv_sec == 0 && rem.tv_nsec == 0) return 0;
+      req = rem;
+      continue;
+    }
+    if (r == -E_INTR && urem) {
+      (void)t->ops->copy_to_user(urem, &rem, sizeof(rem));
+    }
+    return r;
+  }
+}
+
 void ayana_min_exit_robust_list(struct ayana_thread *t) {
   ayana_robust_list_exit(t, NR_FUTEX);
 }
@@ -5517,6 +5586,11 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   if (d && (d->flags & AYANA_SCF_BLOCK) && t->lock_depth != 0u) {
     if (ctx) ctx->lock_violation_count++;
     return -E_INVAL;
+  }
+
+  if (t->header && (t->cond_flags & AYANA_COND_STOPPABLE) != 0u &&
+      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+    ayana_min_wait_stop_boundary(t);
   }
 
   if (d && (d->flags & AYANA_SCF_ENOSYS)) return -E_NOSYS;
@@ -5649,6 +5723,10 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
                                          NR_CLOCK_GETTIME);
       if (sr == 0) sync_time_cond_flag(t, ctx);
       return sr;
+    }
+    if ((t->cond_flags & AYANA_COND_STOPPABLE) != 0u &&
+        (nr == NR_NANOSLEEP || nr == NR_CLOCK_NSLEEP)) {
+      return handle_stoppable_nanosleep(t, ctx, nr, args);
     }
     if (nr == NR_CLOCK_NSLEEP) {
       return ayana_time_clock_nanosleep(t, &ctx->time_ns, (int)args[0], (int)args[1],

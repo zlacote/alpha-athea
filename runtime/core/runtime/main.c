@@ -1085,6 +1085,9 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
                                 unsigned long site, uint64_t stub_addr) {
   struct ayana_thread *t = &slot->thread;
   while (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
+    if ((__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+      ayana_min_wait_stop_boundary(t);
+    }
     struct ayana_deferred_sig def;
     if (!tbl || !ayana_sig_defer_pop_unblocked(&slot->sig, t->header, &def)) break;
     if (ret == -E_INTR && is_syscall_restartable(nr) &&
@@ -1119,6 +1122,10 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
       (void)ayana_gate(NR_MADVISE, (long)(uintptr_t)g_alloc_pool.base,
                        (long)tail_off, MADV_PAGEOUT_VAL, 0, 0, 0);
     }
+  }
+  if ((work & AYANA_DOORBELL_STOP) != 0ULL) {
+    __atomic_fetch_or(&t->header->pending_exit_work, AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
+    ayana_min_wait_stop_boundary(t);
   }
   __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);
 }
@@ -1234,6 +1241,10 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     }
   }
 
+  if (t->header &&
+      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+    ayana_min_wait_stop_boundary(t);
+  }
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   if (mask_async) {
     uint64_t restore_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;

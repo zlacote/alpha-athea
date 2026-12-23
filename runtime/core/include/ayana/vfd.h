@@ -37,7 +37,7 @@ long ayana_vfd_read(struct ayana_keeper_conn *kc, uint64_t cookie,
                     void *dst_buf, uint32_t len, int use_offset, uint64_t offset,
                     ayana_gate_fn gate, const struct ayana_vfd_syscalls *nrs);
 
-long ayana_vfd_write(struct ayana_keeper_conn *kc, uint64_t cookie,
+long ayana_vfd_write(struct ayana_keeper_conn *kc, uint32_t pid_real, uint64_t cookie,
                      const void *src_buf, uint32_t len,
                      ayana_gate_fn gate, const struct ayana_vfd_syscalls *nrs);
 

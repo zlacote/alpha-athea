@@ -248,6 +248,7 @@ struct keeper_ctx {
   } *snap_prev_hashes;
   uint32_t snap_prev_count;
   uint32_t snap_prev_cap;
+  uint32_t recovered_paused_pids;
 };
 
 static uint64_t query_sock_cookie_host(int fd) {
@@ -1818,6 +1819,77 @@ static int keeper_ring_doorbell_pageout(struct keeper_ctx *k,
   return 0;
 }
 
+static void keeper_save_paused_pids(struct keeper_ctx *k, const pid_t *pids, uint32_t n) {
+  if (!k || k->root_real[0] == '\0' || !pids || n == 0u) return;
+  char pfile[1280], tfile[1344];
+  int fn = snprintf(pfile, sizeof(pfile), "%s/.ayana/snapshots/.paused_pids", k->root_real);
+  if (fn <= 0 || (size_t)fn >= sizeof(pfile)) return;
+  int tn = snprintf(tfile, sizeof(tfile), "%s.tmp.%d", pfile, (int)getpid());
+  if (tn <= 0 || (size_t)tn >= sizeof(tfile)) return;
+  int fd = open(tfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  char buf[4096];
+  size_t pos = 0u;
+  for (uint32_t i = 0u; i < n && pos + 20u < sizeof(buf); i++) {
+    int w = snprintf(buf + pos, sizeof(buf) - pos, "%d\n", (int)pids[i]);
+    if (w > 0) pos += (size_t)w;
+  }
+  int ok = (pos == 0u || snap_write_exact(fd, buf, pos) == 0);
+  if (ok) (void)fsync(fd);
+  close(fd);
+  if (!ok || rename(tfile, pfile) != 0) unlink(tfile);
+}
+
+static void keeper_clear_paused_pids(struct keeper_ctx *k) {
+  if (!k || k->root_real[0] == '\0') return;
+  char pfile[1280];
+  int fn = snprintf(pfile, sizeof(pfile), "%s/.ayana/snapshots/.paused_pids", k->root_real);
+  if (fn > 0 && (size_t)fn < sizeof(pfile)) (void)unlink(pfile);
+}
+
+static void keeper_recover_paused_pids(struct keeper_ctx *k) {
+  if (!k || k->root_real[0] == '\0') return;
+  char pfile[1280];
+  int fn = snprintf(pfile, sizeof(pfile), "%s/.ayana/snapshots/.paused_pids", k->root_real);
+  if (fn <= 0 || (size_t)fn >= sizeof(pfile)) return;
+  int fd = open(pfile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return;
+  }
+  char buf[4096];
+  ssize_t nr = read(fd, buf, sizeof(buf) - 1u);
+  close(fd);
+  (void)unlink(pfile);
+  if (nr <= 0) return;
+  buf[nr] = '\0';
+  uint32_t resumed = 0u;
+  const char *p = buf;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '\0') break;
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (endp == p) {
+      while (*p && *p != '\n') p++;
+      continue;
+    }
+    p = endp;
+    if (v > 1L && v < 4194304L && (pid_t)v != getpid()) {
+      char stc = proc_read_state_char((pid_t)v);
+      if (stc == 'T' || stc == 't') {
+        if (kill((pid_t)v, SIGCONT) == 0) resumed++;
+      }
+    }
+  }
+  if (resumed > 0u) {
+    k->recovered_paused_pids += resumed;
+    fprintf(stderr, "ayana-keeper: recovered %u SIGSTOP-paused process(es) from prior crash\n", resumed);
+  }
+}
+
 static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
                                 uint32_t caller_rpid,
                                 struct ayana_snap_header *out_hdr) {
@@ -1895,6 +1967,8 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
   int all_quiesced = (paused_pids != NULL) ? 1 : 0;
   pid_t self_pid = getpid();
   if (paused_pids) {
+    pid_t *cand_pids = (pid_t *)malloc((size_t)(k->procs_cap ? k->procs_cap : 1u) * sizeof(pid_t));
+    uint32_t cand_n = 0u;
     for (uint32_t pi = 0u; pi < k->procs_cap; pi++) {
       if (!k->procs[pi].in_use || (k->procs[pi].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
       pid_t rpid = (pid_t)k->procs[pi].pid_real;
@@ -1906,12 +1980,20 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
       }
       char st = proc_read_state_char(rpid);
       if (st == 'T' || st == 't') continue;
-      if (kill(rpid, SIGSTOP) == 0) {
-        paused_pids[paused_n++] = rpid;
-      } else {
-        all_quiesced = 0;
+      if (cand_pids) cand_pids[cand_n++] = rpid;
+    }
+    if (cand_pids && cand_n > 0u) {
+      /* Persist recovery list BEFORE SIGSTOP so a keeper crash never strands stopped procs. */
+      keeper_save_paused_pids(k, cand_pids, cand_n);
+      for (uint32_t i = 0u; i < cand_n; i++) {
+        if (kill(cand_pids[i], SIGSTOP) == 0) {
+          paused_pids[paused_n++] = cand_pids[i];
+        } else {
+          all_quiesced = 0;
+        }
       }
     }
+    free(cand_pids);
     for (uint32_t i = 0u; i < paused_n; i++) {
       int stopped = 0;
       for (int tries = 0; tries < 50; tries++) {
@@ -2107,6 +2189,7 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
     for (uint32_t i = 0u; i < paused_n; i++) {
       (void)kill(paused_pids[i], SIGCONT);
     }
+    if (paused_n > 0u) keeper_clear_paused_pids(k);
     free(paused_pids);
   }
   free(pbuf);
@@ -2286,7 +2369,8 @@ static int ctl_format_status(struct keeper_ctx *k, char *out, size_t out_cap) {
                   "cache_bytes=%llu\n"
                   "snapshots=%u\n"
                   "snapshot_latest_gen=%u\n"
-                  "snapshot_bytes=%llu\n",
+                  "snapshot_bytes=%llu\n"
+                  "recovered_paused=%u\n",
                   (int)getpid(), up, hn,
                   alive, k->procs_cap,
                   vfds_used, k->vfds_cap,
@@ -2294,7 +2378,7 @@ static int ctl_format_status(struct keeper_ctx *k, char *out, size_t out_cap) {
                   unix_used, k->unix_cap,
                   (unsigned long long)k->sh_size,
                   c_files, (unsigned long long)c_bytes,
-                  s_cnt, s_latest, (unsigned long long)s_bytes);
+                  s_cnt, s_latest, (unsigned long long)s_bytes, k->recovered_paused_pids);
 }
 
 static int ctl_handle_command(struct keeper_ctx *k, struct keeper_vfd_slot *vs,
@@ -2990,7 +3074,16 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
           rep.val0 = pay_len;
         }
       } else if (strcmp(vs->path, "/proc/ayana/ctl") == 0) {
-        int crc = ctl_handle_command(k, vs, req.pid_real, pay, (uint32_t)pay_len);
+        uint32_t caller_rpid = req.pid_real ? req.pid_real : vs->owner_rpid;
+        if (caller_rpid == 0u) {
+          struct ucred uc;
+          socklen_t ulen = sizeof(uc);
+          if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) == 0 &&
+              uc.pid > 0 && (pid_t)uc.pid != getpid()) {
+            caller_rpid = (uint32_t)uc.pid;
+          }
+        }
+        int crc = ctl_handle_command(k, vs, caller_rpid, pay, (uint32_t)pay_len);
         if (crc < 0) rep.status = crc;
         else rep.val0 = pay_len;
       } else {
@@ -3385,6 +3478,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
     rc = -errno;
     goto out;
   }
+  keeper_recover_paused_pids(&k);
   if (g_stop) { rc = 0; goto out; }
 
   if (ftruncate(k.lock_fd, 0) == 0) {
