@@ -4043,7 +4043,7 @@ static size_t fmt_u32_dec(char *dst, size_t cap, uint32_t v) {
 }
 
 static size_t fmt_u32_hex(char *dst, size_t cap, uint32_t v) {
-  static const char hx[16] = "0123456789abcdef";
+  static const char hx[] = "0123456789abcdef";
   size_t out = 0u;
   for (int sh = 28; sh >= 0 && out < cap; sh -= 4) {
     dst[out++] = hx[(v >> sh) & 0xfu];
