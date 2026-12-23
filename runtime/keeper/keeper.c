@@ -249,6 +249,7 @@ struct keeper_ctx {
   uint32_t snap_prev_count;
   uint32_t snap_prev_cap;
   uint32_t recovered_paused_pids;
+  uint32_t recovered_boundary_pids;
 };
 
 static uint64_t query_sock_cookie_host(int fd) {
@@ -1628,8 +1629,9 @@ static int snap_read_remote_page(pid_t rpid, uint64_t vaddr, void *buf, uint32_t
   return err;
 }
 
-static int proc_read_stat_info(pid_t pid, char *out_state, uint64_t *out_starttime) {
+static int proc_read_stat_info_ex(pid_t pid, char *out_state, pid_t *out_ppid, uint64_t *out_starttime) {
   if (out_state) *out_state = '\0';
+  if (out_ppid) *out_ppid = 0;
   if (out_starttime) *out_starttime = 0ULL;
   char sp[64], buf[1024];
   snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)pid);
@@ -1642,20 +1644,48 @@ static int proc_read_stat_info(pid_t pid, char *out_state, uint64_t *out_startti
   char *rp = strrchr(buf, ')');
   if (!rp || rp[1] != ' ' || rp[2] == '\0') return 0;
   if (out_state) *out_state = rp[2];
-  if (out_starttime) {
-    /* Fields after ") ": idx 0 = state (field 3), ..., idx 19 = starttime (field 22). */
-    const char *p = rp + 2;
-    for (int f = 0; f < 19; f++) {
-      while (*p && *p != ' ') p++;
-      while (*p == ' ') p++;
-      if (*p == '\0') return 0;
+  const char *p = rp + 2;
+  if (out_ppid || out_starttime) {
+    /* Advance to field 4 (ppid, idx 1 after ") "). */
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    if (*p == '\0') return 0;
+    if (out_ppid) {
+      char *ep = NULL;
+      long pp = strtol(p, &ep, 10);
+      if (ep == p) return 0;
+      *out_ppid = (pid_t)pp;
     }
-    char *endp = NULL;
-    unsigned long long st = strtoull(p, &endp, 10);
-    if (endp == p) return 0;
-    *out_starttime = (uint64_t)st;
+    if (out_starttime) {
+      /* Advance from idx 1 (field 4) to idx 19 (field 22 = starttime): 18 fields. */
+      for (int f = 1; f < 19; f++) {
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+        if (*p == '\0') return 0;
+      }
+      char *endp = NULL;
+      unsigned long long st = strtoull(p, &endp, 10);
+      if (endp == p) return 0;
+      *out_starttime = (uint64_t)st;
+    }
   }
   return 1;
+}
+
+static int proc_read_stat_info(pid_t pid, char *out_state, uint64_t *out_starttime) {
+  return proc_read_stat_info_ex(pid, out_state, NULL, out_starttime);
+}
+
+static int is_caller_or_ancestor(pid_t target, pid_t caller) {
+  if (target <= 0 || caller <= 0) return 0;
+  pid_t cur = caller;
+  for (int depth = 0; depth < 32 && cur > 1; depth++) {
+    if (cur == target) return 1;
+    pid_t ppid = 0;
+    if (!proc_read_stat_info_ex(cur, NULL, &ppid, NULL) || ppid <= 1 || ppid == cur) break;
+    cur = ppid;
+  }
+  return 0;
 }
 
 static char proc_read_state_char(pid_t pid) {
@@ -1841,17 +1871,150 @@ static int keeper_ring_doorbell_pageout(struct keeper_ctx *k,
   return 0;
 }
 
+static int keeper_save_boundary_pids(struct keeper_ctx *k, const pid_t *pids,
+                                     const uint64_t *starttimes, uint32_t n) {
+  if (!k || k->root_real[0] == '\0' || !pids || !starttimes || n == 0u) return 0;
+  char top[1024], sdir[1088], bfile[1280], tfile[1344];
+  int n1 = snprintf(top, sizeof(top), "%s/.ayana", k->root_real);
+  if (n1 <= 0 || (size_t)n1 >= sizeof(top)) return -ENAMETOOLONG;
+  int rc1 = ensure_real_dir_nofollow(top);
+  if (rc1 < 0) return rc1;
+  int n2 = snprintf(sdir, sizeof(sdir), "%s/snapshots", top);
+  if (n2 <= 0 || (size_t)n2 >= sizeof(sdir)) return -ENAMETOOLONG;
+  int rc2 = ensure_real_dir_nofollow(sdir);
+  if (rc2 < 0) return rc2;
+
+  int fn = snprintf(bfile, sizeof(bfile), "%s/.boundary_pids", sdir);
+  if (fn <= 0 || (size_t)fn >= sizeof(bfile)) return -ENAMETOOLONG;
+  int tn = snprintf(tfile, sizeof(tfile), "%s.tmp.%d", bfile, (int)getpid());
+  if (tn <= 0 || (size_t)tn >= sizeof(tfile)) return -ENAMETOOLONG;
+
+  size_t cap = (size_t)n * 40u + 64u;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return -ENOMEM;
+  size_t pos = 0u;
+  for (uint32_t i = 0u; i < n; i++) {
+    int w = snprintf(buf + pos, cap - pos, "%d %llu\n",
+                     (int)pids[i], (unsigned long long)starttimes[i]);
+    if (w <= 0 || (size_t)w >= cap - pos) {
+      free(buf);
+      return -E2BIG;
+    }
+    pos += (size_t)w;
+  }
+  int fd = open(tfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) { int err = -errno; free(buf); return err; }
+  int wrc = (pos == 0u) ? 0 : snap_write_exact(fd, buf, pos);
+  free(buf);
+  if (wrc == 0) (void)fsync(fd);
+  close(fd);
+  if (wrc < 0) { unlink(tfile); return wrc; }
+  if (rename(tfile, bfile) != 0) { int err = -errno; unlink(tfile); return err; }
+  return 0;
+}
+
+static void keeper_clear_boundary_pids(struct keeper_ctx *k) {
+  if (!k || k->root_real[0] == '\0') return;
+  char bfile[1280];
+  int fn = snprintf(bfile, sizeof(bfile), "%s/.ayana/snapshots/.boundary_pids", k->root_real);
+  if (fn > 0 && (size_t)fn < sizeof(bfile)) (void)unlink(bfile);
+}
+
+static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
+  if (!k || k->root_real[0] == '\0') return;
+  char bfile[1280];
+  int fn = snprintf(bfile, sizeof(bfile), "%s/.ayana/snapshots/.boundary_pids", k->root_real);
+  if (fn <= 0 || (size_t)fn >= sizeof(bfile)) return;
+  int fd = open(bfile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+    close(fd);
+    (void)unlink(bfile);
+    return;
+  }
+  size_t sz = (size_t)st.st_size;
+  char *buf = (char *)malloc(sz + 1u);
+  if (!buf) { close(fd); return; }
+  size_t got = 0u;
+  while (got < sz) {
+    ssize_t nr = read(fd, buf + got, sz - got);
+    if (nr < 0) { if (errno == EINTR) continue; break; }
+    if (nr == 0) break;
+    got += (size_t)nr;
+  }
+  close(fd);
+  (void)unlink(bfile);
+  if (got == 0u) { free(buf); return; }
+  buf[got] = '\0';
+  uint32_t recovered = 0u;
+  const char *p = buf;
+  while (*p) {
+    const char *eol = strchr(p, '\n');
+    long pid_v = 0L;
+    unsigned long long saved_st = 0ULL;
+    if (sscanf(p, "%ld %llu", &pid_v, &saved_st) == 2 &&
+        pid_v > 1L && pid_v < 4194304L && (pid_t)pid_v != getpid()) {
+      uint64_t cur_st = 0ULL;
+      if (proc_read_stat_info((pid_t)pid_v, NULL, &cur_st) && cur_st == (uint64_t)saved_st) {
+        struct ayana_header_page rhdr;
+        memset(&rhdr, 0, sizeof(rhdr));
+        struct iovec rloc = { &rhdr, sizeof(rhdr) };
+        struct iovec rrem = { (void *)(uintptr_t)AYANA_HEADER_ADDR_64, sizeof(rhdr) };
+        if (process_vm_readv((pid_t)pid_v, &rloc, 1, &rrem, 1, 0) == (ssize_t)sizeof(rhdr) &&
+            rhdr.magic == AYANA_HEADER_MAGIC && rhdr.version == AYANA_HEADER_VERSION &&
+            rhdr.stop_state != 0ULL) {
+          uint64_t zero = 0ULL;
+          struct iovec wloc = { &zero, sizeof(zero) };
+          struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(zero) };
+          if (process_vm_writev((pid_t)pid_v, &wloc, 1, &wrem, 1, 0) == (ssize_t)sizeof(zero)) {
+            recovered++;
+          }
+        }
+      }
+    }
+    if (!eol) break;
+    p = eol + 1;
+  }
+  free(buf);
+  if (recovered > 0u) {
+    k->recovered_boundary_pids += recovered;
+    fprintf(stderr, "ayana-keeper: recovered %u stop-boundary process(es) from prior crash\n", recovered);
+  }
+}
+
 static int keeper_ring_doorbell_stop(struct keeper_ctx *k, uint32_t caller_rpid,
-                                     uint32_t *out_stopped, uint32_t *out_skipped) {
-  uint32_t stopped = 0u, skipped = 0u;
+                                     uint32_t target_pid,
+                                     uint32_t *out_stopped, uint32_t *out_parked,
+                                     uint32_t *out_skipped) {
+  uint32_t stopped = 0u, parked = 0u, skipped = 0u;
+  int target_found = 0;
   pid_t self_pid = getpid();
+  size_t ccap = (size_t)(k->procs_cap ? k->procs_cap : 1u);
+  pid_t *cand_pids = (pid_t *)malloc(ccap * sizeof(pid_t));
+  uint64_t *cand_st = (uint64_t *)malloc(ccap * sizeof(uint64_t));
+  uint64_t *cand_work = (uint64_t *)malloc(ccap * sizeof(uint64_t));
+  uint32_t cand_n = 0u;
+  if (!cand_pids || !cand_st || !cand_work) {
+    free(cand_pids); free(cand_st); free(cand_work);
+    return -ENOMEM;
+  }
+
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
     if (!k->procs[i].in_use || (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
+    if (target_pid != 0u && k->procs[i].pid_virt != target_pid && k->procs[i].pid_real != target_pid) {
+      continue;
+    }
+    target_found = 1;
     pid_t rpid = (pid_t)k->procs[i].pid_real;
-    if (rpid <= 0 || rpid == self_pid || (uint32_t)rpid == caller_rpid || kill(rpid, 0) != 0) {
+    /* Never arm stop boundary on self, caller, or any ancestor of caller (prevents shell deadlock). */
+    if (rpid <= 0 || rpid == self_pid || is_caller_or_ancestor(rpid, (pid_t)caller_rpid) ||
+        kill(rpid, 0) != 0) {
       skipped++;
       continue;
     }
+    uint64_t st_time = 0ULL;
+    if (!proc_read_stat_info(rpid, NULL, &st_time)) { skipped++; continue; }
     struct ayana_header_page rhdr;
     memset(&rhdr, 0, sizeof(rhdr));
     struct iovec rloc = { &rhdr, sizeof(rhdr) };
@@ -1862,36 +2025,77 @@ static int keeper_ring_doorbell_stop(struct keeper_ctx *k, uint32_t caller_rpid,
       skipped++;
       continue;
     }
-    uint64_t new_exit = rhdr.pending_exit_work | AYANA_EXIT_STOP_BOUNDARY;
-    uint64_t new_work = rhdr.doorbell_work | AYANA_DOORBELL_STOP;
-    uint64_t bell_addr = AYANA_DOORBELL_ADDR_64;
-    struct iovec wloc[3] = {
-      { &new_exit, sizeof(new_exit) },
-      { &new_work, sizeof(new_work) },
-      { &bell_addr, sizeof(bell_addr) },
-    };
-    struct iovec wrem[3] = {
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, pending_exit_work)), sizeof(new_exit) },
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, doorbell_work)), sizeof(new_work) },
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, dispatch_table)), sizeof(bell_addr) },
-    };
-    if (process_vm_writev(rpid, wloc, 3, wrem, 3, 0) == (ssize_t)(sizeof(new_exit) + sizeof(new_work) + sizeof(bell_addr))) {
-      stopped++;
-    } else {
-      skipped++;
+    cand_pids[cand_n] = rpid;
+    cand_st[cand_n] = st_time;
+    cand_work[cand_n] = rhdr.doorbell_work | AYANA_DOORBELL_STOP;
+    cand_n++;
+  }
+
+  if (target_pid != 0u && !target_found) {
+    free(cand_pids); free(cand_st); free(cand_work);
+    return -ESRCH;
+  }
+
+  if (cand_n > 0u) {
+    /* Persist recovery list (pid + starttime) BEFORE arming stop_state. */
+    int brc = keeper_save_boundary_pids(k, cand_pids, cand_st, cand_n);
+    if (brc < 0) {
+      free(cand_pids); free(cand_st); free(cand_work);
+      return brc;
+    }
+    for (uint32_t i = 0u; i < cand_n; i++) {
+      /* Single-writer stop_state = 1ULL + doorbell ring; NEVER writes pending_exit_work! */
+      uint64_t one = 1ULL;
+      uint64_t new_work = cand_work[i];
+      uint64_t bell_addr = AYANA_DOORBELL_ADDR_64;
+      struct iovec wloc[3] = {
+        { &one, sizeof(one) },
+        { &new_work, sizeof(new_work) },
+        { &bell_addr, sizeof(bell_addr) },
+      };
+      struct iovec wrem[3] = {
+        { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(one) },
+        { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, doorbell_work)), sizeof(new_work) },
+        { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, dispatch_table)), sizeof(bell_addr) },
+      };
+      if (process_vm_writev(cand_pids[i], wloc, 3, wrem, 3, 0) ==
+          (ssize_t)(sizeof(one) + sizeof(new_work) + sizeof(bell_addr))) {
+        stopped++;
+      } else {
+        skipped++;
+      }
+    }
+    /* Brief non-blocking observation (up to 5 ms) of how many armed processes have already parked. */
+    usleep(5000);
+    for (uint32_t i = 0u; i < cand_n; i++) {
+      uint64_t pk = 0ULL;
+      struct iovec ploc = { &pk, sizeof(pk) };
+      struct iovec prem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, parked_threads)), sizeof(pk) };
+      if (process_vm_readv(cand_pids[i], &ploc, 1, &prem, 1, 0) == (ssize_t)sizeof(pk) && pk > 0ULL) {
+        parked++;
+      }
     }
   }
+  free(cand_pids);
+  free(cand_st);
+  free(cand_work);
   if (out_stopped) *out_stopped = stopped;
+  if (out_parked) *out_parked = parked;
   if (out_skipped) *out_skipped = skipped;
   return 0;
 }
 
-static int keeper_clear_stop_boundary(struct keeper_ctx *k,
+static int keeper_clear_stop_boundary(struct keeper_ctx *k, uint32_t target_pid,
                                       uint32_t *out_resumed, uint32_t *out_skipped) {
   uint32_t resumed = 0u, skipped = 0u;
+  int target_found = 0;
   pid_t self_pid = getpid();
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
     if (!k->procs[i].in_use || (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
+    if (target_pid != 0u && k->procs[i].pid_virt != target_pid && k->procs[i].pid_real != target_pid) {
+      continue;
+    }
+    target_found = 1;
     pid_t rpid = (pid_t)k->procs[i].pid_real;
     if (rpid <= 0 || rpid == self_pid || kill(rpid, 0) != 0) { skipped++; continue; }
     struct ayana_header_page rhdr;
@@ -1903,28 +2107,18 @@ static int keeper_clear_stop_boundary(struct keeper_ctx *k,
       skipped++;
       continue;
     }
-    uint64_t new_exit = rhdr.pending_exit_work & ~AYANA_EXIT_STOP_BOUNDARY;
-    uint64_t new_work = rhdr.doorbell_work & ~AYANA_DOORBELL_STOP;
-    uint64_t own_tbl = rhdr.own_dispatch_table ? rhdr.own_dispatch_table : AYANA_DISPATCH_ADDR_64;
-    uint64_t new_disp = (rhdr.dispatch_table == AYANA_DOORBELL_ADDR_64 && new_work == 0ULL)
-                            ? own_tbl
-                            : rhdr.dispatch_table;
-    struct iovec wloc[3] = {
-      { &new_exit, sizeof(new_exit) },
-      { &new_work, sizeof(new_work) },
-      { &new_disp, sizeof(new_disp) },
-    };
-    struct iovec wrem[3] = {
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, pending_exit_work)), sizeof(new_exit) },
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, doorbell_work)), sizeof(new_work) },
-      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, dispatch_table)), sizeof(new_disp) },
-    };
-    if (process_vm_writev(rpid, wloc, 3, wrem, 3, 0) == (ssize_t)(sizeof(new_exit) + sizeof(new_work) + sizeof(new_disp))) {
+    /* Single 8-byte write to single-writer stop_state = 0ULL; NEVER touches pending_exit_work! */
+    uint64_t zero = 0ULL;
+    struct iovec wloc = { &zero, sizeof(zero) };
+    struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(zero) };
+    if (process_vm_writev(rpid, &wloc, 1, &wrem, 1, 0) == (ssize_t)sizeof(zero)) {
       resumed++;
     } else {
       skipped++;
     }
   }
+  if (target_pid != 0u && !target_found) return -ESRCH;
+  if (target_pid == 0u) keeper_clear_boundary_pids(k);
   if (out_resumed) *out_resumed = resumed;
   if (out_skipped) *out_skipped = skipped;
   return 0;
@@ -2534,7 +2728,8 @@ static int ctl_format_status(struct keeper_ctx *k, char *out, size_t out_cap) {
                   "snapshots=%u\n"
                   "snapshot_latest_gen=%u\n"
                   "snapshot_bytes=%llu\n"
-                  "recovered_paused=%u\n",
+                  "recovered_paused=%u\n"
+                  "recovered_boundary=%u\n",
                   (int)getpid(), up, hn,
                   alive, k->procs_cap,
                   vfds_used, k->vfds_cap,
@@ -2542,7 +2737,7 @@ static int ctl_format_status(struct keeper_ctx *k, char *out, size_t out_cap) {
                   unix_used, k->unix_cap,
                   (unsigned long long)k->sh_size,
                   c_files, (unsigned long long)c_bytes,
-                  s_cnt, s_latest, (unsigned long long)s_bytes, k->recovered_paused_pids);
+                  s_cnt, s_latest, (unsigned long long)s_bytes, k->recovered_paused_pids, k->recovered_boundary_pids);
 }
 
 static int ctl_handle_command(struct keeper_ctx *k, struct keeper_vfd_slot *vs,
@@ -2604,13 +2799,34 @@ static int ctl_handle_command(struct keeper_ctx *k, struct keeper_vfd_slot *vs,
     uint32_t ringed = 0u, skipped = 0u;
     (void)keeper_ring_doorbell_pageout(k, &ringed, &skipped);
     n = snprintf(vs->content, sizeof(vs->content), "ringed=%u skipped=%u\n", ringed, skipped);
-  } else if (strcmp(p, "boundary stop") == 0) {
-    uint32_t stopped = 0u, skipped = 0u;
-    (void)keeper_ring_doorbell_stop(k, caller_rpid, &stopped, &skipped);
-    n = snprintf(vs->content, sizeof(vs->content), "stopped=%u skipped=%u\n", stopped, skipped);
-  } else if (strcmp(p, "boundary resume") == 0) {
+  } else if (strcmp(p, "boundary stop") == 0 || strncmp(p, "boundary stop ", 14u) == 0) {
+    uint32_t tpid = 0u;
+    if (p[13] == ' ') {
+      const char *arg = p + 14;
+      while (*arg == ' ' || *arg == '\t') arg++;
+      char *endp = NULL;
+      unsigned long v = strtoul(arg, &endp, 10);
+      if (endp == arg || *endp != '\0' || v == 0UL || v > 0xffffffffUL) return -EINVAL;
+      tpid = (uint32_t)v;
+    }
+    uint32_t stopped = 0u, parked = 0u, skipped = 0u;
+    int brc = keeper_ring_doorbell_stop(k, caller_rpid, tpid, &stopped, &parked, &skipped);
+    if (brc < 0) return brc;
+    n = snprintf(vs->content, sizeof(vs->content), "stopped=%u parked=%u skipped=%u\n",
+                 stopped, parked, skipped);
+  } else if (strcmp(p, "boundary resume") == 0 || strncmp(p, "boundary resume ", 16u) == 0) {
+    uint32_t tpid = 0u;
+    if (p[15] == ' ') {
+      const char *arg = p + 16;
+      while (*arg == ' ' || *arg == '\t') arg++;
+      char *endp = NULL;
+      unsigned long v = strtoul(arg, &endp, 10);
+      if (endp == arg || *endp != '\0' || v == 0UL || v > 0xffffffffUL) return -EINVAL;
+      tpid = (uint32_t)v;
+    }
     uint32_t resumed = 0u, skipped = 0u;
-    (void)keeper_clear_stop_boundary(k, &resumed, &skipped);
+    int brc = keeper_clear_stop_boundary(k, tpid, &resumed, &skipped);
+    if (brc < 0) return brc;
     n = snprintf(vs->content, sizeof(vs->content), "resumed=%u skipped=%u\n", resumed, skipped);
   } else {
     return -EINVAL;
@@ -3652,6 +3868,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
     goto out;
   }
   keeper_recover_paused_pids(&k);
+  keeper_recover_boundary_pids(&k);
   if (g_stop) { rc = 0; goto out; }
 
   if (ftruncate(k.lock_fd, 0) == 0) {

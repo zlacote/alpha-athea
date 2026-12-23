@@ -111,8 +111,8 @@ internal class RootfsInstaller(private val context: Context) {
                 "  printf '  snapshot verify <gen>     Verify header, RLE, and 64-bit page hashes\\n'\n" +
                 "  printf '  snapshot delete <gen|all> Delete a saved snapshot generation or all\\n'\n" +
                 "  printf '  pageout                   Ring doorbell pageout across container processes\\n'\n" +
-                "  printf '  boundary stop             Arm AYANA_EXIT_STOP_BOUNDARY on container processes\\n'\n" +
-                "  printf '  boundary resume           Clear AYANA_EXIT_STOP_BOUNDARY on container processes\\n'\n" +
+                "  printf '  boundary stop [pid]       Arm stop boundary on container process(es) (skips caller chain)\\n'\n" +
+                "  printf '  boundary resume [pid]     Clear stop boundary on container process(es)\\n'\n" +
                 "  exit 0\n" +
                 "fi\n" +
                 "if [ \"\$1\" = \"status\" ] && [ \$# -eq 1 ]; then\n" +

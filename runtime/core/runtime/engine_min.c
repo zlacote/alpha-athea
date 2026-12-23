@@ -5510,15 +5510,30 @@ void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex) {
 __attribute__((noinline))
 void ayana_min_wait_stop_boundary(struct ayana_thread *t) {
   if (!t || !t->header || !t->ops || !t->ops->gate) return;
+  int counted = 0;
   for (;;) {
+    uint64_t ss = __atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE);
     uint64_t work = __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE);
-    if ((work & AYANA_EXIT_STOP_BOUNDARY) == 0ULL) break;
-    uint32_t cur_lo = (uint32_t)work;
+    if (ss == 0ULL && (work & AYANA_EXIT_STOP_BOUNDARY) == 0ULL) break;
+    if (!counted) {
+      __atomic_fetch_add(&t->header->parked_threads, 1ULL, __ATOMIC_RELEASE);
+      counted = 1;
+    }
     struct ayana_timespec ts;
     ts.tv_sec = 0;
     ts.tv_nsec = 10000000LL; /* 10 ms */
-    (void)t->ops->gate(NR_FUTEX, (long)(uintptr_t)&t->header->pending_exit_work,
-                       AYANA_FUTEX_WAIT_OP, (long)cur_lo, (long)(uintptr_t)&ts, 0, 0);
+    if (ss != 0ULL) {
+      uint32_t cur_lo = (uint32_t)ss;
+      (void)t->ops->gate(NR_FUTEX, (long)(uintptr_t)&t->header->stop_state,
+                         AYANA_FUTEX_WAIT_OP, (long)cur_lo, (long)(uintptr_t)&ts, 0, 0);
+    } else {
+      uint32_t cur_lo = (uint32_t)work;
+      (void)t->ops->gate(NR_FUTEX, (long)(uintptr_t)&t->header->pending_exit_work,
+                         AYANA_FUTEX_WAIT_OP, (long)cur_lo, (long)(uintptr_t)&ts, 0, 0);
+    }
+  }
+  if (counted) {
+    __atomic_fetch_sub(&t->header->parked_threads, 1ULL, __ATOMIC_RELEASE);
   }
 }
 
@@ -5528,7 +5543,8 @@ long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ct
   /* Honor any pending stop boundary before sleeping, then never swallow a real
    * signal -EINTR: always copy `rem` out and return -EINTR to the guest. */
   if (t->header &&
-      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
+       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
     ayana_min_wait_stop_boundary(t);
   }
   int clk_id = (nr == NR_CLOCK_NSLEEP) ? (int)args[0] : 1;
@@ -5578,7 +5594,8 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   }
 
   if (t->header && (t->cond_flags & AYANA_COND_STOPPABLE) != 0u &&
-      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
+       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
     ayana_min_wait_stop_boundary(t);
   }
 

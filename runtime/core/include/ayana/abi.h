@@ -117,6 +117,8 @@ struct ayana_header_page {
   uint64_t reserved_fd_floor;  /* offset 0x70: lowest runtime-reserved fd */
   uint64_t proc_state_seq;     /* offset 0x78: seq counter for vm_readv */
   uint64_t disk_change_gen;    /* offset 0x80: last snapshot gen with disk mod */
+  uint64_t stop_state;         /* offset 0x88: single-writer keeper stop (0=run, 1=stop) */
+  uint64_t parked_threads;     /* offset 0x90: atomic count of parked threads (runtime) */
 };
 
 /* Frequently-changing per-process state readable from outside via
@@ -159,6 +161,8 @@ _Static_assert(offsetof(struct ayana_header_page, nofile_soft_limit) == 0x68, "n
 _Static_assert(offsetof(struct ayana_header_page, reserved_fd_floor) == 0x70, "reserved_fd_floor offset");
 _Static_assert(offsetof(struct ayana_header_page, proc_state_seq) == 0x78, "proc_state_seq offset");
 _Static_assert(offsetof(struct ayana_header_page, disk_change_gen) == 0x80, "disk_change_gen offset");
+_Static_assert(offsetof(struct ayana_header_page, stop_state) == 0x88, "stop_state offset");
+_Static_assert(offsetof(struct ayana_header_page, parked_threads) == 0x90, "parked_threads offset");
 #endif
 
 /* Linux audit architecture constants (fixed values across headers). */

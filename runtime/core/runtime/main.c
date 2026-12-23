@@ -1078,6 +1078,8 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     slot->sig.deferred_count = 0u;
     slot->sig.has_saved_mask = 0u;
     __atomic_store_n(&t->header->pending_exit_work, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->header->stop_state, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->header->parked_threads, 0ULL, __ATOMIC_RELEASE);
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }
@@ -1131,8 +1133,8 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
                        (long)tail_off, MADV_PAGEOUT_VAL, 0, 0, 0);
     }
   }
-  if ((work & AYANA_DOORBELL_STOP) != 0ULL) {
-    __atomic_fetch_or(&t->header->pending_exit_work, AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
+  if ((work & AYANA_DOORBELL_STOP) != 0ULL ||
+      __atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL) {
     ayana_min_wait_stop_boundary(t);
   }
   __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);
@@ -1250,7 +1252,8 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
   }
 
   if (t->header &&
-      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
+       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
     ayana_min_wait_stop_boundary(t);
   }
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
@@ -1374,6 +1377,12 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   /* Step 8b: live learned patching of eligible `svc #0` sites (4.8). */
   if (ran_syscall) {
     rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
+  }
+
+  if (t->header &&
+      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
+       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
+    ayana_min_wait_stop_boundary(t);
   }
 
   /* Mask async signals before leaving in_runtime when the program catches any
