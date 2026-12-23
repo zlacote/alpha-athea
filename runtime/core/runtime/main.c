@@ -103,6 +103,7 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_MMAP           222
 #define NR_MADVISE        233
 #define MADV_DONTNEED_VAL 4L
+#define MADV_PAGEOUT_VAL  21L
 #define PROT_READ_V       1L
 #define PROT_WRITE_V      2L
 #define MAP_SHARED_V      0x01L
@@ -1113,6 +1114,10 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
     if (g_alloc_pool.base && tail_off < g_alloc_pool.size) {
       ayana_gate(NR_MADVISE, (long)(uintptr_t)(g_alloc_pool.base + tail_off),
                  (long)(g_alloc_pool.size - tail_off), MADV_DONTNEED_VAL, 0, 0, 0);
+    }
+    if (g_alloc_pool.base && tail_off > 0ULL && tail_off <= g_alloc_pool.size) {
+      (void)ayana_gate(NR_MADVISE, (long)(uintptr_t)g_alloc_pool.base,
+                       (long)tail_off, MADV_PAGEOUT_VAL, 0, 0, 0);
     }
   }
   __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);

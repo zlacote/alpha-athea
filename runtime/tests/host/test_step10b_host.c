@@ -1,0 +1,553 @@
+/*
+ * Milestone 4 - Step 10b host test suite:
+ *   S10b-1: Regression test for S23 bug: fstat(fd) between write() and read()
+ *           on /proc/ayana/ctl MUST NOT clobber ctl_reply_ready with status!
+ *   S10b-2: Quiesced consistent snapshots: background child process is paused
+ *           via SIGSTOP during save (consistent=yes) and resumed via SIGCONT!
+ *   S10b-3: snapshot verify <gen>: passes on full & incremental snapshots and
+ *           rejects 1-bit hash corruption in an RLE page descriptor with -EIO!
+ *   S10b-4: Live ayana_engine_restore(t, fd): restores zero/RLE/RAW pages
+ *           (including unmapped page via MAP_FIXED_NOREPLACE), restores UTS
+ *           nodename, validates SAME_AS_PARENT on incremental restore, rejects
+ *           hash mismatch (-EIO) and forged runtime-window overlap (-EINVAL)!
+ *   S10b-5: Doorbell pageout via /proc/ayana/ctl: rings AYANA_DOORBELL_PAGEOUT
+ *           without crashing non-runtime processes and arms doorbell on a live
+ *           header page at AYANA_HEADER_ADDR_64!
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ayana/abi.h"
+#include "ayana/alloc.h"
+#include "ayana/engine.h"
+#include "ayana/engine_min.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/mount.h"
+#include "ayana/ns_user.h"
+#include "ayana/ns_uts_time.h"
+#include "ayana/shared_state.h"
+#include "ayana/snapshot.h"
+#include "ayana/vfd.h"
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void check(const char *name, int cond) {
+  g_checks++;
+  if (!cond) {
+    g_failures++;
+    fprintf(stderr, "  FAIL %s\n", name);
+  }
+}
+
+static long host_nr_from_a64(long a64_nr) {
+#if defined(__aarch64__)
+  return a64_nr;
+#else
+  switch (a64_nr) {
+    case 17:  return __NR_getcwd;
+    case 25:  return __NR_fcntl;
+    case 56:  return __NR_openat;
+    case 57:  return __NR_close;
+    case 63:  return __NR_read;
+    case 64:  return __NR_write;
+    case 78:  return __NR_readlinkat;
+    case 79:  return __NR_newfstatat;
+    case 80:  return __NR_fstat;
+    case 160: return __NR_uname;
+    case 198: return __NR_socket;
+    case 203: return __NR_connect;
+    case 206: return __NR_sendto;
+    case 207: return __NR_recvfrom;
+    case 209: return __NR_getsockopt;
+    case 211: return __NR_sendmsg;
+    case 212: return __NR_recvmsg;
+    case 215: return __NR_munmap;
+    case 222: return __NR_mmap;
+    default:  return a64_nr;
+  }
+#endif
+}
+
+static long translated_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  long r = syscall(host_nr_from_a64(nr), a0, a1, a2, a3, a4, a5);
+  return (r == -1) ? -errno : r;
+}
+
+static long host_copy_from(void *dst, const void *src, uint64_t len) {
+  if (!src && len > 0) return -EFAULT;
+  if (len > 0) memcpy(dst, src, (size_t)len);
+  return 0;
+}
+
+static long host_copy_to(void *dst, const void *src, uint64_t len) {
+  if (!dst && len > 0) return -EFAULT;
+  if (len > 0) memcpy(dst, src, (size_t)len);
+  return 0;
+}
+
+static long guarded_copy_to(void *dst, const void *src, uint64_t len) {
+  if (!dst && len > 0) return -EFAULT;
+  if (len == 0) return 0;
+  unsigned char vec = 0;
+  long ps = sysconf(_SC_PAGESIZE);
+  void *pg = (void *)((uintptr_t)dst & ~((uintptr_t)ps - 1u));
+  if (mincore(pg, (size_t)ps, &vec) != 0 && errno == ENOMEM) {
+    return -EFAULT;
+  }
+  memcpy(dst, src, (size_t)len);
+  return 0;
+}
+
+static long host_copy_str(char *dst, const char *src, uint64_t max_len) {
+  if (!src) return -EFAULT;
+  size_t n = strnlen(src, (size_t)max_len);
+  if (n >= (size_t)max_len) return -ENAMETOOLONG;
+  memcpy(dst, src, n + 1u);
+  return (long)n;
+}
+
+static void setup_engine(struct ayana_thread *t, struct ayana_alloc_pool *pool,
+                         struct ayana_arena *ar, struct ayana_header_page *hdr,
+                         struct ayana_runtime_ops *ops, const char *root_dir) {
+  memset(hdr, 0, sizeof(*hdr));
+  memset(t, 0, sizeof(*t));
+  t->ops = ops; t->header = hdr; t->arena = ar;
+  t->window_base = AYANA_WINDOW_BASE_64;
+  t->window_size = AYANA_WINDOW_SIZE_64;
+  t->pid_real = (uint32_t)getpid(); t->pid_virt = 100u;
+  t->tid_real = t->pid_real; t->tid_virt = 100u;
+
+  struct ayana_min_setup_cfg scfg;
+  memset(&scfg, 0, sizeof(scfg));
+  scfg.pool = pool; scfg.arena = ar;
+  scfg.brk_base = 0x20000000ULL;
+  scfg.real_nofile_max = 4096ULL;
+  scfg.init_nofile_cur = 1024ULL;
+  scfg.init_nofile_max = 1024ULL;
+  scfg.root_real = root_dir;
+  scfg.root_kreal = root_dir;
+  scfg.root_fd = -1;
+  scfg.real_uid = (uint32_t)getuid();
+  scfg.real_gid = (uint32_t)getgid();
+  scfg.has_tok_creds = 1u;
+  scfg.ruid = 0u; scfg.euid = 0u; scfg.suid = 0u; scfg.fsuid = 0u;
+  scfg.cap_eff = AYANA_CAP_FULL_MASK;
+  scfg.cap_prm = AYANA_CAP_FULL_MASK;
+  ayana_engine_init(t, -1);
+  ayana_min_engine_setup(t, &scfg);
+}
+
+static long ctl_exec_with_fstat(struct ayana_thread *t, const char *cmd,
+                                int do_fstat, char *out, size_t out_cap) {
+  out[0] = '\0';
+  long fd = ayana_engine_syscall(t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/ayana/ctl", O_RDWR, 0, 0, 0}, 0);
+  if (fd < 0) return fd;
+  long w = ayana_engine_syscall(t, 64, (long[6]){fd, (long)(uintptr_t)cmd, (long)strlen(cmd), 0, 0, 0}, 0);
+  if (w < 0) {
+    ayana_engine_syscall(t, 57, (long[6]){fd, 0, 0, 0, 0, 0}, 0);
+    return w;
+  }
+  if (do_fstat) {
+    uint8_t stbuf[160];
+    (void)ayana_engine_syscall(t, 80, (long[6]){fd, (long)(uintptr_t)stbuf, 0, 0, 0, 0}, 0);
+  }
+  long r = ayana_engine_syscall(t, 63, (long[6]){fd, (long)(uintptr_t)out, (long)(out_cap - 1u), 0, 0, 0}, 0);
+  if (r >= 0) out[r] = '\0';
+  ayana_engine_syscall(t, 57, (long[6]){fd, 0, 0, 0, 0, 0}, 0);
+  return r;
+}
+
+static int write_exact(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t done = 0u;
+  while (done < len) {
+    ssize_t w = write(fd, p + done, len - done);
+    if (w <= 0) return -1;
+    done += (size_t)w;
+  }
+  return 0;
+}
+
+/* Locate the first AYANA_PAGE_RLE page descriptor in a valid .aysn file and flip
+ * 1 bit in its stored hash64, keeping the RLE payload intact so ONLY the 64-bit
+ * hash check in keeper_snapshot_verify() can catch the corruption. */
+static int flip_first_rle_page_hash(const char *path) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) return 0;
+  struct ayana_snap_header h;
+  if (read(fd, &h, sizeof(h)) != (ssize_t)sizeof(h)) { close(fd); return 0; }
+  for (uint32_t pi = 0u; pi < h.proc_count; pi++) {
+    struct ayana_snap_proc_hdr ph;
+    if (read(fd, &ph, sizeof(ph)) != (ssize_t)sizeof(ph)) break;
+    off_t skip = (off_t)ph.vma_count * (off_t)sizeof(struct ayana_snap_vma) +
+                 (off_t)ph.fd_count * (off_t)sizeof(struct ayana_snap_fd);
+    if (lseek(fd, skip, SEEK_CUR) < 0) break;
+    for (uint32_t pg = 0u; pg < ph.page_count; pg++) {
+      off_t pd_off = lseek(fd, 0, SEEK_CUR);
+      struct ayana_snap_page_desc pd;
+      if (read(fd, &pd, sizeof(pd)) != (ssize_t)sizeof(pd)) { close(fd); return 0; }
+      if (pd.kind == AYANA_PAGE_RLE) {
+        pd.hash64 ^= 1ULL;
+        int ok = (pwrite(fd, &pd, sizeof(pd), pd_off) == (ssize_t)sizeof(pd)) ? 1 : 0;
+        close(fd);
+        return ok;
+      }
+      if (pd.stored_len > 0u && lseek(fd, (off_t)pd.stored_len, SEEK_CUR) < 0) {
+        close(fd);
+        return 0;
+      }
+    }
+  }
+  close(fd);
+  return 0;
+}
+
+static void test_s10b_1_to_3_and_5_keeper(void) {
+  char base[] = "/tmp/ayana-s10b-XXXXXX";
+  check("s10b: mkdtemp", mkdtemp(base) != NULL);
+
+  char lock_p[128], state_p[128], sock_p[108];
+  snprintf(lock_p, sizeof(lock_p), "%s/k.lock", base);
+  snprintf(state_p, sizeof(state_p), "%s/state", base);
+  snprintf(sock_p, sizeof(sock_p), "/tmp/ayana-s10b-%d.sock", (int)getpid());
+  unlink(sock_p);
+
+  pid_t kp = fork();
+  if (kp == 0) {
+    execl("./build/bin/ayana-keeper", "ayana-keeper",
+          "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+          "--root", base, "--container-id", "11", (char *)NULL);
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+
+  struct ayana_keeper_conn kc;
+  ayana_keeper_conn_init(&kc);
+  struct ayana_keeper_syscalls knrs = { 198, 203, 206, 207, 57 };
+  int conn_ok = 0;
+  for (int w = 0; w < 60; w++) {
+    if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0) {
+      conn_ok = 1; break;
+    }
+    usleep(20000);
+  }
+  int shfd = open(state_p, O_RDONLY | O_CLOEXEC);
+
+  int wpipe[2] = { -1, -1 };
+  int wp_ok = (pipe(wpipe) == 0);
+  pid_t worker = wp_ok ? fork() : -1;
+  if (worker == 0) {
+    close(wpipe[0]);
+#ifdef PR_SET_PTRACER
+    if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+    uint32_t ps = (uint32_t)sysconf(_SC_PAGESIZE);
+    uint8_t *wmem = (uint8_t *)mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (wmem != MAP_FAILED) memset(wmem, 0x77, ps);
+    char ready = 'R';
+    ssize_t _wr = write(wpipe[1], &ready, 1); (void)_wr;
+    for (int i = 0; i < 400; i++) {
+      usleep(10000);
+      if (wmem != MAP_FAILED) wmem[0] = (uint8_t)i;
+    }
+    _exit(0);
+  }
+  if (wp_ok) {
+    close(wpipe[1]);
+    char rch = 0;
+    ssize_t _rr = read(wpipe[0], &rch, 1); (void)_rr;
+    close(wpipe[0]);
+  }
+
+  int reg_ok = 0;
+  if (conn_ok && worker > 0) {
+    struct ayana_keeper_req rq;
+    struct ayana_keeper_rep rp;
+    memset(&rq, 0, sizeof(rq));
+    rq.op = AYANA_KOP_PROC_FORK;
+    rq.pid_real = (uint32_t)getpid(); rq.tid_real = rq.pid_real; rq.pid_virt = 100u;
+    int r1 = (ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs) == 0);
+    rq.pid_real = (uint32_t)worker; rq.tid_real = rq.pid_real; rq.pid_virt = 101u;
+    int r2 = (ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs) == 0);
+    reg_ok = (r1 && r2);
+  }
+
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool;
+  struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_header_page hdr;
+  struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, base);
+  t.keeper_conn = &kc;
+  int att_ok = (conn_ok && reg_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
+
+  /* S10b-1: S23 GNU cat fstat-before-read regression */
+  char r_cs[512];
+  long rc_cs = att_ok ? ctl_exec_with_fstat(&t, "cache stats\n", 1, r_cs, sizeof(r_cs)) : -1;
+  check("s10b-1: fstat(fd) between write() and read() on /proc/ayana/ctl preserves command reply (not status)",
+        att_ok && rc_cs > 0 && strstr(r_cs, "cache_files=") != NULL && strstr(r_cs, "keeper_pid=") == NULL);
+
+  /* S10b-2: Quiesced consistent snapshot across 2 live processes */
+  char r_s1[1024], r_s2[1024], r_ls[2048];
+  long rc_s1 = att_ok ? ctl_exec_with_fstat(&t, "snapshot save full\n", 1, r_s1, sizeof(r_s1)) : -1;
+  long rc_s2 = att_ok ? ctl_exec_with_fstat(&t, "snapshot save inc\n", 1, r_s2, sizeof(r_s2)) : -1;
+  long rc_ls = att_ok ? ctl_exec_with_fstat(&t, "snapshot list\n", 1, r_ls, sizeof(r_ls)) : -1;
+  int worker_alive = (worker > 0 && kill(worker, 0) == 0);
+  int worker_resumed = 0;
+  if (worker_alive) {
+    char sp[64], sbuf[256];
+    snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)worker);
+    for (int tries = 0; tries < 20; tries++) {
+      int sfd = open(sp, O_RDONLY);
+      if (sfd >= 0) {
+        ssize_t n = read(sfd, sbuf, sizeof(sbuf) - 1u);
+        close(sfd);
+        if (n > 0) {
+          sbuf[n] = '\0';
+          char *rp = strrchr(sbuf, ')');
+          if (rp && rp[1] == ' ' && rp[2] != 'T' && rp[2] != 't') { worker_resumed = 1; break; }
+        }
+      }
+      usleep(5000);
+    }
+  }
+  check("s10b-2: snapshot save quiesces worker via SIGSTOP (consistent=yes, procs=2) and resumes via SIGCONT",
+        rc_s1 > 0 && strstr(r_s1, "gen=1 kind=full consistent=yes") != NULL && strstr(r_s1, "procs=2") != NULL &&
+        rc_s2 > 0 && strstr(r_s2, "gen=2 kind=inc consistent=yes") != NULL &&
+        rc_ls > 0 && strstr(r_ls, "consistent=yes") != NULL && worker_alive && worker_resumed);
+
+  /* S10b-3: snapshot verify + exact RLE page hash corruption detection */
+  char r_v1[1024], r_v2[1024], r_vb[256];
+  long rc_v1 = att_ok ? ctl_exec_with_fstat(&t, "snapshot verify 1\n", 1, r_v1, sizeof(r_v1)) : -1;
+  long rc_v2 = att_ok ? ctl_exec_with_fstat(&t, "snapshot verify 2\n", 1, r_v2, sizeof(r_v2)) : -1;
+  char snap1_p[320];
+  snprintf(snap1_p, sizeof(snap1_p), "%s/.ayana/snapshots/snap_1.aysn", base);
+  int flip_ok = flip_first_rle_page_hash(snap1_p);
+  long rc_v1_corrupt = flip_ok ? ctl_exec_with_fstat(&t, "snapshot verify 1\n", 1, r_vb, sizeof(r_vb)) : 0;
+  check("s10b-3: snapshot verify passes on intact full/inc snapshots and fails (-EIO) on RLE hash mismatch",
+        rc_v1 > 0 && strstr(r_v1, "ok=1 gen=1 kind=full consistent=yes") != NULL &&
+        rc_v2 > 0 && strstr(r_v2, "ok=1 gen=2 kind=inc consistent=yes") != NULL &&
+        flip_ok && rc_v1_corrupt == -EIO);
+
+  /* S10b-5: Doorbell pageout command via /proc/ayana/ctl */
+  char r_po[256];
+  long rc_po = att_ok ? ctl_exec_with_fstat(&t, "pageout\n", 1, r_po, sizeof(r_po)) : -1;
+  void *hdr_map = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 4096,
+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  int bell_armed_ok = 1;
+  if (hdr_map == (void *)(uintptr_t)AYANA_HEADER_ADDR_64) {
+    struct ayana_header_page *hp = (struct ayana_header_page *)hdr_map;
+    memset(hp, 0, sizeof(*hp));
+    hp->magic = AYANA_HEADER_MAGIC;
+    hp->version = AYANA_HEADER_VERSION;
+    hp->doorbell_entry = 0x7f00001234ULL;
+    hp->dispatch_table = AYANA_DISPATCH_ADDR_64;
+    char r_po2[256];
+    long rc_po2 = ctl_exec_with_fstat(&t, "pageout\n", 1, r_po2, sizeof(r_po2));
+    bell_armed_ok = (rc_po2 > 0 && strstr(r_po2, "ringed=1") != NULL &&
+                     (hp->doorbell_work & AYANA_DOORBELL_PAGEOUT) != 0ULL &&
+                     hp->dispatch_table == AYANA_DOORBELL_ADDR_64);
+    munmap(hdr_map, 4096);
+  }
+  check("s10b-5: /proc/ayana/ctl pageout safely skips non-runtime procs and rings AYANA_DOORBELL_PAGEOUT on valid header",
+        rc_po > 0 && strstr(r_po, "ringed=") != NULL && strstr(r_po, "skipped=") != NULL && bell_armed_ok);
+
+  char r_da[128];
+  (void)ctl_exec_with_fstat(&t, "snapshot delete all\n", 1, r_da, sizeof(r_da));
+
+  if (worker > 0) { kill(worker, SIGKILL); waitpid(worker, NULL, 0); }
+  if (shfd >= 0) close(shfd);
+  ayana_keeper_conn_close(&kc, translated_gate, 57);
+  if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+
+  char sdir[300], aydir[256];
+  snprintf(aydir, sizeof(aydir), "%s/.ayana", base);
+  snprintf(sdir, sizeof(sdir), "%s/.ayana/snapshots", base);
+  rmdir(sdir); rmdir(aydir);
+  unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
+}
+
+static void test_s10b_4_engine_restore(void) {
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool;
+  struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+
+  char tmpdir[] = "/tmp/ayana-s10b-rst-XXXXXX";
+  check("s10b-4: mkdtemp", mkdtemp(tmpdir) != NULL);
+
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, guarded_copy_to, host_copy_str };
+  struct ayana_header_page hdr;
+  struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, tmpdir);
+
+  uint32_t ps = (uint32_t)sysconf(_SC_PAGESIZE);
+  uint8_t *region = (uint8_t *)mmap(NULL, (size_t)ps * 4u, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int reg_ok = (region != MAP_FAILED);
+
+  uint8_t *exp0 = (uint8_t *)calloc(1, ps);
+  uint8_t *exp1 = (uint8_t *)malloc(ps);
+  uint8_t *exp2 = (uint8_t *)malloc(ps);
+  uint8_t *exp3 = (uint8_t *)malloc(ps);
+  uint8_t *cbuf = (uint8_t *)malloc(ps);
+  memset(exp1, 0x5au, ps); exp1[123] = 0x11u;
+  uint32_t rng = 0x2468ace1u;
+  for (uint32_t i = 0u; i < ps; i++) {
+    rng = rng * 1664525u + 1013904223u;
+    exp2[i] = (uint8_t)(rng >> 24);
+  }
+  memset(exp3, 0x99u, ps); exp3[ps - 1u] = 0x42u;
+
+  if (reg_ok) {
+    memset(region, 0xffu, (size_t)ps * 3u);
+    munmap(region + (size_t)ps * 3u, ps);
+  }
+
+  char sf_ok[300], sf_bad_hash[300], sf_bad_win[300], sf_inc[300];
+  snprintf(sf_ok, sizeof(sf_ok), "%s/full.aysn", tmpdir);
+  snprintf(sf_bad_hash, sizeof(sf_bad_hash), "%s/badhash.aysn", tmpdir);
+  snprintf(sf_bad_win, sizeof(sf_bad_win), "%s/badwin.aysn", tmpdir);
+  snprintf(sf_inc, sizeof(sf_inc), "%s/inc.aysn", tmpdir);
+
+  uint32_t c1 = ayana_snap_rle_compress(exp1, ps, cbuf, ps);
+  uint8_t *cbuf3 = (uint8_t *)malloc(ps);
+  uint32_t c3 = ayana_snap_rle_compress(exp3, ps, cbuf3, ps);
+
+  struct ayana_snap_header sh;
+  memset(&sh, 0, sizeof(sh));
+  sh.magic = AYANA_SNAP_MAGIC; sh.version = AYANA_SNAP_VERSION;
+  sh.generation = 1u; sh.flags = AYANA_SNAP_F_CONSISTENT;
+  sh.page_size = ps; sh.proc_count = 1u; sh.total_pages = 4u;
+
+  struct ayana_snap_proc_hdr ph;
+  memset(&ph, 0, sizeof(ph));
+  ph.pid_virt = 100u; ph.vma_count = 1u; ph.fd_count = 0u; ph.page_count = 4u;
+  snprintf(ph.uts_nodename, sizeof(ph.uts_nodename), "restored-box");
+
+  struct ayana_snap_vma vma;
+  memset(&vma, 0, sizeof(vma));
+  vma.start = (uint64_t)(uintptr_t)region;
+  vma.end = vma.start + (uint64_t)ps * 4ULL;
+  vma.prot = 3u; vma.page_count = 4u;
+
+  struct ayana_snap_page_desc pds[4];
+  memset(pds, 0, sizeof(pds));
+  pds[0].vaddr = vma.start;                  pds[0].kind = AYANA_PAGE_ZERO; pds[0].hash64 = 0ULL; pds[0].stored_len = 0u;
+  pds[1].vaddr = vma.start + ps;             pds[1].kind = AYANA_PAGE_RLE;  pds[1].hash64 = ayana_snap_page_hash64(exp1, ps); pds[1].stored_len = c1;
+  pds[2].vaddr = vma.start + (uint64_t)ps*2; pds[2].kind = AYANA_PAGE_RAW;  pds[2].hash64 = ayana_snap_page_hash64(exp2, ps); pds[2].stored_len = ps;
+  pds[3].vaddr = vma.start + (uint64_t)ps*3; pds[3].kind = AYANA_PAGE_RLE;  pds[3].hash64 = ayana_snap_page_hash64(exp3, ps); pds[3].stored_len = c3;
+
+  int fd = open(sf_ok, O_CREAT | O_RDWR | O_TRUNC, 0600);
+  if (fd >= 0) {
+    write_exact(fd, &sh, sizeof(sh));
+    write_exact(fd, &ph, sizeof(ph));
+    write_exact(fd, &vma, sizeof(vma));
+    write_exact(fd, &pds[0], sizeof(pds[0]));
+    write_exact(fd, &pds[1], sizeof(pds[1])); write_exact(fd, cbuf, c1);
+    write_exact(fd, &pds[2], sizeof(pds[2])); write_exact(fd, exp2, ps);
+    write_exact(fd, &pds[3], sizeof(pds[3])); write_exact(fd, cbuf3, c3);
+    lseek(fd, 0, SEEK_SET);
+  }
+  long rst_ok = (fd >= 0 && reg_ok) ? ayana_engine_restore(&t, fd) : -1;
+  if (fd >= 0) close(fd);
+
+  struct ayana_utsname u_after;
+  memset(&u_after, 0, sizeof(u_after));
+  long un_rc = ayana_engine_syscall(&t, 160, (long[6]){(long)(uintptr_t)&u_after, 0, 0, 0, 0, 0}, 0);
+  int bytes_ok = (reg_ok &&
+                  memcmp(region, exp0, ps) == 0 &&
+                  memcmp(region + ps, exp1, ps) == 0 &&
+                  memcmp(region + (size_t)ps * 2u, exp2, ps) == 0 &&
+                  memcmp(region + (size_t)ps * 3u, exp3, ps) == 0);
+
+  struct ayana_snap_header shi = sh;
+  shi.generation = 2u; shi.parent_gen = 1u; shi.flags = AYANA_SNAP_F_INCREMENTAL | AYANA_SNAP_F_CONSISTENT;
+  shi.total_pages = 1u;
+  struct ayana_snap_proc_hdr phi = ph; phi.page_count = 1u;
+  struct ayana_snap_page_desc pdi;
+  memset(&pdi, 0, sizeof(pdi));
+  pdi.vaddr = vma.start + ps; pdi.kind = AYANA_PAGE_SAME_AS_PARENT;
+  pdi.hash64 = ayana_snap_page_hash64(exp1, ps);
+  int fdi = open(sf_inc, O_CREAT | O_RDWR | O_TRUNC, 0600);
+  if (fdi >= 0) {
+    write_exact(fdi, &shi, sizeof(shi));
+    write_exact(fdi, &phi, sizeof(phi));
+    write_exact(fdi, &vma, sizeof(vma));
+    write_exact(fdi, &pdi, sizeof(pdi));
+    lseek(fdi, 0, SEEK_SET);
+  }
+  long rst_inc_ok = (fdi >= 0) ? ayana_engine_restore(&t, fdi) : -1;
+  if (fdi >= 0) close(fdi);
+
+  struct ayana_snap_page_desc pd_bad = pds[2];
+  pd_bad.hash64 ^= 1ULL;
+  struct ayana_snap_header shb = sh; shb.total_pages = 1u;
+  struct ayana_snap_proc_hdr phb = ph; phb.page_count = 1u;
+  int fdb = open(sf_bad_hash, O_CREAT | O_RDWR | O_TRUNC, 0600);
+  if (fdb >= 0) {
+    write_exact(fdb, &shb, sizeof(shb));
+    write_exact(fdb, &phb, sizeof(phb));
+    write_exact(fdb, &vma, sizeof(vma));
+    write_exact(fdb, &pd_bad, sizeof(pd_bad));
+    write_exact(fdb, exp2, ps);
+    lseek(fdb, 0, SEEK_SET);
+  }
+  long rst_bad_hash = (fdb >= 0) ? ayana_engine_restore(&t, fdb) : 0;
+  if (fdb >= 0) close(fdb);
+
+  struct ayana_snap_vma vma_win = vma;
+  vma_win.start = AYANA_WINDOW_BASE_64 + 0x10000ULL;
+  vma_win.end = vma_win.start + ps;
+  int fdw = open(sf_bad_win, O_CREAT | O_RDWR | O_TRUNC, 0600);
+  if (fdw >= 0) {
+    write_exact(fdw, &shb, sizeof(shb));
+    write_exact(fdw, &phb, sizeof(phb));
+    write_exact(fdw, &vma_win, sizeof(vma_win));
+    lseek(fdw, 0, SEEK_SET);
+  }
+  long rst_bad_win = (fdw >= 0) ? ayana_engine_restore(&t, fdw) : 0;
+  if (fdw >= 0) close(fdw);
+
+  check("s10b-4: ayana_engine_restore restores ZERO/RLE/RAW + unmapped page + UTS, validates incremental, rejects hash(-EIO) & window(-EINVAL)",
+        rst_ok == 4 && bytes_ok && un_rc == 0 && strcmp(u_after.nodename, "restored-box") == 0 &&
+        rst_inc_ok == 1 && rst_bad_hash == -EIO && rst_bad_win == -EINVAL);
+
+  if (reg_ok) munmap(region, (size_t)ps * 4u);
+  free(exp0); free(exp1); free(exp2); free(exp3); free(cbuf); free(cbuf3);
+  unlink(sf_ok); unlink(sf_bad_hash); unlink(sf_bad_win); unlink(sf_inc); rmdir(tmpdir);
+}
+
+int main(void) {
+  test_s10b_1_to_3_and_5_keeper();
+  test_s10b_4_engine_restore();
+
+  printf("  step10b_host: %d checks, %d failures\n", g_checks, g_failures);
+  if (g_failures != 0) {
+    printf("test_step10b_host: FAIL\n");
+    return 1;
+  }
+  printf("test_step10b_host: OK\n");
+  return 0;
+}

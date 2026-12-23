@@ -15,6 +15,7 @@
 #define AYANA_SNAP_VERSION        1u
 
 #define AYANA_SNAP_F_INCREMENTAL  (1u << 0)
+#define AYANA_SNAP_F_CONSISTENT   (1u << 1)
 
 #define AYANA_PAGE_ZERO           0u
 #define AYANA_PAGE_SAME_AS_PARENT 1u

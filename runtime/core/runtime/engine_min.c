@@ -34,6 +34,7 @@
 #include "ayana/dispatch.h"
 #include "ayana/engine.h"
 #include "ayana/engine_min.h"
+#include "ayana/snapshot.h"
 #include "ayana/fd_policy.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/mount.h"
@@ -212,6 +213,8 @@
 #define E_NOENT     2
 #define E_SRCH      3
 #define E_NOEXEC    8
+#define E_INTR      4
+#define E_IO        5
 #define E_BADF      9
 #define E_AGAIN     11
 #define E_CHILD     10
@@ -774,9 +777,155 @@ void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *u
   (void)t; (void)sig; (void)si; (void)uctx;
 }
 
+static __attribute__((noinline))
+long snap_read_exact_gate(struct ayana_thread *t, int fd, void *dst, uint64_t len) {
+  uint8_t *p = (uint8_t *)dst;
+  uint64_t done = 0ULL;
+  while (done < len) {
+    long r = t->ops->gate(NR_READ, (long)fd, (long)(uintptr_t)(p + done),
+                          (long)(len - done), 0, 0, 0);
+    if (r == -E_INTR) continue;
+    if (r < 0) return r;
+    if (r == 0) return -E_IO;
+    done += (uint64_t)r;
+  }
+  return 0;
+}
+
+static __attribute__((noinline))
+long snap_write_page_user(struct ayana_thread *t, uint64_t vaddr,
+                          const void *src, uint32_t page_size) {
+  long cr = t->ops->copy_to_user((void *)(uintptr_t)vaddr, src, (uint64_t)page_size);
+  if (cr == 0) return 0;
+  if (cr != -E_FAULT) return cr;
+  /* Unmapped target page: map anonymous RW page at exact vaddr (never MAP_FIXED over existing). */
+  long mr = t->ops->gate(NR_MMAP, (long)vaddr, (long)page_size,
+                         3L /* PROT_READ | PROT_WRITE */,
+                         0x100022L /* MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE */,
+                         -1L, 0L);
+  if (mr < 0 && mr >= -4095L) return mr;
+  if ((uint64_t)mr != vaddr) return -E_IO;
+  return t->ops->copy_to_user((void *)(uintptr_t)vaddr, src, (uint64_t)page_size);
+}
+
+static __attribute__((noinline))
+long snap_restore_pages(struct ayana_thread *t, int reader_fd, uint32_t page_size,
+                        uint32_t page_count, uint8_t *pbuf, uint8_t *cbuf,
+                        uint64_t *out_restored) {
+  uint64_t restored = 0ULL;
+  for (uint32_t i = 0u; i < page_count; i++) {
+    struct ayana_snap_page_desc pd;
+    long rr = snap_read_exact_gate(t, reader_fd, &pd, sizeof(pd));
+    if (rr < 0) return rr;
+    if ((pd.vaddr & ((uint64_t)page_size - 1ULL)) != 0ULL) return -E_INVAL;
+    if (ayana_snap_is_excluded_vma(pd.vaddr, pd.vaddr + (uint64_t)page_size,
+                                   t->window_base, t->window_size)) {
+      return -E_INVAL;
+    }
+    if (pd.kind == AYANA_PAGE_ZERO) {
+      if (pd.stored_len != 0u) return -E_INVAL;
+      ayana_memset(pbuf, 0, page_size);
+      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
+      if (wr < 0) return wr;
+      restored++;
+    } else if (pd.kind == AYANA_PAGE_RAW) {
+      if (pd.stored_len != page_size) return -E_INVAL;
+      rr = snap_read_exact_gate(t, reader_fd, pbuf, page_size);
+      if (rr < 0) return rr;
+      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
+      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
+      if (wr < 0) return wr;
+      restored++;
+    } else if (pd.kind == AYANA_PAGE_RLE) {
+      if (pd.stored_len == 0u || pd.stored_len > page_size) return -E_INVAL;
+      rr = snap_read_exact_gate(t, reader_fd, cbuf, pd.stored_len);
+      if (rr < 0) return rr;
+      uint32_t dlen = ayana_snap_rle_decompress(cbuf, pd.stored_len, pbuf, page_size);
+      if (dlen != page_size) return -E_IO;
+      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
+      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
+      if (wr < 0) return wr;
+      restored++;
+    } else if (pd.kind == AYANA_PAGE_SAME_AS_PARENT) {
+      if (pd.stored_len != 0u) return -E_INVAL;
+      long cf = t->ops->copy_from_user(pbuf, (const void *)(uintptr_t)pd.vaddr, page_size);
+      if (cf < 0) return cf;
+      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
+      restored++;
+    } else {
+      return -E_INVAL;
+    }
+  }
+  if (out_restored) *out_restored = restored;
+  return 0;
+}
+
 long ayana_engine_restore(struct ayana_thread *t, int reader_fd) {
-  (void)t; (void)reader_fd;
-  return -E_NOSYS;
+  if (!t || !t->ops || !t->ops->gate || !t->ops->copy_to_user || !t->ops->copy_from_user) {
+    return -E_INVAL;
+  }
+  if (reader_fd < 0) return -E_BADF;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  struct ayana_arena *ar = t->arena ? (struct ayana_arena *)t->arena : (ctx ? ctx->main_arena : NULL);
+  if (!ar) return -E_NOMEM;
+
+  struct ayana_snap_header hdr;
+  long rr = snap_read_exact_gate(t, reader_fd, &hdr, sizeof(hdr));
+  if (rr < 0) return rr;
+  if (ayana_snap_validate_header(&hdr) != 0 || hdr.proc_count == 0u) return -E_INVAL;
+
+  struct ayana_snap_proc_hdr *ph =
+      (struct ayana_snap_proc_hdr *)ayana_arena_alloc(ar, sizeof(*ph));
+  if (!ph) return -E_NOMEM;
+  rr = snap_read_exact_gate(t, reader_fd, ph, sizeof(*ph));
+  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
+
+  /* Validate all VMA headers (never allow runtime window overlap). */
+  struct ayana_snap_vma *vma = (struct ayana_snap_vma *)ayana_arena_alloc(ar, sizeof(*vma));
+  if (!vma) { ayana_arena_free(ar, ph, sizeof(*ph)); return -E_NOMEM; }
+  for (uint32_t vi = 0u; vi < ph->vma_count; vi++) {
+    rr = snap_read_exact_gate(t, reader_fd, vma, sizeof(*vma));
+    if (rr < 0) break;
+    if (ayana_snap_is_excluded_vma(vma->start, vma->end, t->window_base, t->window_size)) {
+      rr = -E_INVAL;
+      break;
+    }
+  }
+  ayana_arena_free(ar, vma, sizeof(*vma));
+  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
+
+  /* Skip serialized FD descriptors for now (validated structurally). */
+  struct ayana_snap_fd *sfd = (struct ayana_snap_fd *)ayana_arena_alloc(ar, sizeof(*sfd));
+  if (!sfd) { ayana_arena_free(ar, ph, sizeof(*ph)); return -E_NOMEM; }
+  for (uint32_t fi = 0u; fi < ph->fd_count; fi++) {
+    rr = snap_read_exact_gate(t, reader_fd, sfd, sizeof(*sfd));
+    if (rr < 0) break;
+  }
+  ayana_arena_free(ar, sfd, sizeof(*sfd));
+  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
+
+  uint32_t ps = hdr.page_size;
+  uint8_t *pbuf = (uint8_t *)ayana_arena_alloc(ar, ps);
+  uint8_t *cbuf = (uint8_t *)ayana_arena_alloc(ar, ps);
+  if (!pbuf || !cbuf) {
+    if (pbuf) ayana_arena_free(ar, pbuf, ps);
+    if (cbuf) ayana_arena_free(ar, cbuf, ps);
+    ayana_arena_free(ar, ph, sizeof(*ph));
+    return -E_NOMEM;
+  }
+
+  uint64_t restored = 0ULL;
+  rr = snap_restore_pages(t, reader_fd, ps, ph->page_count, pbuf, cbuf, &restored);
+  ayana_arena_free(ar, pbuf, ps);
+  ayana_arena_free(ar, cbuf, ps);
+
+  if (rr == 0 && ctx && ph->uts_nodename[0] != '\0') {
+    size_t nl = ayana_strnlen(ph->uts_nodename, AYANA_UTS_NAME_LEN - 1u);
+    ayana_memcpy(ctx->uts.nodename, ph->uts_nodename, nl);
+    ctx->uts.nodename[nl] = '\0';
+  }
+  ayana_arena_free(ar, ph, sizeof(*ph));
+  return (rr < 0) ? rr : (long)restored;
 }
 
 static inline int is_platform_blocked(const struct ayana_thread *t, long nr) {

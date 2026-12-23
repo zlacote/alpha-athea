@@ -108,7 +108,9 @@ internal class RootfsInstaller(private val context: Context) {
                 "  printf '  cache clear               Clear cached .sites files from the hidden cache\\n'\n" +
                 "  printf '  snapshot save [full|inc]  Save a container snapshot (default: full)\\n'\n" +
                 "  printf '  snapshot list             List saved container snapshots\\n'\n" +
+                "  printf '  snapshot verify <gen>     Verify header, RLE, and 64-bit page hashes\\n'\n" +
                 "  printf '  snapshot delete <gen|all> Delete a saved snapshot generation or all\\n'\n" +
+                "  printf '  pageout                   Ring doorbell pageout across container processes\\n'\n" +
                 "  exit 0\n" +
                 "fi\n" +
                 "if [ \"\$1\" = \"status\" ] && [ \$# -eq 1 ]; then\n" +

@@ -379,11 +379,11 @@ static void test_s10a_2_to_5_keeper_ctl_and_snapshots(void) {
                    "changed=%llu zero=%*u same=%llu", &s3_chg, &s3_same) == 2);
 
   check("s10a-5: full + incremental snapshot save/list/delete works end-to-end with compression & dedup",
-        pm_ok && rc_s1 > 0 && strstr(r_s1, "gen=1 kind=full parent=0 procs=1") != NULL &&
+        pm_ok && rc_s1 > 0 && strstr(r_s1, "gen=1 kind=full consistent=yes parent=0 procs=1") != NULL &&
         p1 && s1_chg > 0ULL && s1_zero >= 1ULL && s1_cmp < s1_raw &&
-        rc_s2 > 0 && strstr(r_s2, "gen=2 kind=inc parent=1") != NULL &&
+        rc_s2 > 0 && strstr(r_s2, "gen=2 kind=inc consistent=yes parent=1") != NULL &&
         p2 && s2_same > 0ULL && s2_chg < s1_chg &&
-        rc_s3 > 0 && strstr(r_s3, "gen=3 kind=inc parent=2") != NULL &&
+        rc_s3 > 0 && strstr(r_s3, "gen=3 kind=inc consistent=yes parent=2") != NULL &&
         p3 && s3_same > 0ULL && s3_chg >= 1ULL &&
         rc_ls > 0 && strstr(r_ls, "snapshots=3") != NULL &&
         rc_d2 > 0 && strstr(r_d2, "deleted=1") != NULL && rc_d_miss == -ENOENT &&
