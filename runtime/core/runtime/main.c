@@ -1080,6 +1080,8 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     __atomic_store_n(&t->header->pending_exit_work, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->stop_state, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->parked_threads, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->header->pageout_req, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->header->pageout_ack, 0ULL, __ATOMIC_RELEASE);
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }

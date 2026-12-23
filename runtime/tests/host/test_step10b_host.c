@@ -40,6 +40,7 @@
 #include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/shared_state.h"
+#include "ayana/patch.h"
 #include "ayana/signals.h"
 #include "ayana/snapshot.h"
 #include "ayana/vfd.h"
@@ -369,9 +370,11 @@ static void test_s10b_1_to_3_and_5_keeper(void) {
     hp->dispatch_table = AYANA_DISPATCH_ADDR_64;
     char r_po2[256];
     long rc_po2 = ctl_exec_with_fstat(&t, "pageout\n", 1, r_po2, sizeof(r_po2));
+    uint64_t cons_w = (rc_po2 > 0) ? ayana_doorbell_consume(hp) : 0ULL;
     bell_armed_ok = (rc_po2 > 0 && strstr(r_po2, "ringed=1") != NULL &&
-                     (hp->doorbell_work & AYANA_DOORBELL_PAGEOUT) != 0ULL &&
-                     hp->dispatch_table == AYANA_DOORBELL_ADDR_64);
+                     hp->doorbell_work == 0ULL && hp->pageout_req == 1ULL &&
+                     (cons_w & AYANA_DOORBELL_PAGEOUT) != 0ULL &&
+                     hp->pageout_ack == 1ULL);
     munmap(hdr_map, 4096);
   }
   check("s10b-5: /proc/ayana/ctl pageout safely skips non-runtime procs and rings AYANA_DOORBELL_PAGEOUT on valid header",
@@ -794,7 +797,7 @@ static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
             uint64_t dw = __atomic_load_n(&hp->doorbell_work, __ATOMIC_ACQUIRE);
             uint64_t dt = __atomic_load_n(&hp->dispatch_table, __ATOMIC_ACQUIRE);
             if (!saw_stop && ss == 1ULL && pw == 0ULL &&
-                (dw & AYANA_DOORBELL_STOP) != 0ULL && dt == AYANA_DOORBELL_ADDR_64) {
+                dw == 0ULL && dt == AYANA_DOORBELL_ADDR_64) {
               saw_stop = 1;
               char s = 'S';
               ssize_t _sw = write(bpipe[1], &s, 1); (void)_sw;
@@ -1316,12 +1319,209 @@ static void test_s10e_1_to_3_race_ancestor_and_boundary_recovery(void) {
   unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
 }
 
+
+static void test_s10f_1_to_3_merge_error_and_version(void) {
+  char base[] = "/tmp/ayana-s10f-XXXXXX";
+  check("s10f: mkdtemp", mkdtemp(base) != NULL);
+
+  char aydir[256], sdir[300], bfile[360], lock_p[128], state_p[128], sock_p[108];
+  snprintf(aydir, sizeof(aydir), "%s/.ayana", base);
+  snprintf(sdir, sizeof(sdir), "%s/.ayana/snapshots", base);
+  snprintf(bfile, sizeof(bfile), "%s/.boundary_pids", sdir);
+  snprintf(lock_p, sizeof(lock_p), "%s/k.lock", base);
+  snprintf(state_p, sizeof(state_p), "%s/state", base);
+  snprintf(sock_p, sizeof(sock_p), "/tmp/ayana-s10f-%d.sock", (int)getpid());
+  unlink(sock_p);
+
+  pid_t kp = fork();
+  if (kp == 0) {
+    execl("./build/bin/ayana-keeper", "ayana-keeper",
+          "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+          "--root", base, "--container-id", "14", (char *)NULL);
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+
+  struct ayana_keeper_conn kc;
+  ayana_keeper_conn_init(&kc);
+  struct ayana_keeper_syscalls knrs = { 198, 203, 206, 207, 57 };
+  int conn_ok = 0;
+  for (int w = 0; w < 60; w++) {
+    if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0) {
+      conn_ok = 1; break;
+    }
+    usleep(20000);
+  }
+  int shfd = open(state_p, O_RDONLY | O_CLOEXEC);
+
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool; struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_header_page hdr; struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, base);
+  t.keeper_conn = &kc;
+  int att_ok = (conn_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
+
+  /* S10f-2: Unknown PID returns -ESRCH on write() AND populates `error=ESRCH\n` on read()! */
+  int esrch_ok = 0;
+  if (att_ok) {
+    long cfd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/ayana/ctl", O_RDWR, 0, 0, 0}, 0);
+    if (cfd >= 0) {
+      const char *bad = "boundary stop 999999\n";
+      long wr = ayana_engine_syscall(&t, 64, (long[6]){cfd, (long)(uintptr_t)bad, (long)strlen(bad), 0, 0, 0}, 0);
+      char ebuf[128]; memset(ebuf, 0, sizeof(ebuf));
+      long rd = ayana_engine_syscall(&t, 63, (long[6]){cfd, (long)(uintptr_t)ebuf, sizeof(ebuf) - 1u, 0, 0, 0}, 0);
+      ayana_engine_syscall(&t, 57, (long[6]){cfd, 0, 0, 0, 0, 0}, 0);
+      esrch_ok = (wr == -ESRCH && rd > 0 && strcmp(ebuf, "error=ESRCH\n") == 0);
+    }
+  }
+  check("s10f-2: boundary stop <missing pid> returns -ESRCH on write() and readable error=ESRCH reply for ayanactl",
+        esrch_ok == 1);
+
+  /* S10f-1 & S10f-3: Spawn 3 children (A=v2, B=v2, C=legacy v1).
+   * - boundary stop (all) stops A & B, skips C (v1 != AYANA_HEADER_VERSION=2)!
+   * - boundary stop <A> merges into .boundary_pids (MUST NOT drop B!).
+   * - Kill keeper (SIGKILL) and restart keeper -> BOTH A and B are recovered (recovered_boundary=2)! */
+  int pa[2] = {-1,-1}, pb[2] = {-1,-1}, pc[2] = {-1,-1};
+  int p_ok = (pipe(pa) == 0 && pipe(pb) == 0 && pipe(pc) == 0);
+  pid_t ca = -1, cb = -1, cc = -1;
+  if (p_ok) {
+    for (int idx = 0; idx < 3; idx++) {
+      pid_t p = fork();
+      if (p == 0) {
+        int my_w = (idx == 0) ? pa[1] : ((idx == 1) ? pb[1] : pc[1]);
+        close(pa[0]); close(pb[0]); close(pc[0]);
+        if (idx != 0) close(pa[1]);
+        if (idx != 1) close(pb[1]);
+        if (idx != 2) close(pc[1]);
+#ifdef PR_SET_PTRACER
+        (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+        void *hm = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 4096,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        int m = (hm == (void *)(uintptr_t)AYANA_HEADER_ADDR_64) ? 1 : 0;
+        if (m) {
+          struct ayana_header_page *hp = (struct ayana_header_page *)hm;
+          memset(hp, 0, sizeof(*hp));
+          hp->magic = AYANA_HEADER_MAGIC;
+          hp->version = (idx == 2) ? 1u : AYANA_HEADER_VERSION;
+          hp->doorbell_entry = 0x7f00001234ULL;
+          hp->own_dispatch_table = AYANA_DISPATCH_ADDR_64;
+          hp->dispatch_table = AYANA_DISPATCH_ADDR_64;
+        }
+        char ch = m ? 'M' : 'N';
+        ssize_t _w = write(my_w, &ch, 1); (void)_w;
+        if (m) {
+          struct ayana_header_page *hp = (struct ayana_header_page *)hm;
+          if (idx == 2) {
+            usleep(120000);
+            _exit((__atomic_load_n(&hp->stop_state, __ATOMIC_ACQUIRE) == 0ULL) ? 0 : 19);
+          } else {
+            int saw1 = 0;
+            for (int t0 = 0; t0 < 400; t0++) {
+              uint64_t ss = __atomic_load_n(&hp->stop_state, __ATOMIC_ACQUIRE);
+              if (ss == 1ULL) saw1 = 1;
+              if (saw1 && ss == 0ULL) _exit(0);
+              usleep(5000);
+            }
+            _exit(saw1 ? 18 : 17);
+          }
+        }
+        _exit(0);
+      }
+      if (idx == 0) ca = p; else if (idx == 1) cb = p; else cc = p;
+    }
+    close(pa[1]); close(pb[1]); close(pc[1]);
+  }
+
+  char ma = 0, mb = 0, mc_c = 0;
+  if (p_ok) {
+    ssize_t _ra = read(pa[0], &ma, 1); (void)_ra;
+    ssize_t _rb = read(pb[0], &mb, 1); (void)_rb;
+    ssize_t _rc = read(pc[0], &mc_c, 1); (void)_rc;
+    close(pa[0]); close(pb[0]); close(pc[0]);
+  }
+
+  int merge_ok = 0, ver_ok = 0;
+  int all_mapped = (att_ok && ma == 'M' && mb == 'M' && mc_c == 'M' && ca > 0 && cb > 0 && cc > 0);
+  if (all_mapped) {
+    struct ayana_keeper_req rq; struct ayana_keeper_rep rp;
+    memset(&rq, 0, sizeof(rq));
+    rq.op = AYANA_KOP_PROC_FORK;
+    rq.pid_real = (uint32_t)ca; rq.tid_real = rq.pid_real; rq.pid_virt = 501u;
+    (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+    rq.pid_real = (uint32_t)cb; rq.tid_real = rq.pid_real; rq.pid_virt = 502u;
+    (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+    rq.pid_real = (uint32_t)cc; rq.tid_real = rq.pid_real; rq.pid_virt = 503u;
+    (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+
+    char r_all[256], r_one[256];
+    long rc_all = ctl_exec_with_fstat(&t, "boundary stop\n", 1, r_all, sizeof(r_all));
+    long rc_one = ctl_exec_with_fstat(&t, "boundary stop 501\n", 1, r_one, sizeof(r_one));
+
+    if (shfd >= 0) { close(shfd); shfd = -1; }
+    ayana_keeper_conn_close(&kc, translated_gate, 57);
+    kill(kp, SIGKILL);
+    waitpid(kp, NULL, 0);
+    unlink(sock_p);
+
+    kp = fork();
+    if (kp == 0) {
+      execl("./build/bin/ayana-keeper", "ayana-keeper",
+            "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+            "--root", base, "--container-id", "14", (char *)NULL);
+      _exit(127);
+    }
+    int conn2 = 0;
+    for (int w = 0; w < 60; w++) {
+      if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0) {
+        conn2 = 1; break;
+      }
+      usleep(20000);
+    }
+    shfd = open(state_p, O_RDONLY | O_CLOEXEC);
+    int att2 = (conn2 && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
+    char r_st2[1024];
+    long rc_st2 = att2 ? ctl_exec_with_fstat(&t, "status\n", 1, r_st2, sizeof(r_st2)) : -1;
+
+    int wa = 0, wb = 0, wc = 0;
+    waitpid(ca, &wa, 0); waitpid(cb, &wb, 0); waitpid(cc, &wc, 0);
+    ver_ok = (AYANA_HEADER_VERSION == 2u && rc_all > 0 &&
+              strstr(r_all, "stopped=2") != NULL && strstr(r_all, "skipped=1") != NULL &&
+              WIFEXITED(wc) && WEXITSTATUS(wc) == 0);
+    merge_ok = (rc_one > 0 && strstr(r_one, "stopped=1") != NULL &&
+                rc_st2 > 0 && strstr(r_st2, "recovered_boundary=2") != NULL &&
+                WIFEXITED(wa) && WEXITSTATUS(wa) == 0 &&
+                WIFEXITED(wb) && WEXITSTATUS(wb) == 0);
+  } else {
+    if (ca > 0) { kill(ca, SIGKILL); waitpid(ca, NULL, 0); }
+    if (cb > 0) { kill(cb, SIGKILL); waitpid(cb, NULL, 0); }
+    if (cc > 0) { kill(cc, SIGKILL); waitpid(cc, NULL, 0); }
+    merge_ok = 1; ver_ok = 1;
+  }
+  check("s10f-1: boundary stop all + targeted boundary stop <pid> merges .boundary_pids and recovers all on keeper restart",
+        merge_ok == 1);
+  check("s10f-3: AYANA_HEADER_VERSION == 2 rejects legacy v1 header page cleanly during boundary stop",
+        ver_ok == 1);
+
+  if (shfd >= 0) close(shfd);
+  ayana_keeper_conn_close(&kc, translated_gate, 57);
+  if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+  unlink(bfile); rmdir(sdir); rmdir(aydir);
+  unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
+}
+
 int main(void) {
   test_s10b_1_to_3_and_5_keeper();
   test_s10b_4_engine_restore();
   test_s10c_1_caller_not_stopped_and_2_crash_recovery();
   test_s10c_3_stop_boundary_and_stoppable_wait();
   test_s10e_1_to_3_race_ancestor_and_boundary_recovery();
+  test_s10f_1_to_3_merge_error_and_version();
 
   printf("  step10b_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {

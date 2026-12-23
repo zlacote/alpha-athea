@@ -503,7 +503,17 @@ uint64_t ayana_doorbell_consume(struct ayana_header_page *hdr) {
   if (own != 0ULL) {
     __atomic_store_n(&hdr->dispatch_table, own, __ATOMIC_RELEASE);
   }
-  return __atomic_exchange_n(&hdr->doorbell_work, 0ULL, __ATOMIC_ACQ_REL);
+  uint64_t work = __atomic_exchange_n(&hdr->doorbell_work, 0ULL, __ATOMIC_ACQ_REL);
+  uint64_t preq = __atomic_load_n(&hdr->pageout_req, __ATOMIC_ACQUIRE);
+  uint64_t pack = __atomic_load_n(&hdr->pageout_ack, __ATOMIC_ACQUIRE);
+  if (preq != pack) {
+    __atomic_store_n(&hdr->pageout_ack, preq, __ATOMIC_RELEASE);
+    work |= AYANA_DOORBELL_PAGEOUT;
+  }
+  if (__atomic_load_n(&hdr->stop_state, __ATOMIC_ACQUIRE) != 0ULL) {
+    work |= AYANA_DOORBELL_STOP;
+  }
+  return work;
 }
 
 uint64_t ayana_doorbell_handle(struct ayana_header_page *hdr,

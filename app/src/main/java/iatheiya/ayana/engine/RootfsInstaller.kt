@@ -120,9 +120,14 @@ internal class RootfsInstaller(private val context: Context) {
                 "fi\n" +
                 "cmd=\"\$*\"\n" +
                 "exec 3<>\"\$CTL\"\n" +
-                "printf '%s\\n' \"\$cmd\" >&3\n" +
-                "cat <&3\n" +
-                "exec 3<&-\n"
+                "if printf '%s\\n' \"\$cmd\" >&3 2>/dev/null; then\n" +
+                "  cat <&3\n" +
+                "  exec 3<&-\n" +
+                "else\n" +
+                "  cat <&3 >&2\n" +
+                "  exec 3<&-\n" +
+                "  exit 1\n" +
+                "fi\n"
             ).toByteArray(StandardCharsets.UTF_8)
         val ctlFile = File(rootfsDir, "usr/local/bin/ayanactl")
         writeBytesIfChanged(ctlFile, script, 0x1ed) // 0755
