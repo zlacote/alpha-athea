@@ -540,12 +540,62 @@ static void test_d7_robust_list_exit_walk(void) {
         t.robust_list_head == 0ULL && t.robust_list_len == 0ULL);
 }
 
+static long g_d7e_exit_nr = -1;
+static int  g_d7e_futex_wakes = 0;
+
+static long d7e_mock_exit_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a0; (void)a2; (void)a3; (void)a4; (void)a5;
+  if (nr == 93 || nr == 94) {
+    g_d7e_exit_nr = nr;
+    return 0;
+  }
+  if (nr == 98 && (a1 == 1 || a1 == 129)) {
+    g_d7e_futex_wakes++;
+    return 1;
+  }
+  return 0;
+}
+
+static void test_d7e_exit_syscall_wiring(void) {
+  struct ayana_runtime_ops mock_ops = { d7e_mock_exit_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct { uint64_t next; uint32_t futex_word; uint32_t pad; } n1, n2;
+  struct { uint64_t next; int64_t futex_offset; uint64_t list_op_pending; } h1, h2;
+
+  g_d7e_exit_nr = -1; g_d7e_futex_wakes = 0;
+  n1.next = (uint64_t)(uintptr_t)&h1; n1.futex_word = 777u | FUTEX_WAITERS;
+  h1.next = (uint64_t)(uintptr_t)&n1; h1.futex_offset = 8; h1.list_op_pending = 0ULL;
+  struct ayana_thread t1;
+  memset(&t1, 0, sizeof(t1));
+  t1.ops = &mock_ops; t1.tid_real = 777u; t1.tid_virt = 777u;
+  long s1 = ayana_engine_syscall(&t1, 99, (long[6]){(long)(uintptr_t)&h1, 24, 0, 0, 0, 0}, 0);
+  long e1 = ayana_engine_syscall(&t1, 93, (long[6]){0, 0, 0, 0, 0, 0}, 0);
+  int ok_exit = (s1 == 0 && e1 == 0 && g_d7e_exit_nr == 93 &&
+                 n1.futex_word == (FUTEX_WAITERS | FUTEX_OWNER_DIED) &&
+                 g_d7e_futex_wakes >= 1 && t1.robust_list_head == 0ULL);
+
+  g_d7e_exit_nr = -1; g_d7e_futex_wakes = 0;
+  n2.next = (uint64_t)(uintptr_t)&h2; n2.futex_word = 888u | FUTEX_WAITERS;
+  h2.next = (uint64_t)(uintptr_t)&n2; h2.futex_offset = 8; h2.list_op_pending = 0ULL;
+  struct ayana_thread t2;
+  memset(&t2, 0, sizeof(t2));
+  t2.ops = &mock_ops; t2.tid_real = 888u; t2.tid_virt = 888u;
+  long s2 = ayana_engine_syscall(&t2, 99, (long[6]){(long)(uintptr_t)&h2, 24, 0, 0, 0, 0}, 0);
+  long e2 = ayana_engine_syscall(&t2, 94, (long[6]){0, 0, 0, 0, 0, 0}, 0);
+  int ok_eg = (s2 == 0 && e2 == 0 && g_d7e_exit_nr == 94 &&
+               n2.futex_word == (FUTEX_WAITERS | FUTEX_OWNER_DIED) &&
+               g_d7e_futex_wakes >= 1 && t2.robust_list_head == 0ULL);
+
+  check("d7e: ayana_engine_syscall(NR_EXIT=93 / NR_EXIT_GROUP=94) walks robust_list and wakes futex",
+        ok_exit && ok_eg);
+}
+
 int main(void) {
   test_d1_rt_signal_queue_64();
   test_d2_raised_capacities();
   test_d3_d4_d5_engine_syscalls();
   test_d6_keeper_long_root_and_4096_cache();
   test_d7_robust_list_exit_walk();
+  test_d7e_exit_syscall_wiring();
 
   printf("  round_d_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {

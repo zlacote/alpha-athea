@@ -26,6 +26,7 @@
 
 int ayana_vfd_is_generated_path(const char *p) {
   if (!p || p[0] != '/') return 0;
+  if (ayana_strcmp(p, "/dev/kmsg") == 0) return 1;
   if (ayana_strcmp(p, "/proc/uptime") == 0) return 1;
   if (ayana_strcmp(p, "/proc/loadavg") == 0) return 1;
   if (ayana_strcmp(p, "/proc/stat") == 0) return 1;
@@ -148,6 +149,26 @@ long ayana_vfd_read(struct ayana_keeper_conn *kc, uint64_t cookie,
                                      dst_buf, len, &got, NULL, gate, &mnrs);
   if (sr < 0) return sr;
   return (long)got;
+}
+
+long ayana_vfd_write(struct ayana_keeper_conn *kc, uint64_t cookie,
+                     const void *src_buf, uint32_t len,
+                     ayana_gate_fn gate, const struct ayana_vfd_syscalls *nrs) {
+  if (!kc || kc->fd < 0 || !src_buf || !gate || !nrs) return -E_INVAL;
+  if (len == 0u) return 0;
+  if (len > AYANA_KEEPER_MAX_IO) len = AYANA_KEEPER_MAX_IO;
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_VFD_WRITE;
+  req.arg0 = cookie;
+  req.arg2 = len;
+  struct ayana_keeper_msg_syscalls mnrs = { nrs->nr_sendmsg, nrs->nr_recvmsg };
+  long sr = ayana_keeper_conn_rpc_io(kc, &req, src_buf, len,
+                                     &rep, NULL, 0u, NULL, NULL, gate, &mnrs);
+  if (sr < 0) return sr;
+  return (long)rep.val0;
 }
 
 long ayana_vfd_lseek(struct ayana_keeper_conn *kc, uint64_t cookie,

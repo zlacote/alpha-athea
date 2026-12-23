@@ -223,6 +223,9 @@ struct keeper_ctx {
   uint32_t next_cache_tmp_seq;
   uint32_t overflow_logged;
   uint32_t hl_mutated;
+  char     kmsg_buf[16384];
+  uint32_t kmsg_len;
+  uint64_t kmsg_seq;
   pthread_mutex_t hl_mu;
   pthread_t recount_th;
   int      recount_started;
@@ -1494,6 +1497,59 @@ static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint
   return register_or_update_proc_ex(k, pid_real, pid_virt_req, ppid_virt, uid, gid, 0ULL);
 }
 
+static void kmsg_append_line(struct keeper_ctx *k, const char *raw, uint32_t raw_len) {
+  if (!k || !raw || raw_len == 0u) return;
+  uint32_t prio = 6u;
+  uint32_t start = 0u;
+  if (raw_len >= 3u && raw[0] == '<') {
+    uint32_t v = 0u;
+    uint32_t p = 1u;
+    while (p < raw_len && p < 5u && raw[p] >= '0' && raw[p] <= '9') {
+      v = v * 10u + (uint32_t)(raw[p] - '0');
+      p++;
+    }
+    if (p > 1u && p < raw_len && raw[p] == '>') {
+      prio = v;
+      start = p + 1u;
+    }
+  }
+  uint32_t mlen = (raw_len > start) ? (raw_len - start) : 0u;
+  while (mlen > 0u && (raw[start + mlen - 1u] == '\n' || raw[start + mlen - 1u] == '\r')) {
+    mlen--;
+  }
+  if (mlen > 512u) mlen = 512u;
+
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  int64_t usec = (int64_t)(now.tv_sec - k->start_ts.tv_sec) * 1000000LL +
+                 (int64_t)(now.tv_nsec - k->start_ts.tv_nsec) / 1000LL;
+  if (usec < 0) usec = 0;
+
+  char line[640];
+  int ln = snprintf(line, sizeof(line), "%u,%llu,%lld,-;%.*s\n",
+                    prio, (unsigned long long)k->kmsg_seq++, (long long)usec,
+                    (int)mlen, raw + start);
+  if (ln <= 0 || (size_t)ln >= sizeof(line)) return;
+
+  size_t need = (size_t)ln;
+  if (need >= sizeof(k->kmsg_buf)) return;
+  if ((size_t)k->kmsg_len + need >= sizeof(k->kmsg_buf)) {
+    size_t drop = (size_t)k->kmsg_len + need + 1u - sizeof(k->kmsg_buf);
+    if (drop < (size_t)k->kmsg_len) {
+      while (drop < (size_t)k->kmsg_len && k->kmsg_buf[drop - 1u] != '\n') drop++;
+    }
+    if (drop >= (size_t)k->kmsg_len) {
+      k->kmsg_len = 0u;
+    } else {
+      memmove(k->kmsg_buf, k->kmsg_buf + drop, (size_t)k->kmsg_len - drop);
+      k->kmsg_len -= (uint32_t)drop;
+    }
+  }
+  memcpy(k->kmsg_buf + k->kmsg_len, line, need);
+  k->kmsg_len += (uint32_t)need;
+  k->kmsg_buf[k->kmsg_len] = '\0';
+}
+
 static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *vs) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1526,7 +1582,15 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   }
 
   int n = 0;
-  if (strcmp(vs->path, "/proc/uptime") == 0) {
+  if (strcmp(vs->path, "/dev/kmsg") == 0) {
+    if (k->kmsg_len == 0u) {
+      kmsg_append_line(k, "Ayana container runtime initialized", 35u);
+    }
+    uint32_t cp = (k->kmsg_len < sizeof(vs->content) - 1u) ? k->kmsg_len : (uint32_t)(sizeof(vs->content) - 1u);
+    memcpy(vs->content, k->kmsg_buf, cp);
+    vs->content[cp] = '\0';
+    n = (int)cp;
+  } else if (strcmp(vs->path, "/proc/uptime") == 0) {
     n = snprintf(vs->content, sizeof(vs->content), "%.2f %.2f\n", up, up * 2.0);
   } else if (strcmp(vs->path, "/proc/loadavg") == 0) {
     n = snprintf(vs->content, sizeof(vs->content), "0.05 0.03 0.01 1/%u %u\n", alive, vs->owner_vpid);
@@ -1975,6 +2039,30 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       if (!use_off) vs->offset = off + send_n;
       rep.val0 = send_n;
       send_reply_io(cfd, &rep, send_n ? (vs->content + off) : NULL, send_n, -1);
+      break;
+    }
+
+    case AYANA_KOP_VFD_WRITE: {
+      uint64_t ck = req.arg0;
+      struct keeper_vfd_slot *vs = NULL;
+      for (uint32_t i = 0; i < k->vfds_cap; i++) {
+        if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
+      }
+      if (!vs) {
+        rep.status = -EBADF;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
+      if (strcmp(vs->path, "/dev/kmsg") != 0) {
+        rep.status = -EACCES;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
+      if (pay_len > 0u) {
+        kmsg_append_line(k, pay, pay_len);
+      }
+      rep.val0 = pay_len;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
       break;
     }
 

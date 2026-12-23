@@ -38,6 +38,7 @@ enum ayana_keeper_op {
   AYANA_KOP_PATCH_LEARN  = 19,
   AYANA_KOP_PROC_RESERVE = 20,
   AYANA_KOP_PROC_RELEASE = 21,
+  AYANA_KOP_VFD_WRITE    = 22,
 };
 
 struct ayana_keeper_req {

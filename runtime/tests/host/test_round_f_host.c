@@ -1,0 +1,339 @@
+/*
+ * Round F host test suite covering P3 platform-emulated syscalls (section 11):
+ *   F1: Memory policy hints (mbind, get_mempolicy, set_mempolicy, migrate_pages,
+ *       move_pages, set_mempolicy_home_node) + window overlap / invalid mode checks
+ *   F2: kcmp (KCMP_VM, KCMP_FILE on dup vs distinct open vs O_RDONLY/O_RDWR,
+ *       reserved fd -> -EBADF, unknown pid -> -ESRCH, KCMP_EPOLL_TFD -> -EOPNOTSUPP)
+ *   F3: Keyrings (add_key, request_key, keyctl READ/UPDATE/DESCRIBE/SEARCH/
+ *       REVOKE/CLEAR/INVALIDATE, -ENOKEY, -EKEYREVOKED)
+ *   F4: fanotify_init & fanotify_mark (FAN_CLASS_NOTIF over inotify with
+ *       virtual mount path resolution, FAN_CLASS_CONTENT/MARK_MOUNT -> -EOPNOTSUPP)
+ *   F5: syslog(2) (SIZE_BUFFER, SIZE_UNREAD, READ_ALL, invalid action)
+ *   F6: /dev/kmsg generated VFD via live keeper (initial banner, write + read back,
+ *       read-only /proc/uptime rejects write with -EACCES)
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "ayana/abi.h"
+#include "ayana/alloc.h"
+#include "ayana/engine.h"
+#include "ayana/engine_min.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/mount.h"
+#include "ayana/ns_user.h"
+#include "ayana/shared_state.h"
+#include "ayana/vfd.h"
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void check(const char *name, int cond) {
+  g_checks++;
+  if (!cond) {
+    g_failures++;
+    fprintf(stderr, "  FAIL %s\n", name);
+  }
+}
+
+static long host_nr_from_a64(long a64_nr) {
+#if defined(__aarch64__)
+  return a64_nr;
+#else
+  switch (a64_nr) {
+    case 17:  return __NR_getcwd;
+    case 25:  return __NR_fcntl;
+    case 26:  return __NR_inotify_init1;
+    case 27:  return __NR_inotify_add_watch;
+    case 56:  return __NR_openat;
+    case 57:  return __NR_close;
+    case 63:  return __NR_read;
+    case 64:  return __NR_write;
+    case 78:  return __NR_readlinkat;
+    case 79:  return __NR_newfstatat;
+    case 80:  return __NR_fstat;
+    case 198: return __NR_socket;
+    case 203: return __NR_connect;
+    case 206: return __NR_sendto;
+    case 207: return __NR_recvfrom;
+    case 209: return __NR_getsockopt;
+    case 211: return __NR_sendmsg;
+    case 212: return __NR_recvmsg;
+    case 215: return __NR_munmap;
+    case 222: return __NR_mmap;
+    default:  return a64_nr;
+  }
+#endif
+}
+
+static long translated_host_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  long r = syscall(host_nr_from_a64(nr), a0, a1, a2, a3, a4, a5);
+  return (r == -1) ? -errno : r;
+}
+
+static long host_copy_from(void *dst, const void *src, uint64_t len) {
+  if (!src && len > 0) return -EFAULT;
+  if (len > 0) memcpy(dst, src, (size_t)len);
+  return 0;
+}
+
+static long host_copy_to(void *dst, const void *src, uint64_t len) {
+  if (!dst && len > 0) return -EFAULT;
+  if (len > 0) memcpy(dst, src, (size_t)len);
+  return 0;
+}
+
+static long host_copy_str(char *dst, const char *src, uint64_t max_len) {
+  if (!src) return -EFAULT;
+  size_t n = strnlen(src, (size_t)max_len);
+  if (n >= (size_t)max_len) return -ENAMETOOLONG;
+  memcpy(dst, src, n + 1u);
+  return (long)n;
+}
+
+static void setup_engine(struct ayana_thread *t, struct ayana_alloc_pool *pool,
+                         struct ayana_arena *ar, struct ayana_header_page *hdr,
+                         struct ayana_runtime_ops *ops, const char *root_dir) {
+  memset(hdr, 0, sizeof(*hdr));
+  memset(t, 0, sizeof(*t));
+  t->ops = ops; t->header = hdr; t->arena = ar;
+  t->window_base = AYANA_WINDOW_BASE_64;
+  t->window_size = AYANA_WINDOW_SIZE_64;
+  t->pid_real = (uint32_t)getpid(); t->pid_virt = 100u;
+  t->tid_real = t->pid_real; t->tid_virt = 100u;
+
+  struct ayana_min_setup_cfg scfg;
+  memset(&scfg, 0, sizeof(scfg));
+  scfg.pool = pool; scfg.arena = ar;
+  scfg.brk_base = 0x20000000ULL;
+  scfg.real_nofile_max = 4096ULL;
+  scfg.init_nofile_cur = 1024ULL;
+  scfg.init_nofile_max = 1024ULL;
+  scfg.root_real = root_dir;
+  scfg.root_kreal = root_dir;
+  scfg.root_fd = -1;
+  scfg.real_uid = (uint32_t)getuid();
+  scfg.real_gid = (uint32_t)getgid();
+  scfg.has_tok_creds = 1u;
+  scfg.ruid = 0u; scfg.euid = 0u; scfg.suid = 0u; scfg.fsuid = 0u;
+  scfg.cap_eff = AYANA_CAP_FULL_MASK;
+  scfg.cap_prm = AYANA_CAP_FULL_MASK;
+  ayana_engine_init(t, -1);
+  ayana_min_engine_setup(t, &scfg);
+}
+
+static void test_f1_to_f5_syscalls(void) {
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool;
+  struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+
+  char tmpdir[] = "/tmp/ayana-rF-XXXXXX";
+  check("f1-5: mkdtemp", mkdtemp(tmpdir) != NULL);
+  char f1p[300], f2p[300];
+  snprintf(f1p, sizeof(f1p), "%s/a.txt", tmpdir);
+  snprintf(f2p, sizeof(f2p), "%s/b.txt", tmpdir);
+  int c1 = open(f1p, O_CREAT | O_RDWR, 0600);
+  int c2 = open(f2p, O_CREAT | O_RDWR, 0600);
+  if (c1 >= 0) close(c1);
+  if (c2 >= 0) close(c2);
+
+  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_header_page hdr;
+  struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, tmpdir);
+
+  /* F1: Memory policy hints */
+  long mb_ok  = ayana_engine_syscall(&t, 235, (long[6]){0x100000L, 4096, 1, 0, 0, 0}, 0);
+  long mb_bad = ayana_engine_syscall(&t, 235, (long[6]){0x100000L, 4096, 99, 0, 0, 0}, 0);
+  long mb_win = ayana_engine_syscall(&t, 235, (long[6]){(long)AYANA_WINDOW_BASE_64, 4096, 0, 0, 0, 0}, 0);
+  long sp_ok  = ayana_engine_syscall(&t, 237, (long[6]){0, 0, 0, 0, 0, 0}, 0);
+  long sp_bad = ayana_engine_syscall(&t, 237, (long[6]){42, 0, 0, 0, 0, 0}, 0);
+  int32_t gmode = -1;
+  uint64_t gmask = 0ULL;
+  long gp_ok  = ayana_engine_syscall(&t, 236, (long[6]){(long)(uintptr_t)&gmode, (long)(uintptr_t)&gmask, 64, 0, 4, 0}, 0);
+  long mig_ok = ayana_engine_syscall(&t, 238, (long[6]){0, 64, 0, 0, 0, 0}, 0);
+  long mig_no = ayana_engine_syscall(&t, 238, (long[6]){999999, 64, 0, 0, 0, 0}, 0);
+  int32_t mv_st[2] = { -1, -1 };
+  long mv_ok  = ayana_engine_syscall(&t, 239, (long[6]){0, 2, 0, 0, (long)(uintptr_t)mv_st, 0}, 0);
+  long hm_ok  = ayana_engine_syscall(&t, 450, (long[6]){0x100000L, 4096, 0, 0, 0, 0}, 0);
+  long hm_bad = ayana_engine_syscall(&t, 450, (long[6]){0x100000L, 4096, 1, 0, 0, 0}, 0);
+  check("f1: mempolicy family (mbind/get/set/migrate/move/home_node) neutral node-0 & validation",
+        mb_ok == 0 && mb_bad == -EINVAL && mb_win == -ENOMEM &&
+        sp_ok == 0 && sp_bad == -EINVAL && gp_ok == 0 && gmode == 0 && gmask == 1ULL &&
+        mig_ok == 0 && mig_no == -ESRCH && mv_ok == 0 && mv_st[0] == 0 && mv_st[1] == 0 &&
+        hm_ok == 0 && hm_bad == -EINVAL);
+
+  /* F2: kcmp (simulate Android platform seccomp blocking NR_KCMP=272) */
+  struct ayana_syscall_mask pblk;
+  memset(&pblk, 0, sizeof(pblk));
+  ayana_mask_set(&pblk, 272u);
+  t.platform_blocked = &pblk;
+  int fd_a1 = open(f1p, O_RDONLY);
+  int fd_a2 = dup(fd_a1);
+  int fd_a3 = open(f1p, O_RDWR);
+  int fd_b  = open(f2p, O_RDONLY);
+  long kc_vm    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 1, 0, 0, 0}, 0);
+  long kc_dup   = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a2, 0}, 0);
+  long kc_fl    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a3, 0}, 0);
+  long kc_diff  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_b, 0}, 0);
+  int res_fd = 2048; /* real_nofile_max=4096 -> reserved_floor=2048 */
+  int res_ok = (dup3(fd_a1, res_fd, O_CLOEXEC) == res_fd);
+  long kc_badf  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, res_fd, fd_a1, 0}, 0);
+  long kc_srch  = ayana_engine_syscall(&t, 272, (long[6]){100, 999999, 1, 0, 0, 0}, 0);
+  long kc_ep    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 7, 0, 0, 0}, 0);
+  if (res_ok) close(res_fd);
+  close(fd_a1); close(fd_a2); close(fd_a3); close(fd_b);
+  check("f2: kcmp handles KCMP_VM, KCMP_FILE (dup==0, diff!=0, flags!=0, reserved->-EBADF), -ESRCH, -EOPNOTSUPP",
+        kc_vm == 0 && kc_dup == 0 && (kc_fl == 1 || kc_fl == 2) &&
+        (kc_diff == 1 || kc_diff == 2) && res_ok && kc_badf == -EBADF &&
+        kc_srch == -ESRCH && kc_ep == -EOPNOTSUPP);
+
+  t.platform_blocked = NULL;
+
+  /* F3: Virtual keyrings */
+  long kr_miss = ayana_engine_syscall(&t, 218, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"no_such", 0, 0, 0, 0}, 0);
+  long kser = ayana_engine_syscall(&t, 217, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"db_pass",
+                                                      (long)(uintptr_t)"secret42", 8, -3, 0}, 0);
+  long kreq = ayana_engine_syscall(&t, 218, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"db_pass", 0, 0, 0, 0}, 0);
+  char rbuf[32]; memset(rbuf, 0, sizeof(rbuf));
+  long kread = ayana_engine_syscall(&t, 219, (long[6]){11, kser, (long)(uintptr_t)rbuf, sizeof(rbuf), 0, 0}, 0);
+  long kupd  = ayana_engine_syscall(&t, 219, (long[6]){2, kser, (long)(uintptr_t)"newval", 6, 0, 0}, 0);
+  char rbuf2[32]; memset(rbuf2, 0, sizeof(rbuf2));
+  long kread2 = ayana_engine_syscall(&t, 219, (long[6]){11, kser, (long)(uintptr_t)rbuf2, sizeof(rbuf2), 0, 0}, 0);
+  char dbuf[128]; memset(dbuf, 0, sizeof(dbuf));
+  long kdesc = ayana_engine_syscall(&t, 219, (long[6]){6, kser, (long)(uintptr_t)dbuf, sizeof(dbuf), 0, 0}, 0);
+  long ksrch = ayana_engine_syscall(&t, 219, (long[6]){10, -3, (long)(uintptr_t)"user", (long)(uintptr_t)"db_pass", 0, 0}, 0);
+  long krev  = ayana_engine_syscall(&t, 219, (long[6]){3, kser, 0, 0, 0, 0}, 0);
+  long kread_rev = ayana_engine_syscall(&t, 219, (long[6]){11, kser, (long)(uintptr_t)rbuf, sizeof(rbuf), 0, 0}, 0);
+  long kinv  = ayana_engine_syscall(&t, 219, (long[6]){21, kser, 0, 0, 0, 0}, 0);
+  long kafter = ayana_engine_syscall(&t, 218, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"db_pass", 0, 0, 0, 0}, 0);
+  check("f3: keyrings add/request/read/update/describe/search/revoke(-EKEYREVOKED)/invalidate(-ENOKEY)",
+        kr_miss == -ENOKEY && kser >= 1000 && kreq == kser &&
+        kread == 8 && memcmp(rbuf, "secret42", 8) == 0 &&
+        kupd == 0 && kread2 == 6 && memcmp(rbuf2, "newval", 6) == 0 &&
+        kdesc > 0 && strstr(dbuf, "user;0;0;") == dbuf && strstr(dbuf, ";db_pass") != NULL &&
+        ksrch == kser && krev == 0 && kread_rev == -EKEYREVOKED &&
+        kinv == 0 && kafter == -ENOKEY);
+
+  /* F4: fanotify_init / fanotify_mark over inotify */
+  long f_perm = ayana_engine_syscall(&t, 262, (long[6]){0x04, O_RDONLY, 0, 0, 0, 0}, 0);
+  long ffd    = ayana_engine_syscall(&t, 262, (long[6]){0x01 | 0x02, O_RDONLY, 0, 0, 0, 0}, 0);
+  long fm_mnt = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01 | 0x10, 0x02, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  long fm_ok  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x02 | 0x08, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  long fm_no  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x02, AT_FDCWD, (long)(uintptr_t)"/missing.txt", 0}, 0);
+  if (ffd >= 0) close((int)ffd);
+  check("f4: fanotify_init/mark over inotify resolves container path and rejects CONTENT/MOUNT with -EOPNOTSUPP",
+        f_perm == -EOPNOTSUPP && ffd >= 0 && fm_mnt == -EOPNOTSUPP &&
+        fm_ok == 0 && fm_no == -ENOENT);
+
+  /* F5: syslog(2) */
+  long sl_sz  = ayana_engine_syscall(&t, 116, (long[6]){10, 0, 0, 0, 0, 0}, 0);
+  long sl_un  = ayana_engine_syscall(&t, 116, (long[6]){9, 0, 0, 0, 0, 0}, 0);
+  char sbuf[128]; memset(sbuf, 0, sizeof(sbuf));
+  long sl_rd  = ayana_engine_syscall(&t, 116, (long[6]){3, (long)(uintptr_t)sbuf, sizeof(sbuf), 0, 0, 0}, 0);
+  long sl_bad = ayana_engine_syscall(&t, 116, (long[6]){99, 0, 0, 0, 0, 0}, 0);
+  check("f5: syslog(2) returns buffer size, unread count, and container log line",
+        sl_sz == 16384 && sl_un > 0 && sl_rd == sl_un &&
+        strstr(sbuf, "Ayana container runtime") != NULL && sl_bad == -EINVAL);
+
+  unlink(f1p); unlink(f2p); rmdir(tmpdir);
+}
+
+static void test_f6_dev_kmsg_vfd_keeper(void) {
+  char base[] = "/tmp/ayana-f6-XXXXXX";
+  check("f6: mkdtemp", mkdtemp(base) != NULL);
+
+  char lock_p[128], state_p[128], sock_p[108];
+  snprintf(lock_p, sizeof(lock_p), "%s/k.lock", base);
+  snprintf(state_p, sizeof(state_p), "%s/state", base);
+  snprintf(sock_p, sizeof(sock_p), "/tmp/ayana-f6-%d.sock", (int)getpid());
+  unlink(sock_p);
+
+  pid_t kp = fork();
+  if (kp == 0) {
+    execl("./build/bin/ayana-keeper", "ayana-keeper",
+          "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+          "--root", base, "--container-id", "66", (char *)NULL);
+    _exit(127);
+  }
+
+  struct ayana_keeper_conn kc;
+  ayana_keeper_conn_init(&kc);
+  struct ayana_keeper_syscalls knrs = { 198, 203, 206, 207, 57 };
+  int conn_ok = 0;
+  for (int w = 0; w < 60; w++) {
+    if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), translated_host_gate, &knrs) == 0) {
+      conn_ok = 1; break;
+    }
+    usleep(20000);
+  }
+  int shfd = open(state_p, O_RDONLY | O_CLOEXEC);
+
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool;
+  struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+
+  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_header_page hdr;
+  struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, base);
+  t.keeper_conn = &kc;
+  int att_ok = (conn_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
+
+  long kfd = -1, ufd = -1;
+  long w_kmsg = -1, w_ro = -1, r_kmsg = -1;
+  char kbuf[512]; memset(kbuf, 0, sizeof(kbuf));
+  if (att_ok) {
+    kfd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/dev/kmsg", O_RDWR, 0, 0, 0}, 0);
+    const char *msg = "<5>round_f_kmsg_ping\n";
+    if (kfd >= 0) {
+      w_kmsg = ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)msg, (long)strlen(msg), 0, 0, 0}, 0);
+      r_kmsg = ayana_engine_syscall(&t, 63, (long[6]){kfd, (long)(uintptr_t)kbuf, sizeof(kbuf) - 1u, 0, 0, 0}, 0);
+    }
+    ufd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/uptime", O_RDONLY, 0, 0, 0}, 0);
+    if (ufd >= 0) {
+      w_ro = ayana_engine_syscall(&t, 64, (long[6]){ufd, (long)(uintptr_t)"x", 1, 0, 0, 0}, 0);
+    }
+  }
+  check("f6: /dev/kmsg VFD is writable & readable via keeper, while /proc/uptime rejects write (-EACCES)",
+        att_ok && ayana_vfd_is_generated_path("/dev/kmsg") == 1 &&
+        kfd >= 0 && w_kmsg == 21 && r_kmsg > 0 &&
+        strstr(kbuf, "Ayana container runtime initialized") != NULL &&
+        strstr(kbuf, "5,1,") != NULL && strstr(kbuf, ";round_f_kmsg_ping\n") != NULL &&
+        ufd >= 0 && w_ro == -EACCES);
+
+  if (kfd >= 0) close((int)kfd);
+  if (ufd >= 0) close((int)ufd);
+  if (shfd >= 0) close(shfd);
+  ayana_keeper_conn_close(&kc, translated_host_gate, 57);
+  if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+  unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
+}
+
+int main(void) {
+  test_f1_to_f5_syscalls();
+  test_f6_dev_kmsg_vfd_keeper();
+
+  printf("  round_f_host: %d checks, %d failures\n", g_checks, g_failures);
+  if (g_failures != 0) {
+    printf("test_round_f_host: FAIL\n");
+    return 1;
+  }
+  printf("test_round_f_host: OK\n");
+  return 0;
+}
