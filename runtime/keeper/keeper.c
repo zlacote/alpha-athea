@@ -225,9 +225,11 @@ struct keeper_ctx {
   uint32_t hl_mutated;
   char     kmsg_buf[16384];
   uint32_t kmsg_len;
+  uint64_t kmsg_base_off;
   uint64_t kmsg_seq;
   uint8_t  kmsg_initialized;
   char     sysctl_hostname[65];
+  char     sysctl_domainname[65];
   uint32_t sysctl_pid_max;
   pthread_mutex_t hl_mu;
   pthread_t recount_th;
@@ -1500,6 +1502,23 @@ static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint
   return register_or_update_proc_ex(k, pid_real, pid_virt_req, ppid_virt, uid, gid, 0ULL);
 }
 
+static void publish_ns_table(struct keeper_ctx *k) {
+  if (!k || !k->sh_rw) return;
+  uint32_t draft_idx = 0u;
+  struct ayana_sh_ns *dst = (struct ayana_sh_ns *)ayana_shstate_writer_begin_draft(
+      k->sh_rw, k->sh_size, AYANA_TBL_NAMESPACES, &draft_idx);
+  if (!dst) return;
+  memset(&dst[0], 0, sizeof(dst[0]));
+  dst[0].ns_id = 1u;
+  dst[0].kind = 1u;
+  const char *hn = k->sysctl_hostname[0] ? k->sysctl_hostname : "ayana";
+  const char *dn = k->sysctl_domainname[0] ? k->sysctl_domainname : "(none)";
+  snprintf(dst[0].uts_nodename, sizeof(dst[0].uts_nodename), "%.64s", hn);
+  snprintf(dst[0].uts_domainname, sizeof(dst[0].uts_domainname), "%.64s", dn);
+  ayana_shstate_writer_commit_draft((struct ayana_shstate_header *)k->sh_rw,
+                                    AYANA_TBL_NAMESPACES, draft_idx, 1u);
+}
+
 static void kmsg_append_line(struct keeper_ctx *k, const char *raw, uint32_t raw_len) {
   if (!k || !raw || raw_len == 0u) return;
   uint32_t prio = 6u;
@@ -1542,9 +1561,11 @@ static void kmsg_append_line(struct keeper_ctx *k, const char *raw, uint32_t raw
       while (drop < (size_t)k->kmsg_len && k->kmsg_buf[drop - 1u] != '\n') drop++;
     }
     if (drop >= (size_t)k->kmsg_len) {
+      k->kmsg_base_off += (uint64_t)k->kmsg_len;
       k->kmsg_len = 0u;
     } else {
       memmove(k->kmsg_buf, k->kmsg_buf + drop, (size_t)k->kmsg_len - drop);
+      k->kmsg_base_off += (uint64_t)drop;
       k->kmsg_len -= (uint32_t)drop;
     }
   }
@@ -2088,6 +2109,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         } else {
           memcpy(k->sysctl_hostname, pay, len);
           k->sysctl_hostname[len] = '\0';
+          publish_ns_table(k);
           rep.val0 = pay_len;
         }
       } else if (strcmp(vs->path, "/proc/sys/kernel/pid_max") == 0) {
@@ -2111,24 +2133,49 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         k->kmsg_initialized = 1u;
         kmsg_append_line(k, "Ayana container runtime initialized", 35u);
       }
-      uint64_t off = req.arg0;
+      uint64_t base = k->kmsg_base_off;
+      uint64_t tail = base + (uint64_t)k->kmsg_len;
+      uint64_t eff = (req.arg0 < base) ? base : req.arg0;
+      if (eff > tail) eff = tail;
+      uint32_t loc = (uint32_t)(eff - base);
+      uint32_t avail = (uint32_t)(tail - eff);
       uint32_t want = (uint32_t)req.arg1;
       if (want > AYANA_KEEPER_MAX_IO) want = AYANA_KEEPER_MAX_IO;
-      uint32_t total = k->kmsg_len;
-      uint32_t avail = (off < (uint64_t)total) ? (total - (uint32_t)off) : 0u;
       uint32_t send_n = (want < avail) ? want : avail;
-      rep.val0 = total;
-      rep.val1 = send_n;
+      rep.val0 = tail;
       if ((req.flags & 1u) != 0u) {
-        /* Copy out before clearing if both read and clear requested. */
+        /* Copy out before clearing; advance base_off to tail so cursors stay monotonic. */
         char tmp_copy[AYANA_KEEPER_MAX_IO];
-        if (send_n > 0u) memcpy(tmp_copy, k->kmsg_buf + off, send_n);
+        if (send_n > 0u) memcpy(tmp_copy, k->kmsg_buf + loc, send_n);
+        k->kmsg_base_off = tail;
         k->kmsg_len = 0u;
         k->kmsg_buf[0] = '\0';
+        rep.val1 = tail;
         send_reply_io(cfd, &rep, send_n ? tmp_copy : NULL, send_n, -1);
       } else {
-        send_reply_io(cfd, &rep, send_n ? (k->kmsg_buf + off) : NULL, send_n, -1);
+        rep.val1 = eff + (uint64_t)send_n;
+        send_reply_io(cfd, &rep, send_n ? (k->kmsg_buf + loc) : NULL, send_n, -1);
       }
+      break;
+    }
+
+    case AYANA_KOP_UTS_SET: {
+      uint32_t len = (uint32_t)pay_len;
+      while (len > 0u && pay[len - 1u] == '\0') len--;
+      if (len >= sizeof(k->sysctl_hostname)) {
+        rep.status = -EINVAL;
+      } else if ((req.flags & 1u) == 0u) {
+        memcpy(k->sysctl_hostname, pay, len);
+        k->sysctl_hostname[len] = '\0';
+        publish_ns_table(k);
+        rep.shstate_seq = hdr->global_seq;
+      } else {
+        memcpy(k->sysctl_domainname, pay, len);
+        k->sysctl_domainname[len] = '\0';
+        publish_ns_table(k);
+        rep.shstate_seq = hdr->global_seq;
+      }
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
       break;
     }
 
@@ -2344,6 +2391,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
                                         k->unix_cap, OFF_UNIX_0, OFF_UNIX_1);
     }
     publish_unix_table(k);
+    publish_ns_table(k);
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
     __atomic_store_n(&hdr->magic, 0u, __ATOMIC_RELAXED);
@@ -2360,6 +2408,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     ayana_shstate_writer_config_table(hdr, AYANA_TBL_UNIX, sizeof(struct ayana_sh_unix),
                                       k->unix_cap, OFF_UNIX_0, OFF_UNIX_1);
     publish_default_mounts(k);
+    publish_ns_table(k);
     publish_procs_table(k);
     publish_vfds_table(k);
     publish_ports_table(k);

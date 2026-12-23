@@ -43,6 +43,7 @@
 #include "ayana/keeper_ipc.h"
 #include "ayana/mount.h"
 #include "ayana/ns_user.h"
+#include "ayana/ns_uts_time.h"
 #include "ayana/shared_state.h"
 #include "ayana/vfd.h"
 
@@ -66,6 +67,9 @@ static long host_nr_from_a64(long a64_nr) {
     case 23:  return __NR_dup;
     case 24:  return __NR_dup3;
     case 25:  return __NR_fcntl;
+    case 59: return __NR_pipe2;
+    case 160: return __NR_uname;
+    case 279: return __NR_memfd_create;
     case 26:  return __NR_inotify_init1;
     case 27:  return __NR_inotify_add_watch;
     case 28:  return __NR_inotify_rm_watch;
@@ -251,6 +255,46 @@ static void test_f1_to_f5_syscalls(void) {
         (kc_diff == 1 || kc_diff == 2) && res_ok && kc_badf == -EBADF &&
         kc_srch == -ESRCH && kc_ep == -EOPNOTSUPP);
 
+  /* F2b: dup3 over tracked fd + pipe2/socket OFD tracking + mixed tracked/untracked */
+  t.platform_blocked = &pblk;
+  long df1 = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/a.txt", O_RDONLY, 0, 0, 0}, 0);
+  long df2 = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/b.txt", O_RDONLY, 0, 0, 0}, 0);
+  long kc_d_pre  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, df1, df2, 0}, 0);
+  long d3_rc     = ayana_engine_syscall(&t, 24, (long[6]){df1, df2, O_CLOEXEC, 0, 0, 0}, 0);
+  long kc_d_post = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, df1, df2, 0}, 0);
+
+  int pfd2[2] = { -1, -1 };
+  long prc = ayana_engine_syscall(&t, 59, (long[6]){(long)(uintptr_t)pfd2, O_CLOEXEC, 0, 0, 0, 0}, 0);
+  long p0_dup = (prc == 0) ? ayana_engine_syscall(&t, 23, (long[6]){pfd2[0], 0, 0, 0, 0, 0}, 0) : -1;
+  long kc_pipe_same = (p0_dup >= 0) ? ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, pfd2[0], p0_dup, 0}, 0) : -1;
+  long kc_pipe_diff = (prc == 0) ? ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, pfd2[0], pfd2[1], 0}, 0) : -1;
+
+  long s1 = ayana_engine_syscall(&t, 198, (long[6]){1, 1 | O_CLOEXEC, 0, 0, 0, 0}, 0);
+  long s2 = ayana_engine_syscall(&t, 198, (long[6]){1, 1 | O_CLOEXEC, 0, 0, 0, 0}, 0);
+  long kc_sock_diff = (s1 >= 0 && s2 >= 0) ? ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, s1, s2, 0}, 0) : -1;
+
+  int raw1 = open(f1p, O_RDONLY);
+  int raw2 = dup(raw1);
+  long eng3 = ayana_engine_syscall(&t, 23, (long[6]){raw1, 0, 0, 0, 0, 0}, 0);
+  long kc_mixed = (eng3 >= 0) ? ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, eng3, raw2, 0}, 0) : -1;
+
+  if (df1 >= 0) ayana_engine_syscall(&t, 57, (long[6]){df1, 0, 0, 0, 0, 0}, 0);
+  if (df2 >= 0) ayana_engine_syscall(&t, 57, (long[6]){df2, 0, 0, 0, 0, 0}, 0);
+  if (p0_dup >= 0) ayana_engine_syscall(&t, 57, (long[6]){p0_dup, 0, 0, 0, 0, 0}, 0);
+  if (pfd2[0] >= 0) ayana_engine_syscall(&t, 57, (long[6]){pfd2[0], 0, 0, 0, 0, 0}, 0);
+  if (pfd2[1] >= 0) ayana_engine_syscall(&t, 57, (long[6]){pfd2[1], 0, 0, 0, 0, 0}, 0);
+  if (s1 >= 0) ayana_engine_syscall(&t, 57, (long[6]){s1, 0, 0, 0, 0, 0}, 0);
+  if (s2 >= 0) ayana_engine_syscall(&t, 57, (long[6]){s2, 0, 0, 0, 0, 0}, 0);
+  if (eng3 >= 0) ayana_engine_syscall(&t, 57, (long[6]){eng3, 0, 0, 0, 0, 0}, 0);
+  if (raw1 >= 0) close(raw1);
+  if (raw2 >= 0) close(raw2);
+  t.platform_blocked = NULL;
+  check("f2b: dup3 over tracked fd updates OFD, pipe2/socket tracked, mixed tracked/untracked same-OFD returns 0",
+        df1 >= 0 && df2 >= 0 && (kc_d_pre == 1 || kc_d_pre == 2) && d3_rc == df2 && kc_d_post == 0 &&
+        prc == 0 && kc_pipe_same == 0 && (kc_pipe_diff == 1 || kc_pipe_diff == 2) &&
+        s1 >= 0 && s2 >= 0 && (kc_sock_diff == 1 || kc_sock_diff == 2) &&
+        raw1 >= 0 && raw2 >= 0 && eng3 >= 0 && kc_mixed == 0);
+
   /* F3: Virtual keyrings */
   long kr_miss = ayana_engine_syscall(&t, 218, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"no_such", 0, 0, 0, 0}, 0);
   long kser = ayana_engine_syscall(&t, 217, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"db_pass",
@@ -315,6 +359,44 @@ static void test_f1_to_f5_syscalls(void) {
         r_ev == 24 && fev.event_len == 24u && fev.vers == 3u && fev.metadata_len == 24u &&
         (fev.mask & 0x02ULL) != 0ULL && ev_fd_ok && fev.pid == 100 &&
         fm_rm == 0 && fm_rm2 == -ENOENT && r_after_rm == -EAGAIN);
+
+  /* F4b: fanotify directory watch opens child file fd (child inode != dir inode) and FAN_NOFD on delete */
+  char fandir[320], fanchild[360];
+  snprintf(fandir, sizeof(fandir), "%s/fandir", tmpdir);
+  snprintf(fanchild, sizeof(fanchild), "%s/child.txt", fandir);
+  mkdir(fandir, 0700);
+  long ffd_d = ayana_engine_syscall(&t, 262, (long[6]){0x01 | 0x02, O_RDONLY, 0, 0, 0, 0}, 0);
+  long fm_dir = ayana_engine_syscall(&t, 263, (long[6]){ffd_d, 0x01, 0x100 | 0x02 | 0x200, AT_FDCWD, (long)(uintptr_t)"/fandir", 0}, 0);
+  int cf = open(fanchild, O_CREAT | O_WRONLY, 0600);
+  if (cf >= 0) { ssize_t _cw = write(cf, "child", 5); (void)_cw; close(cf); }
+  struct stat st_dir, st_child, st_ev;
+  memset(&st_dir, 0, sizeof(st_dir)); memset(&st_child, 0, sizeof(st_child)); memset(&st_ev, 0, sizeof(st_ev));
+  stat(fandir, &st_dir);
+  stat(fanchild, &st_child);
+  memset(&fev, 0, sizeof(fev));
+  long r_dir_ev = ayana_engine_syscall(&t, 63, (long[6]){ffd_d, (long)(uintptr_t)&fev, sizeof(fev), 0, 0, 0}, 0);
+  int child_fd_match = 0;
+  if (r_dir_ev == 24 && fev.fd >= 0) {
+    if (fstat(fev.fd, &st_ev) == 0 && st_ev.st_ino == st_child.st_ino && st_ev.st_ino != st_dir.st_ino) {
+      child_fd_match = 1;
+    }
+    ayana_engine_syscall(&t, 57, (long[6]){fev.fd, 0, 0, 0, 0, 0}, 0);
+  }
+  for (int d = 0; d < 4; d++) {
+    memset(&fev, 0, sizeof(fev));
+    long dr = ayana_engine_syscall(&t, 63, (long[6]){ffd_d, (long)(uintptr_t)&fev, sizeof(fev), 0, 0, 0}, 0);
+    if (dr <= 0) break;
+    if (fev.fd >= 0) ayana_engine_syscall(&t, 57, (long[6]){fev.fd, 0, 0, 0, 0, 0}, 0);
+  }
+  unlink(fanchild);
+  memset(&fev, 0, sizeof(fev));
+  long r_del_ev = ayana_engine_syscall(&t, 63, (long[6]){ffd_d, (long)(uintptr_t)&fev, sizeof(fev), 0, 0, 0}, 0);
+  int del_nofd_ok = (r_del_ev == 24 && (fev.mask & 0x200ULL) != 0ULL && fev.fd == -1);
+  if (fev.fd >= 0) ayana_engine_syscall(&t, 57, (long[6]){fev.fd, 0, 0, 0, 0, 0}, 0);
+  if (ffd_d >= 0) ayana_engine_syscall(&t, 57, (long[6]){ffd_d, 0, 0, 0, 0, 0}, 0);
+  rmdir(fandir);
+  check("f4b: fanotify directory watch opens child file fd (child inode != dir inode) and returns FAN_NOFD (-1) on delete",
+        ffd_d >= 0 && fm_dir == 0 && child_fd_match == 1 && del_nofd_ok == 1);
 
   /* F5: syslog(2) consuming READ loop + non-destructive READ_ALL + READ_CLEAR */
   long sl_sz = ayana_engine_syscall(&t, 116, (long[6]){10, 0, 0, 0, 0, 0}, 0);
@@ -447,6 +529,89 @@ static void test_f6_dev_kmsg_and_sysctl_keeper(void) {
   check("f6b: /proc/sys/kernel/hostname & pid_max accept valid writes and reflect new values",
         hfd >= 0 && hw == 8 && hr > 0 && strcmp(hbuf, "lab-box\n") == 0 &&
         pfd >= 0 && pw_bad == -EINVAL && pw == 6 && pr > 0 && strcmp(pbuf, "65536\n") == 0);
+
+  /* F6c: syslog monotonic byte cursor survives >16 KB ring wraparound AND CLEAR + new write */
+  int wrap_ok = 0;
+  if (att_ok && kfd >= 0) {
+    char drain[4096];
+    char flood_line[220];
+    memset(flood_line, 'Z', 200u);
+    memcpy(flood_line, "<6>flood_", 9u);
+    flood_line[200] = '\n'; flood_line[201] = '\0';
+    /* Phase 1: fill ring to ~16 KB and advance reader cursor right up to the high-water mark (~16 KB). */
+    for (int i = 0; i < 82; i++) {
+      ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)flood_line, 201, 0, 0, 0}, 0);
+    }
+    while (ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)drain, sizeof(drain), 0, 0, 0}, 0) > 0) {}
+    /* Phase 2: write a head sentinel + 30 lines (~6.3 KB) + tail sentinel forcing memmove eviction
+     * while cursor is already ~16 KB. Without monotonic kmsg_base_off, all ~6.3 KB and head sentinel are lost! */
+    const char *head_mark = "<5>phase2_head_sentinel\n";
+    ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)head_mark, (long)strlen(head_mark), 0, 0, 0}, 0);
+    for (int i = 0; i < 30; i++) {
+      ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)flood_line, 201, 0, 0, 0}, 0);
+    }
+    const char *tail_mark = "<5>post_wrap_sentinel\n";
+    ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)tail_mark, (long)strlen(tail_mark), 0, 0, 0}, 0);
+    long un_after_wrap = ayana_engine_syscall(&t, 116, (long[6]){9, 0, 0, 0, 0, 0}, 0);
+    int saw_head = 0, saw_sentinel = 0;
+    long total_rd = 0;
+    for (int iter = 0; iter < 16; iter++) {
+      memset(drain, 0, sizeof(drain));
+      long rn = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)drain, sizeof(drain) - 1u, 0, 0, 0}, 0);
+      if (rn <= 0) break;
+      total_rd += rn;
+      if (strstr(drain, "phase2_head_sentinel") != NULL) saw_head = 1;
+      if (strstr(drain, "post_wrap_sentinel") != NULL) saw_sentinel = 1;
+    }
+    long eof_after_wrap = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)drain, sizeof(drain), 0, 0, 0}, 0);
+    ayana_engine_syscall(&t, 116, (long[6]){5, 0, 0, 0, 0, 0}, 0);
+    long eof_cleared = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)drain, sizeof(drain), 0, 0, 0}, 0);
+    const char *post_clr = "<5>after_clear_ok\n";
+    ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)post_clr, (long)strlen(post_clr), 0, 0, 0}, 0);
+    memset(drain, 0, sizeof(drain));
+    long rd_post_clr = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)drain, sizeof(drain) - 1u, 0, 0, 0}, 0);
+    wrap_ok = (un_after_wrap >= 5000 && total_rd == un_after_wrap &&
+               saw_head == 1 && saw_sentinel == 1 &&
+               eof_after_wrap == 0 && eof_cleared == 0 &&
+               rd_post_clr > 0 && strstr(drain, "after_clear_ok") != NULL);
+  }
+  check("f6c: syslog monotonic byte cursor survives >16 KB ring eviction and CLEAR + new write", wrap_ok);
+
+  /* F6d: Cross-process UTS hostname sync via shared_state AYANA_TBL_NAMESPACES */
+  int uts_sync_ok = 0;
+  if (att_ok) {
+    struct ayana_keeper_conn kc2;
+    ayana_keeper_conn_init(&kc2);
+    int c2_ok = (ayana_keeper_conn_connect(&kc2, sock_p, (uint32_t)strlen(sock_p), translated_host_gate, &knrs) == 0);
+    static uint8_t pool_mem2[512 * 1024];
+    struct ayana_alloc_pool pool2;
+    struct ayana_arena ar2;
+    ayana_alloc_pool_init(&pool2, pool_mem2, sizeof(pool_mem2));
+    ayana_arena_init(&ar2, &pool2);
+    struct ayana_header_page hdr2;
+    struct ayana_thread t2;
+    setup_engine(&t2, &pool2, &ar2, &hdr2, &ops, base);
+    t2.keeper_conn = &kc2;
+    int shfd2 = open(state_p, O_RDONLY | O_CLOEXEC);
+    int att2 = (c2_ok && shfd2 >= 0 && ayana_min_attach_shstate(&t2, shfd2, 98304u) == 0);
+
+    /* f6b wrote "lab-box" to /proc/sys/kernel/hostname -> Proc 2 uname() MUST see "lab-box"! */
+    struct ayana_utsname u2a, u1b;
+    memset(&u2a, 0, sizeof(u2a)); memset(&u1b, 0, sizeof(u1b));
+    long un2a = att2 ? ayana_engine_syscall(&t2, 160, (long[6]){(long)(uintptr_t)&u2a, 0, 0, 0, 0, 0}, 0) : -1;
+    long sh2  = att2 ? ayana_engine_syscall(&t2, 161, (long[6]){(long)(uintptr_t)"ayana-node2", 11, 0, 0, 0, 0}, 0) : -1;
+    long un1b = ayana_engine_syscall(&t, 160, (long[6]){(long)(uintptr_t)&u1b, 0, 0, 0, 0, 0}, 0);
+    long hfd2 = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/sys/kernel/hostname", O_RDONLY, 0, 0, 0}, 0);
+    char hbuf2[64]; memset(hbuf2, 0, sizeof(hbuf2));
+    long hr2 = (hfd2 >= 0) ? ayana_engine_syscall(&t, 63, (long[6]){hfd2, (long)(uintptr_t)hbuf2, sizeof(hbuf2) - 1u, 0, 0, 0}, 0) : -1;
+    if (hfd2 >= 0) close((int)hfd2);
+    if (shfd2 >= 0) close(shfd2);
+    ayana_keeper_conn_close(&kc2, translated_host_gate, 57);
+    uts_sync_ok = (att2 && un2a == 0 && strcmp(u2a.nodename, "lab-box") == 0 &&
+                   sh2 == 0 && un1b == 0 && strcmp(u1b.nodename, "ayana-node2") == 0 &&
+                   hr2 > 0 && strcmp(hbuf2, "ayana-node2\n") == 0);
+  }
+  check("f6d: hostname writes (/proc/sys/kernel/hostname & sethostname) sync across processes via shared_state", uts_sync_ok);
 
   if (kfd >= 0) close((int)kfd);
   if (kfd_ro >= 0) close((int)kfd_ro);
