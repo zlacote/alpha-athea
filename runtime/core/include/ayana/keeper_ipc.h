@@ -15,6 +15,7 @@
 #define AYANA_KEEPER_MAGIC      0x41594b50u /* "AYKP" */
 #define AYANA_KEEPER_VERSION    1u
 #define AYANA_KEEPER_MAX_IO     4096u
+#define AYANA_KMSG_MAX_WRITE    2047u
 
 enum ayana_keeper_op {
   AYANA_KOP_PING         = 1,
@@ -39,6 +40,7 @@ enum ayana_keeper_op {
   AYANA_KOP_PROC_RESERVE = 20,
   AYANA_KOP_PROC_RELEASE = 21,
   AYANA_KOP_VFD_WRITE    = 22,
+  AYANA_KOP_KMSG_READ    = 23,
 };
 
 struct ayana_keeper_req {

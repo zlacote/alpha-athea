@@ -144,6 +144,7 @@
 #define NR_PROCESS_VM_WRITEV     271
 #define NR_INOTIFY_INIT1         26
 #define NR_INOTIFY_ADD_WATCH     27
+#define NR_INOTIFY_RM_WATCH      28
 #define NR_SYSLOG                116
 #define NR_ADD_KEY               217
 #define NR_REQUEST_KEY           218
@@ -212,6 +213,7 @@
 #define E_SRCH      3
 #define E_NOEXEC    8
 #define E_BADF      9
+#define E_AGAIN     11
 #define E_CHILD     10
 #define E_NOMEM     12
 #define E_ACCES     13
@@ -228,6 +230,7 @@
 #define E_NAMETOOLONG 36
 #define E_NOSYS     38
 #define E_LOOP      40
+#define E_MSGSIZE   90
 #define E_OPNOTSUPP 95
 #define E_NOKEY     126
 #define E_KEYREVOKED 128
@@ -353,6 +356,59 @@ struct ayana_keyring_state {
   struct ayana_key_entry entries[AYANA_KEYRING_MAX_KEYS];
 };
 
+#define AYANA_OFD_TABLE_CAP      1024u
+#define AYANA_FAN_MAX_FDS        16u
+#define AYANA_FAN_MAX_WATCHES    64u
+
+struct ayana_ofd_table {
+  uint32_t lock;
+  uint32_t pad;
+  uint64_t next_id;
+  uint64_t ids[AYANA_OFD_TABLE_CAP];
+};
+
+struct ayana_fan_fd_entry {
+  uint8_t  in_use;
+  uint8_t  pad[3];
+  int32_t  ffd;
+  uint32_t init_flags;
+  uint32_t event_f_flags;
+};
+
+struct ayana_fan_watch {
+  uint8_t  in_use;
+  uint8_t  pad[3];
+  int32_t  ffd;
+  int32_t  wd;
+  uint32_t pad2;
+  uint64_t fmask;
+  char     real_path[AYANA_MOUNT_RPATH_MAX];
+};
+
+struct ayana_fanotify_state {
+  uint32_t lock;
+  uint32_t pad;
+  struct ayana_fan_fd_entry fds[AYANA_FAN_MAX_FDS];
+  struct ayana_fan_watch    watches[AYANA_FAN_MAX_WATCHES];
+};
+
+struct ayana_fanotify_event_metadata {
+  uint32_t event_len;
+  uint8_t  vers;
+  uint8_t  reserved;
+  uint16_t metadata_len;
+  uint64_t mask;
+  int32_t  fd;
+  int32_t  pid;
+};
+
+struct ayana_inotify_event_hdr {
+  int32_t  wd;
+  uint32_t mask;
+  uint32_t cookie;
+  uint32_t len;
+};
+
 struct ayana_min_ctx {
   struct ayana_brk_state brk;
   struct ayana_fd_policy fd_policy;
@@ -393,10 +449,15 @@ struct ayana_min_ctx {
   uint64_t *disp_table_rw;
   struct ayana_patch_table *patch_table;
   int (*patch_restore_range)(uint64_t addr, uint64_t len);
-  struct ayana_keyring_state *keyrings;
+  struct ayana_keyring_state  *keyrings;
+  struct ayana_ofd_table      *ofds;
+  struct ayana_fanotify_state *fanotify;
+  uint32_t                     syslog_read_off;
+  uint32_t                     syslog_cleared;
 };
 
 static void fmt_fd_proc_path(long fd, char out[32]);
+static void ofd_record_new(struct ayana_min_ctx *ctx, long fd);
 
 static __attribute__((noinline))
 void update_dispatch_protected(struct ayana_thread *t, struct ayana_min_ctx *ctx,
@@ -619,6 +680,8 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
   ayana_time_post_fork(&ctx->time_ns);
   ayana_creds_post_fork(&ctx->creds);
   if (ctx->keyrings) __atomic_store_n(&ctx->keyrings->lock, 0u, __ATOMIC_RELEASE);
+  if (ctx->ofds) __atomic_store_n(&ctx->ofds->lock, 0u, __ATOMIC_RELEASE);
+  if (ctx->fanotify) __atomic_store_n(&ctx->fanotify->lock, 0u, __ATOMIC_RELEASE);
   ayana_pid_post_fork(&ctx->pid_ns, t->pid_real, t->pid_virt);
 }
 
@@ -2856,6 +2919,14 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         }
       }
       if (ayana_vfd_is_generated_path(vp_chk)) {
+        uint64_t acc = oflags & 3ULL;
+        if ((acc == 1ULL || acc == 2ULL) &&
+            (ayana_strcmp(vp_chk, "/proc/sys/kernel/hostname") == 0 ||
+             ayana_strcmp(vp_chk, "/proc/sys/kernel/pid_max") == 0) &&
+            !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) {
+          ayana_arena_free(ar, sc, sizeof(*sc));
+          return -E_ACCES;
+        }
         long vfd = ayana_vfd_open((struct ayana_keeper_conn *)t->keeper_conn,
                                   ctx->pid_ns.pid_real, ctx->pid_ns.pid_virt,
                                   vp_chk, oflags, t->ops->gate, &g_vfd_nrs);
@@ -2865,6 +2936,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
             t->ops->gate(NR_CLOSE, vfd, 0, 0, 0, 0, 0);
             return -E_MFILE;
           }
+          ofd_record_new(ctx, vfd);
           ayana_min_set_vfd_active(t);
         }
         return vfd;
@@ -3200,6 +3272,8 @@ long handle_vfd_io(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (nr == NR_WRITE) {
     uint64_t want = (uint64_t)args[2];
     if (want == 0u) return 0;
+    int is_kmsg = (ayana_strcmp(vfd.path, "/dev/kmsg") == 0);
+    if (is_kmsg && want > (uint64_t)AYANA_KMSG_MAX_WRITE) return -E_MSGSIZE;
     if (want > AYANA_KEEPER_MAX_IO) want = AYANA_KEEPER_MAX_IO;
     struct ayana_arena *ar = thread_arena(t, ctx);
     if (!ar) return -E_NOMEM;
@@ -3208,6 +3282,15 @@ long handle_vfd_io(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     long cr = t->ops->copy_from_user(kbuf, (const void *)(uintptr_t)args[1], want);
     long n = (cr < 0) ? cr : ayana_vfd_write(kc, vfd.cookie, kbuf, (uint32_t)want,
                                              t->ops->gate, &g_vfd_nrs);
+    if (n > 0 && ayana_strcmp(vfd.path, "/proc/sys/kernel/hostname") == 0) {
+      size_t hlen = (size_t)n;
+      const char *hb = (const char *)kbuf;
+      while (hlen > 0u && (hb[hlen - 1u] == '\n' || hb[hlen - 1u] == '\r')) hlen--;
+      if (hlen > 0u && hlen < AYANA_UTS_NAME_LEN) {
+        ayana_memcpy(ctx->uts.nodename, hb, hlen);
+        ctx->uts.nodename[hlen] = '\0';
+      }
+    }
     ayana_arena_free(ar, kbuf, (size_t)want);
     return n;
   }
@@ -4021,6 +4104,287 @@ struct ayana_keyring_state *ensure_keyrings(struct ayana_min_ctx *ctx) {
   return fresh;
 }
 
+
+static inline void spin_lock_u32(uint32_t *lk) {
+  while (__atomic_exchange_n(lk, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+  }
+}
+
+static inline void spin_unlock_u32(uint32_t *lk) {
+  __atomic_store_n(lk, 0u, __ATOMIC_RELEASE);
+}
+
+static __attribute__((noinline))
+struct ayana_ofd_table *ensure_ofds(struct ayana_min_ctx *ctx) {
+  if (!ctx || !ctx->pool) return NULL;
+  struct ayana_ofd_table *ot = __atomic_load_n(&ctx->ofds, __ATOMIC_ACQUIRE);
+  if (ot) return ot;
+  struct ayana_ofd_table *fresh =
+      (struct ayana_ofd_table *)ayana_alloc_pool_carve(ctx->pool, sizeof(*fresh));
+  if (!fresh) return NULL;
+  ayana_memset(fresh, 0, sizeof(*fresh));
+  fresh->next_id = 1ULL;
+  struct ayana_ofd_table *expected = NULL;
+  if (!__atomic_compare_exchange_n(&ctx->ofds, &expected, fresh, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return expected;
+  }
+  return fresh;
+}
+
+static __attribute__((noinline))
+void ofd_record_new(struct ayana_min_ctx *ctx, long fd) {
+  if (!ctx || fd < 0 || (uint64_t)fd >= AYANA_OFD_TABLE_CAP) return;
+  struct ayana_ofd_table *ot = ensure_ofds(ctx);
+  if (!ot) return;
+  spin_lock_u32(&ot->lock);
+  ot->ids[fd] = ++ot->next_id;
+  spin_unlock_u32(&ot->lock);
+}
+
+static __attribute__((noinline))
+void ofd_record_dup(struct ayana_min_ctx *ctx, long oldfd, long newfd) {
+  if (!ctx || oldfd < 0 || newfd < 0) return;
+  if ((uint64_t)oldfd >= AYANA_OFD_TABLE_CAP || (uint64_t)newfd >= AYANA_OFD_TABLE_CAP) return;
+  struct ayana_ofd_table *ot = ensure_ofds(ctx);
+  if (!ot) return;
+  spin_lock_u32(&ot->lock);
+  uint64_t id = ot->ids[oldfd];
+  if (id == 0ULL) {
+    id = ++ot->next_id;
+    ot->ids[oldfd] = id;
+  }
+  ot->ids[newfd] = id;
+  spin_unlock_u32(&ot->lock);
+}
+
+static __attribute__((noinline))
+void ofd_clear_fd(struct ayana_min_ctx *ctx, long fd) {
+  if (!ctx || !ctx->ofds || fd < 0 || (uint64_t)fd >= AYANA_OFD_TABLE_CAP) return;
+  struct ayana_ofd_table *ot = ctx->ofds;
+  spin_lock_u32(&ot->lock);
+  ot->ids[fd] = 0ULL;
+  spin_unlock_u32(&ot->lock);
+}
+
+static __attribute__((noinline))
+void ofd_clear_range(struct ayana_min_ctx *ctx, uint32_t first, uint32_t last) {
+  if (!ctx || !ctx->ofds || first >= AYANA_OFD_TABLE_CAP) return;
+  if (last >= AYANA_OFD_TABLE_CAP) last = AYANA_OFD_TABLE_CAP - 1u;
+  struct ayana_ofd_table *ot = ctx->ofds;
+  spin_lock_u32(&ot->lock);
+  for (uint32_t i = first; i <= last; i++) ot->ids[i] = 0ULL;
+  spin_unlock_u32(&ot->lock);
+}
+
+static __attribute__((noinline))
+struct ayana_fanotify_state *ensure_fanotify(struct ayana_min_ctx *ctx) {
+  if (!ctx || !ctx->pool) return NULL;
+  struct ayana_fanotify_state *fs = __atomic_load_n(&ctx->fanotify, __ATOMIC_ACQUIRE);
+  if (fs) return fs;
+  struct ayana_fanotify_state *fresh =
+      (struct ayana_fanotify_state *)ayana_alloc_pool_carve(ctx->pool, sizeof(*fresh));
+  if (!fresh) return NULL;
+  ayana_memset(fresh, 0, sizeof(*fresh));
+  struct ayana_fanotify_state *expected = NULL;
+  if (!__atomic_compare_exchange_n(&ctx->fanotify, &expected, fresh, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return expected;
+  }
+  return fresh;
+}
+
+static __attribute__((noinline))
+void fanotify_untrack_fd(struct ayana_min_ctx *ctx, int32_t fd) {
+  if (!ctx || !ctx->fanotify || fd < 0) return;
+  struct ayana_fanotify_state *fs = ctx->fanotify;
+  spin_lock_u32(&fs->lock);
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_FDS; i++) {
+    if (fs->fds[i].in_use && fs->fds[i].ffd == fd) fs->fds[i].in_use = 0u;
+  }
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_WATCHES; i++) {
+    if (fs->watches[i].in_use && fs->watches[i].ffd == fd) fs->watches[i].in_use = 0u;
+  }
+  spin_unlock_u32(&fs->lock);
+}
+
+static __attribute__((noinline))
+void fanotify_untrack_range(struct ayana_min_ctx *ctx, uint32_t first, uint32_t last) {
+  if (!ctx || !ctx->fanotify) return;
+  struct ayana_fanotify_state *fs = ctx->fanotify;
+  spin_lock_u32(&fs->lock);
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_FDS; i++) {
+    if (fs->fds[i].in_use && (uint32_t)fs->fds[i].ffd >= first && (uint32_t)fs->fds[i].ffd <= last) {
+      fs->fds[i].in_use = 0u;
+    }
+  }
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_WATCHES; i++) {
+    if (fs->watches[i].in_use && (uint32_t)fs->watches[i].ffd >= first && (uint32_t)fs->watches[i].ffd <= last) {
+      fs->watches[i].in_use = 0u;
+    }
+  }
+  spin_unlock_u32(&fs->lock);
+}
+
+static __attribute__((noinline))
+int is_own_process_thread(struct ayana_thread *t, uint32_t tid) {
+  if (!t || tid == 0u) return 0;
+  if (tid == t->pid_real || tid == t->tid_real) return 1;
+  char tp[48];
+  ayana_memcpy(tp, "/proc/self/task/", 16u);
+  size_t pos = 16u;
+  char dig[12];
+  size_t n = 0u;
+  uint32_t v = tid;
+  do { dig[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v > 0u && n < sizeof(dig));
+  while (n > 0u) tp[pos++] = dig[--n];
+  tp[pos] = '\0';
+  uint8_t st[160];
+  return (t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)tp,
+                       (long)(uintptr_t)st, 0, 0, 0) == 0) ? 1 : 0;
+}
+
+static __attribute__((noinline))
+long handle_fanotify_read(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                          const long args[6], int *handled) {
+  *handled = 0;
+  if (!ctx || !ctx->fanotify) return 0;
+  int32_t ffd = (int32_t)args[0];
+  void *ubuf = (void *)(uintptr_t)args[1];
+  uint64_t ulen = (uint64_t)args[2];
+  struct ayana_fanotify_state *fs = ctx->fanotify;
+
+  int found = 0;
+  uint32_t ev_flags = 0u;
+  uint32_t init_flags = 0u;
+  spin_lock_u32(&fs->lock);
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_FDS; i++) {
+    if (fs->fds[i].in_use && fs->fds[i].ffd == ffd) {
+      found = 1;
+      ev_flags = fs->fds[i].event_f_flags;
+      init_flags = fs->fds[i].init_flags;
+      break;
+    }
+  }
+  spin_unlock_u32(&fs->lock);
+  if (!found) return 0;
+
+  *handled = 1;
+  if (ulen < sizeof(struct ayana_fanotify_event_metadata)) return -E_INVAL;
+  if (!ubuf) return -E_FAULT;
+
+  struct ayana_arena *ar = thread_arena(t, ctx);
+  if (!ar) return -E_NOMEM;
+  const uint32_t in_cap = 2048u;
+  uint8_t *inbuf = (uint8_t *)ayana_arena_alloc(ar, in_cap);
+  if (!inbuf) return -E_NOMEM;
+  uint64_t max_out = (ulen > 4096ULL) ? 4096ULL : ulen;
+  uint32_t max_ev = (uint32_t)(max_out / sizeof(struct ayana_fanotify_event_metadata));
+  if (max_ev == 0u) max_ev = 1u;
+  uint32_t out_cap = max_ev * (uint32_t)sizeof(struct ayana_fanotify_event_metadata);
+  struct ayana_fanotify_event_metadata *outbuf =
+      (struct ayana_fanotify_event_metadata *)ayana_arena_alloc(ar, out_cap);
+  if (!outbuf) { ayana_arena_free(ar, inbuf, in_cap); return -E_NOMEM; }
+
+  long total_ret = 0;
+  for (int tries = 0; tries < 4; tries++) {
+    long rn = t->ops->gate(NR_READ, (long)ffd, (long)(uintptr_t)inbuf, (long)in_cap, 0, 0, 0);
+    if (rn <= 0) {
+      total_ret = rn;
+      break;
+    }
+    uint32_t pos = 0u;
+    uint32_t out_n = 0u;
+    while (pos + sizeof(struct ayana_inotify_event_hdr) <= (uint32_t)rn && out_n < max_ev) {
+      struct ayana_inotify_event_hdr ih;
+      ayana_memcpy(&ih, inbuf + pos, sizeof(ih));
+      uint32_t step = (uint32_t)sizeof(ih) + ih.len;
+      if (step < sizeof(ih) || pos + step > (uint32_t)rn) break;
+      pos += step;
+      if ((ih.mask & 0x00008000u /* IN_IGNORED */) != 0u) continue;
+
+      uint64_t fmask_out = 0ULL;
+      if (ih.mask & 0x00000001u) fmask_out |= 0x00000001ULL; /* ACCESS */
+      if (ih.mask & 0x00000002u) fmask_out |= 0x00000002ULL; /* MODIFY */
+      if (ih.mask & 0x00000004u) fmask_out |= 0x00000004ULL; /* ATTRIB */
+      if (ih.mask & 0x00000008u) fmask_out |= 0x00000008ULL; /* CLOSE_WRITE */
+      if (ih.mask & 0x00000010u) fmask_out |= 0x00000010ULL; /* CLOSE_NOWRITE */
+      if (ih.mask & 0x00000020u) fmask_out |= 0x00000020ULL; /* OPEN */
+      if (ih.mask & 0x00000040u) fmask_out |= 0x00000040ULL; /* MOVED_FROM */
+      if (ih.mask & 0x00000080u) fmask_out |= 0x00000080ULL; /* MOVED_TO */
+      if (ih.mask & 0x00000100u) fmask_out |= 0x00000100ULL; /* CREATE */
+      if (ih.mask & 0x00000200u) fmask_out |= 0x00000200ULL; /* DELETE */
+      if (ih.mask & 0x00000400u) fmask_out |= 0x00000400ULL; /* DELETE_SELF */
+      if (ih.mask & 0x00000800u) fmask_out |= 0x00000800ULL; /* MOVE_SELF */
+      if (fmask_out == 0ULL) continue;
+
+      int32_t ev_fd = -1;
+      char *wpath = (char *)ayana_arena_alloc(ar, AYANA_MOUNT_RPATH_MAX);
+      if (wpath) {
+        wpath[0] = '\0';
+        spin_lock_u32(&fs->lock);
+        for (uint32_t w = 0; w < AYANA_FAN_MAX_WATCHES; w++) {
+          if (fs->watches[w].in_use && fs->watches[w].ffd == ffd && fs->watches[w].wd == ih.wd) {
+            size_t wl = ayana_strnlen(fs->watches[w].real_path, AYANA_MOUNT_RPATH_MAX - 1u);
+            ayana_memcpy(wpath, fs->watches[w].real_path, wl);
+            wpath[wl] = '\0';
+            break;
+          }
+        }
+        spin_unlock_u32(&fs->lock);
+        if (wpath[0] != '\0') {
+          long ofl = (long)(ev_flags & 3u) | O_CLOEXEC_VAL;
+          long ofd = t->ops->gate(NR_OPENAT, AT_FDCWD_VAL, (long)(uintptr_t)wpath, ofl, 0, 0, 0);
+          if (ofd >= 0) {
+            if (ayana_fd_check_new(&ctx->fd_policy, ofd) < 0) {
+              t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0);
+            } else {
+              ofd_record_new(ctx, ofd);
+              ev_fd = (int32_t)ofd;
+            }
+          }
+        }
+        ayana_arena_free(ar, wpath, AYANA_MOUNT_RPATH_MAX);
+      }
+
+      struct ayana_fanotify_event_metadata *m = &outbuf[out_n++];
+      m->event_len = (uint32_t)sizeof(*m);
+      m->vers = 3u; /* FANOTIFY_METADATA_VERSION */
+      m->reserved = 0u;
+      m->metadata_len = (uint16_t)sizeof(*m);
+      m->mask = fmask_out;
+      m->fd = ev_fd;
+      m->pid = (int32_t)(t->pid_virt ? t->pid_virt : t->pid_real);
+    }
+    if (out_n > 0u) {
+      uint64_t bytes = (uint64_t)out_n * sizeof(struct ayana_fanotify_event_metadata);
+      long cr = t->ops->copy_to_user(ubuf, outbuf, bytes);
+      if (cr < 0) {
+        for (uint32_t j = 0; j < out_n; j++) {
+          if (outbuf[j].fd >= 0) t->ops->gate(NR_CLOSE, (long)outbuf[j].fd, 0, 0, 0, 0, 0);
+        }
+        total_ret = cr;
+      } else {
+        total_ret = (long)bytes;
+      }
+      break;
+    }
+    if ((init_flags & 0x02u /* FAN_NONBLOCK */) != 0u) {
+      total_ret = -E_AGAIN;
+      break;
+    }
+  }
+
+  ayana_arena_free(ar, outbuf, out_cap);
+  ayana_arena_free(ar, inbuf, in_cap);
+  return total_ret;
+}
+
 static int32_t normalize_keyring_id(int32_t id) {
   switch (id) {
     case -1: return 101;
@@ -4135,8 +4499,10 @@ long handle_kcmp(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long a
 
   uint32_t r1 = ctx ? ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)pid1)
                     : ((uint32_t)pid1 == t->pid_virt ? t->pid_real : 0u);
+  if (r1 == 0u && is_own_process_thread(t, (uint32_t)pid1)) r1 = (uint32_t)pid1;
   uint32_t r2 = ctx ? ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)pid2)
                     : ((uint32_t)pid2 == t->pid_virt ? t->pid_real : 0u);
+  if (r2 == 0u && is_own_process_thread(t, (uint32_t)pid2)) r2 = (uint32_t)pid2;
   if (r1 == 0u || r2 == 0u) return -E_SRCH;
 
   if (!is_platform_blocked(t, NR_KCMP)) {
@@ -4144,12 +4510,14 @@ long handle_kcmp(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long a
     if (kr != -E_NOSYS) return kr;
   }
 
+  int t1_self = is_own_process_thread(t, r1);
+  int t2_self = is_own_process_thread(t, r2);
   if (type != 0) {
-    if (r1 == r2) return 0;
+    if (r1 == r2 || (t1_self && t2_self)) return 0;
     return (r1 < r2) ? 1 : 2;
   }
 
-  if (r1 != r2 || r1 != t->pid_real) return -E_OPNOTSUPP;
+  if (!t1_self || !t2_self) return -E_OPNOTSUPP;
   long fd1 = (long)(int32_t)idx1;
   long fd2 = (long)(int32_t)idx2;
   if (fd1 < 0 || fd2 < 0) return -E_BADF;
@@ -4161,6 +4529,25 @@ long handle_kcmp(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long a
   if (t->ops->gate(NR_FSTAT, fd1, (long)(uintptr_t)st1, 0, 0, 0, 0) < 0) return -E_BADF;
   if (fd1 == fd2) return 0;
   if (t->ops->gate(NR_FSTAT, fd2, (long)(uintptr_t)st2, 0, 0, 0, 0) < 0) return -E_BADF;
+
+  /* 1. Fast exact path: in-engine Open File Description (OFD) ID table. */
+  if (ctx && ctx->ofds &&
+      (uint64_t)fd1 < AYANA_OFD_TABLE_CAP && (uint64_t)fd2 < AYANA_OFD_TABLE_CAP) {
+    spin_lock_u32(&ctx->ofds->lock);
+    uint64_t id1 = ctx->ofds->ids[fd1];
+    uint64_t id2 = ctx->ofds->ids[fd2];
+    spin_unlock_u32(&ctx->ofds->lock);
+    if (id1 != 0ULL && id2 != 0ULL) {
+      if (id1 == id2) return 0;
+      return (id1 < id2) ? 1 : 2;
+    }
+    if (id1 != 0ULL || id2 != 0ULL) {
+      return (id1 < id2) ? 1 : 2;
+    }
+  }
+
+  /* 2. Fallback for inherited/untracked fds: check inode, flags, then exact
+   *    kernel OFD identity via a brief O_NONBLOCK toggle on fd1. */
   uint64_t dev1 = 0ULL, ino1 = 0ULL, dev2 = 0ULL, ino2 = 0ULL;
   ayana_memcpy(&dev1, st1 + 0u, 8u);
   ayana_memcpy(&ino1, st1 + 8u, 8u);
@@ -4170,8 +4557,19 @@ long handle_kcmp(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long a
   if (ino1 != ino2) return (ino1 < ino2) ? 1 : 2;
   long fl1 = t->ops->gate(NR_FCNTL, fd1, 3L /* F_GETFL */, 0, 0, 0, 0);
   long fl2 = t->ops->gate(NR_FCNTL, fd2, 3L /* F_GETFL */, 0, 0, 0, 0);
-  if (fl1 >= 0 && fl2 >= 0 && fl1 != fl2) return (fl1 < fl2) ? 1 : 2;
-  return 0;
+  if (fl1 < 0 || fl2 < 0) return -E_BADF;
+  if (fl1 != fl2) return (fl1 < fl2) ? 1 : 2;
+
+  long probed = fl1 ^ 04000L; /* O_NONBLOCK */
+  if (t->ops->gate(NR_FCNTL, fd1, 4L /* F_SETFL */, probed, 0, 0, 0) == 0) {
+    long fl2_after = t->ops->gate(NR_FCNTL, fd2, 3L /* F_GETFL */, 0, 0, 0, 0);
+    (void)t->ops->gate(NR_FCNTL, fd1, 4L /* F_SETFL */, fl1, 0, 0, 0);
+    if (fl2_after >= 0 && ((fl2_after ^ fl1) & 04000L) != 0L) {
+      return 0; /* Same kernel open file description */
+    }
+    return (fd1 < fd2) ? 1 : 2;
+  }
+  return (fd1 < fd2) ? 1 : 2;
 }
 
 static __attribute__((noinline))
@@ -4435,15 +4833,42 @@ long handle_fanotify(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                      long nr, const long args[6]) {
   if (nr == NR_FANOTIFY_INIT) {
     uint32_t flags = (uint32_t)args[0];
+    uint32_t event_f_flags = (uint32_t)args[1];
     uint32_t cls = flags & 0x0cu;
     if (cls != 0u) return -E_OPNOTSUPP;
     long in_flags = 0L;
     if (flags & 0x01u) in_flags |= 02000000L;
     if (flags & 0x02u) in_flags |= 04000L;
     long fd = t->ops->gate(NR_INOTIFY_INIT1, in_flags, 0, 0, 0, 0, 0);
-    if (fd >= 0 && ctx && ayana_fd_check_new(&ctx->fd_policy, fd) < 0) {
+    if (fd < 0) return fd;
+    if (ctx && ayana_fd_check_new(&ctx->fd_policy, fd) < 0) {
       t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
       return -E_MFILE;
+    }
+    if (ctx) {
+      struct ayana_fanotify_state *fs = ensure_fanotify(ctx);
+      if (!fs) {
+        t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+        return -E_NOMEM;
+      }
+      int slot = -1;
+      spin_lock_u32(&fs->lock);
+      for (uint32_t i = 0; i < AYANA_FAN_MAX_FDS; i++) {
+        if (!fs->fds[i].in_use) { slot = (int)i; break; }
+      }
+      if (slot >= 0) {
+        fs->fds[slot].in_use = 1u;
+        fs->fds[slot].ffd = (int32_t)fd;
+        fs->fds[slot].init_flags = flags;
+        fs->fds[slot].event_f_flags = event_f_flags;
+      }
+      spin_unlock_u32(&fs->lock);
+      if (slot < 0) {
+        t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+        return -E_MFILE;
+      }
+      ofd_record_new(ctx, fd);
+      ayana_min_set_vfd_active(t);
     }
     return fd;
   }
@@ -4457,7 +4882,33 @@ long handle_fanotify(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   uint32_t act = flags & 0x83u;
   if (act != 0x01u && act != 0x02u && act != 0x80u) return -E_INVAL;
   if (flags & (0x10u | 0x100u)) return -E_OPNOTSUPP;
-  if (act == 0x80u) return 0;
+
+  struct ayana_fanotify_state *fs = (ctx && ctx->fanotify) ? ctx->fanotify : NULL;
+  if (!fs) return -E_INVAL;
+  int fd_valid = 0;
+  spin_lock_u32(&fs->lock);
+  for (uint32_t i = 0; i < AYANA_FAN_MAX_FDS; i++) {
+    if (fs->fds[i].in_use && fs->fds[i].ffd == (int32_t)ffd) { fd_valid = 1; break; }
+  }
+  spin_unlock_u32(&fs->lock);
+  if (!fd_valid) return -E_INVAL;
+
+  if (act == 0x80u /* FAN_MARK_FLUSH */) {
+    int32_t wds[AYANA_FAN_MAX_WATCHES];
+    uint32_t wcnt = 0u;
+    spin_lock_u32(&fs->lock);
+    for (uint32_t i = 0; i < AYANA_FAN_MAX_WATCHES; i++) {
+      if (fs->watches[i].in_use && fs->watches[i].ffd == (int32_t)ffd) {
+        wds[wcnt++] = fs->watches[i].wd;
+        fs->watches[i].in_use = 0u;
+      }
+    }
+    spin_unlock_u32(&fs->lock);
+    for (uint32_t i = 0; i < wcnt; i++) {
+      (void)t->ops->gate(NR_INOTIFY_RM_WATCH, ffd, (long)wds[i], 0, 0, 0, 0);
+    }
+    return 0;
+  }
 
   uint32_t imask = 0u;
   if (fmask & 0x00000001ULL) imask |= 0x00000001u;
@@ -4472,7 +4923,7 @@ long handle_fanotify(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (fmask & 0x00000200ULL) imask |= 0x00000200u;
   if (fmask & 0x00000400ULL) imask |= 0x00000400u;
   if (fmask & 0x00000800ULL) imask |= 0x00000800u;
-  if (imask == 0u) imask = 0x00000002u | 0x00000008u;
+  if (imask == 0u) return -E_INVAL;
 
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
@@ -4504,9 +4955,54 @@ long handle_fanotify(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   }
 
   long res = 0;
-  if (act == 0x01u) {
+  if (act == 0x01u /* FAN_MARK_ADD */) {
     long wd = t->ops->gate(NR_INOTIFY_ADD_WATCH, ffd, (long)(uintptr_t)rpath, (long)imask, 0, 0, 0);
-    res = (wd < 0) ? wd : 0;
+    if (wd < 0) {
+      res = wd;
+    } else {
+      size_t rl = ayana_strnlen(rpath, AYANA_MOUNT_RPATH_MAX - 1u);
+      int wslot = -1;
+      spin_lock_u32(&fs->lock);
+      for (uint32_t i = 0; i < AYANA_FAN_MAX_WATCHES; i++) {
+        if (fs->watches[i].in_use && fs->watches[i].ffd == (int32_t)ffd &&
+            fs->watches[i].wd == (int32_t)wd) {
+          wslot = (int)i;
+          break;
+        }
+        if (!fs->watches[i].in_use && wslot < 0) wslot = (int)i;
+      }
+      if (wslot >= 0) {
+        fs->watches[wslot].in_use = 1u;
+        fs->watches[wslot].ffd = (int32_t)ffd;
+        fs->watches[wslot].wd = (int32_t)wd;
+        fs->watches[wslot].fmask = fmask;
+        ayana_memcpy(fs->watches[wslot].real_path, rpath, rl);
+        fs->watches[wslot].real_path[rl] = '\0';
+      }
+      spin_unlock_u32(&fs->lock);
+      if (wslot < 0) {
+        (void)t->ops->gate(NR_INOTIFY_RM_WATCH, ffd, wd, 0, 0, 0, 0);
+        res = -E_NOMEM;
+      }
+    }
+  } else { /* FAN_MARK_REMOVE (0x02) */
+    int32_t rm_wd = -1;
+    spin_lock_u32(&fs->lock);
+    for (uint32_t i = 0; i < AYANA_FAN_MAX_WATCHES; i++) {
+      if (fs->watches[i].in_use && fs->watches[i].ffd == (int32_t)ffd &&
+          ayana_strcmp(fs->watches[i].real_path, rpath) == 0) {
+        rm_wd = fs->watches[i].wd;
+        fs->watches[i].in_use = 0u;
+        break;
+      }
+    }
+    spin_unlock_u32(&fs->lock);
+    if (rm_wd < 0) {
+      res = -E_NOENT;
+    } else {
+      long rmr = t->ops->gate(NR_INOTIFY_RM_WATCH, ffd, (long)rm_wd, 0, 0, 0, 0);
+      res = (rmr < 0) ? rmr : 0;
+    }
   }
   ayana_arena_free(ar, sc, sizeof(*sc));
   return res;
@@ -4515,26 +5011,122 @@ long handle_fanotify(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 static __attribute__((noinline))
 long handle_syslog(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   static const char kbanner[] = "<6>[    0.000000] Ayana container runtime initialized\n";
-  const size_t blen = sizeof(kbanner) - 1u;
+  const uint32_t blen = (uint32_t)(sizeof(kbanner) - 1u);
   int type = (int)args[0];
   void *ubuf = (void *)(uintptr_t)args[1];
   int len = (int)args[2];
   if (type < 0 || type > 10) return -E_INVAL;
-  if (type == 10) return 16384L;
-  if (type == 9) return (long)blen;
+  if (type == 10 /* SYSLOG_ACTION_SIZE_BUFFER */) return 16384L;
+
+  struct ayana_keeper_conn *kc =
+      (t->keeper_conn && ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0)
+          ? (struct ayana_keeper_conn *)t->keeper_conn
+          : NULL;
+
   if (type == 0 || type == 1 || type == 5 || type == 6 || type == 7 || type == 8) {
     if ((type == 5 || type == 6 || type == 7 || type == 8) &&
         ctx && !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) {
       return -E_PERM;
     }
+    if (type == 5 /* SYSLOG_ACTION_CLEAR */) {
+      if (ctx) {
+        ctx->syslog_cleared = 1u;
+        ctx->syslog_read_off = 0u;
+      }
+      if (kc) {
+        struct ayana_keeper_req req;
+        struct ayana_keeper_rep rep;
+        ayana_memset(&req, 0, sizeof(req));
+        ayana_memset(&rep, 0, sizeof(rep));
+        req.op = AYANA_KOP_KMSG_READ;
+        req.flags = 1u; /* clear */
+        struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+        (void)ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL, NULL,
+                                       t->ops->gate, &mnrs);
+      }
+    }
     return 0;
+  }
+
+  if (type == 9 /* SYSLOG_ACTION_SIZE_UNREAD */) {
+    uint32_t roff = ctx ? ctx->syslog_read_off : 0u;
+    if (kc) {
+      struct ayana_keeper_req req;
+      struct ayana_keeper_rep rep;
+      ayana_memset(&req, 0, sizeof(req));
+      ayana_memset(&rep, 0, sizeof(rep));
+      req.op = AYANA_KOP_KMSG_READ;
+      req.arg0 = roff;
+      req.arg1 = 0u;
+      struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+      if (ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL, NULL,
+                                   t->ops->gate, &mnrs) == 0) {
+        uint32_t tot = (uint32_t)rep.val0;
+        return (tot > roff) ? (long)(tot - roff) : 0L;
+      }
+    }
+    if (ctx && ctx->syslog_cleared) return 0L;
+    return (blen > roff) ? (long)(blen - roff) : 0L;
+  }
+
+  /* SYSLOG_ACTION_READ (2), READ_ALL (3), READ_CLEAR (4) */
+  if (type == 4 && ctx && !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) {
+    return -E_PERM;
   }
   if (len < 0) return -E_INVAL;
   if (len == 0) return 0;
   if (!ubuf) return -E_FAULT;
-  size_t cp = ((size_t)len < blen) ? (size_t)len : blen;
-  long cr = t->ops->copy_to_user(ubuf, kbanner, cp);
-  return (cr < 0) ? cr : (long)cp;
+
+  uint32_t want = (uint32_t)len;
+  if (want > AYANA_KEEPER_MAX_IO) want = AYANA_KEEPER_MAX_IO;
+  uint32_t roff = (type == 2 && ctx) ? ctx->syslog_read_off : 0u;
+
+  if (kc) {
+    struct ayana_arena *ar = thread_arena(t, ctx);
+    if (!ar) return -E_NOMEM;
+    void *kbuf = ayana_arena_alloc(ar, want);
+    if (!kbuf) return -E_NOMEM;
+    struct ayana_keeper_req req;
+    struct ayana_keeper_rep rep;
+    ayana_memset(&req, 0, sizeof(req));
+    ayana_memset(&rep, 0, sizeof(rep));
+    req.op = AYANA_KOP_KMSG_READ;
+    req.flags = (type == 4) ? 1u : 0u;
+    req.arg0 = roff;
+    req.arg1 = want;
+    uint32_t got = 0u;
+    struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+    long kr = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, kbuf, want, &got, NULL,
+                                       t->ops->gate, &mnrs);
+    long out_rc = kr;
+    if (kr == 0) {
+      if (got > 0u) {
+        long cr = t->ops->copy_to_user(ubuf, kbuf, got);
+        out_rc = (cr < 0) ? cr : (long)got;
+      } else {
+        out_rc = 0;
+      }
+      if (out_rc >= 0 && ctx) {
+        if (type == 2) ctx->syslog_read_off = roff + got;
+        else if (type == 4) { ctx->syslog_read_off = 0u; ctx->syslog_cleared = 1u; }
+      }
+    }
+    ayana_arena_free(ar, kbuf, want);
+    return out_rc;
+  }
+
+  /* Standalone fallback without keeper */
+  if (ctx && ctx->syslog_cleared) return 0;
+  if (roff >= blen) return 0;
+  uint32_t avail = blen - roff;
+  uint32_t cp = (want < avail) ? want : avail;
+  long cr = t->ops->copy_to_user(ubuf, kbanner + roff, cp);
+  if (cr < 0) return cr;
+  if (ctx) {
+    if (type == 2) ctx->syslog_read_off = roff + cp;
+    else if (type == 4) { ctx->syslog_cleared = 1u; ctx->syslog_read_off = 0u; }
+  }
+  return (long)cp;
 }
 
 #define AYANA_FUTEX_WAITERS         0x80000000u
@@ -4707,6 +5299,13 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   }
   if (nr == NR_SYSLOG) {
     return handle_syslog(t, ctx, args);
+  }
+
+  /* Fanotify read translation (inotify_event -> 24-byte fanotify_event_metadata). */
+  if (ctx && ctx->fanotify && nr == NR_READ) {
+    int fh = 0;
+    long fr = handle_fanotify_read(t, ctx, args, &fh);
+    if (fh) return fr;
   }
 
   /* Virtual descriptor I/O (4.9) when AYANA_COND_VFD is active. */
@@ -4913,6 +5512,8 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       if (ayana_fd_is_reserved(&ctx->fd_policy, cfd0)) return -E_BADF;
       untrack_proc_fd_dir(ctx, (int)cfd0);
       untrack_root_dir(ctx, (int)cfd0);
+      ofd_clear_fd(ctx, cfd0);
+      fanotify_untrack_fd(ctx, (int32_t)cfd0);
     } else if (nr == NR_CLOSE_RANGE) {
       uint32_t clamped = 0u;
       int rc = ayana_fd_clamp_close_range(&ctx->fd_policy,
@@ -4923,6 +5524,8 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       if (cr == 0 && ((uint32_t)args[2] & CLOSE_RANGE_CLOEXEC_BIT) == 0u) {
         fd_set_remove_range(&ctx->proc_fd_dirs, (uint32_t)args[0], clamped);
         fd_set_remove_range(&ctx->root_fd_dirs, (uint32_t)args[0], clamped);
+        ofd_clear_range(ctx, (uint32_t)args[0], clamped);
+        fanotify_untrack_range(ctx, (uint32_t)args[0], clamped);
       }
       return cr;
     } else if (nr == NR_DUP) {
@@ -4943,6 +5546,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
           return -E_MFILE;
         }
+        ofd_record_dup(ctx, fd0, nfd);
       }
       return nfd;
     } else if (nr == NR_DUP3) {
@@ -4966,6 +5570,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           t->ops->gate(NR_CLOSE, newfd, 0, 0, 0, 0, 0);
           return -E_MFILE;
         }
+        ofd_record_dup(ctx, oldfd, newfd);
       }
       return dr;
     } else if (nr == NR_FCNTL) {
@@ -4991,6 +5596,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
             t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
             return -E_MFILE;
           }
+          ofd_record_dup(ctx, fd0, nfd);
         }
         return nfd;
       }

@@ -1,20 +1,30 @@
 /*
- * Round F host test suite covering P3 platform-emulated syscalls (section 11):
+ * Round F + Round G host test suite covering P3 platform-emulated syscalls (section 11):
  *   F1: Memory policy hints (mbind, get_mempolicy, set_mempolicy, migrate_pages,
  *       move_pages, set_mempolicy_home_node) + window overlap / invalid mode checks
- *   F2: kcmp (KCMP_VM, KCMP_FILE on dup vs distinct open vs O_RDONLY/O_RDWR,
- *       reserved fd -> -EBADF, unknown pid -> -ESRCH, KCMP_EPOLL_TFD -> -EOPNOTSUPP)
+ *   F2: kcmp (KCMP_VM same process & sibling thread == 0, KCMP_FILE: dup == 0,
+ *       two independent opens with IDENTICAL flags != 0 on BOTH engine-opened and
+ *       raw-opened fds, reserved fd -> -EBADF, unknown pid -> -ESRCH, EPOLL -> -EOPNOTSUPP)
  *   F3: Keyrings (add_key, request_key, keyctl READ/UPDATE/DESCRIBE/SEARCH/
  *       REVOKE/CLEAR/INVALIDATE, -ENOKEY, -EKEYREVOKED)
- *   F4: fanotify_init & fanotify_mark (FAN_CLASS_NOTIF over inotify with
- *       virtual mount path resolution, FAN_CLASS_CONTENT/MARK_MOUNT -> -EOPNOTSUPP)
- *   F5: syslog(2) (SIZE_BUFFER, SIZE_UNREAD, READ_ALL, invalid action)
- *   F6: /dev/kmsg generated VFD via live keeper (initial banner, write + read back,
- *       read-only /proc/uptime rejects write with -EACCES)
+ *   F4: fanotify_init & fanotify_mark & read():
+ *       - real 24-byte fanotify_event_metadata (vers==3, metadata_len==24, valid ev.fd)
+ *       - FAN_MARK_REMOVE really removes watch (subsequent modify gives -EAGAIN, no event!)
+ *       - FAN_MARK_FLUSH removes all watches; unmappable mask -> -EINVAL
+ *       - FAN_CLASS_CONTENT / FAN_MARK_MOUNT -> -EOPNOTSUPP
+ *   F5: syslog(2) loop & semantics:
+ *       - while (syslog(READ) > 0) terminates cleanly and drains SIZE_UNREAD to 0
+ *       - READ_ALL is non-destructive; READ_CLEAR / CLEAR empty the buffer
+ *   F6: /dev/kmsg & sysctl VFDs via live keeper:
+ *       - /dev/kmsg O_RDWR write + read back; O_RDONLY write -> -EBADF; >2047 B -> -EMSGSIZE
+ *       - /dev/kmsg entries appear in syslog(2) READ and terminate at 0
+ *       - /proc/sys/kernel/hostname & /proc/sys/kernel/pid_max writable (updates content & uts)
+ *       - /proc/uptime rejects O_WRONLY open (-EACCES) and O_RDONLY write (-EBADF)
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,9 +63,12 @@ static long host_nr_from_a64(long a64_nr) {
 #else
   switch (a64_nr) {
     case 17:  return __NR_getcwd;
+    case 23:  return __NR_dup;
+    case 24:  return __NR_dup3;
     case 25:  return __NR_fcntl;
     case 26:  return __NR_inotify_init1;
     case 27:  return __NR_inotify_add_watch;
+    case 28:  return __NR_inotify_rm_watch;
     case 56:  return __NR_openat;
     case 57:  return __NR_close;
     case 63:  return __NR_read;
@@ -133,6 +146,18 @@ static void setup_engine(struct ayana_thread *t, struct ayana_alloc_pool *pool,
   ayana_min_engine_setup(t, &scfg);
 }
 
+struct sib_th_ctx {
+  volatile uint32_t tid;
+  volatile int stop;
+};
+
+static void *sib_thread_fn(void *arg) {
+  struct sib_th_ctx *c = (struct sib_th_ctx *)arg;
+  __atomic_store_n(&c->tid, (uint32_t)syscall(__NR_gettid), __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) usleep(2000);
+  return NULL;
+}
+
 static void test_f1_to_f5_syscalls(void) {
   static uint8_t pool_mem[512 * 1024];
   struct ayana_alloc_pool pool;
@@ -176,32 +201,55 @@ static void test_f1_to_f5_syscalls(void) {
         mig_ok == 0 && mig_no == -ESRCH && mv_ok == 0 && mv_st[0] == 0 && mv_st[1] == 0 &&
         hm_ok == 0 && hm_bad == -EINVAL);
 
-  /* F2: kcmp (simulate Android platform seccomp blocking NR_KCMP=272) */
+  /* F2: kcmp (simulate Android platform blocking NR_KCMP=272) */
   struct ayana_syscall_mask pblk;
   memset(&pblk, 0, sizeof(pblk));
   ayana_mask_set(&pblk, 272u);
   t.platform_blocked = &pblk;
+
+  /* 2a: raw-opened fds (tests kernel O_NONBLOCK fallback probe!) */
   int fd_a1 = open(f1p, O_RDONLY);
   int fd_a2 = dup(fd_a1);
-  int fd_a3 = open(f1p, O_RDWR);
+  int fd_a_indep = open(f1p, O_RDONLY); /* SAME file, SAME flags, DIFFERENT OFD! */
   int fd_b  = open(f2p, O_RDONLY);
-  long kc_vm    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 1, 0, 0, 0}, 0);
-  long kc_dup   = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a2, 0}, 0);
-  long kc_fl    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a3, 0}, 0);
-  long kc_diff  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_b, 0}, 0);
   int res_fd = 2048; /* real_nofile_max=4096 -> reserved_floor=2048 */
   int res_ok = (dup3(fd_a1, res_fd, O_CLOEXEC) == res_fd);
-  long kc_badf  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, res_fd, fd_a1, 0}, 0);
-  long kc_srch  = ayana_engine_syscall(&t, 272, (long[6]){100, 999999, 1, 0, 0, 0}, 0);
-  long kc_ep    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 7, 0, 0, 0}, 0);
+
+  /* 2b: engine-opened fds (tests in-engine OFD table!) */
+  long efd1 = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/a.txt", O_RDONLY, 0, 0, 0}, 0);
+  long efd2 = ayana_engine_syscall(&t, 23 /* dup */, (long[6]){efd1, 0, 0, 0, 0, 0}, 0);
+  long efd3 = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/a.txt", O_RDONLY, 0, 0, 0}, 0);
+
+  /* 2c: sibling thread KCMP_VM == 0 */
+  struct sib_th_ctx sctx = { 0u, 0 };
+  pthread_t sth;
+  int sth_ok = (pthread_create(&sth, NULL, sib_thread_fn, &sctx) == 0);
+  while (sth_ok && __atomic_load_n(&sctx.tid, __ATOMIC_ACQUIRE) == 0u) usleep(1000);
+  long kc_sib_vm = sth_ok ? ayana_engine_syscall(&t, 272, (long[6]){100, (long)sctx.tid, 1, 0, 0, 0}, 0) : -1;
+  __atomic_store_n(&sctx.stop, 1, __ATOMIC_RELEASE);
+  if (sth_ok) pthread_join(sth, NULL);
+
+  long kc_vm     = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 1, 0, 0, 0}, 0);
+  long kc_dup    = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a2, 0}, 0);
+  long kc_indep  = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_a_indep, 0}, 0);
+  long kc_edup   = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, efd1, efd2, 0}, 0);
+  long kc_eindep = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, efd1, efd3, 0}, 0);
+  long kc_diff   = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, fd_a1, fd_b, 0}, 0);
+  long kc_badf   = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 0, res_fd, fd_a1, 0}, 0);
+  long kc_srch   = ayana_engine_syscall(&t, 272, (long[6]){100, 999999, 1, 0, 0, 0}, 0);
+  long kc_ep     = ayana_engine_syscall(&t, 272, (long[6]){100, 100, 7, 0, 0, 0}, 0);
   if (res_ok) close(res_fd);
-  close(fd_a1); close(fd_a2); close(fd_a3); close(fd_b);
-  check("f2: kcmp handles KCMP_VM, KCMP_FILE (dup==0, diff!=0, flags!=0, reserved->-EBADF), -ESRCH, -EOPNOTSUPP",
-        kc_vm == 0 && kc_dup == 0 && (kc_fl == 1 || kc_fl == 2) &&
+  if (efd1 >= 0) ayana_engine_syscall(&t, 57, (long[6]){efd1, 0, 0, 0, 0, 0}, 0);
+  if (efd2 >= 0) ayana_engine_syscall(&t, 57, (long[6]){efd2, 0, 0, 0, 0, 0}, 0);
+  if (efd3 >= 0) ayana_engine_syscall(&t, 57, (long[6]){efd3, 0, 0, 0, 0, 0}, 0);
+  close(fd_a1); close(fd_a2); close(fd_a_indep); close(fd_b);
+  t.platform_blocked = NULL;
+  check("f2: kcmp distinguishes dup(0) vs independent open(!=0) on both engine & raw fds, sibling thread VM==0, reserved->-EBADF",
+        kc_vm == 0 && sth_ok && kc_sib_vm == 0 &&
+        kc_dup == 0 && (kc_indep == 1 || kc_indep == 2) &&
+        efd1 >= 0 && efd2 >= 0 && efd3 >= 0 && kc_edup == 0 && (kc_eindep == 1 || kc_eindep == 2) &&
         (kc_diff == 1 || kc_diff == 2) && res_ok && kc_badf == -EBADF &&
         kc_srch == -ESRCH && kc_ep == -EOPNOTSUPP);
-
-  t.platform_blocked = NULL;
 
   /* F3: Virtual keyrings */
   long kr_miss = ayana_engine_syscall(&t, 218, (long[6]){(long)(uintptr_t)"user", (long)(uintptr_t)"no_such", 0, 0, 0, 0}, 0);
@@ -228,31 +276,72 @@ static void test_f1_to_f5_syscalls(void) {
         ksrch == kser && krev == 0 && kread_rev == -EKEYREVOKED &&
         kinv == 0 && kafter == -ENOKEY);
 
-  /* F4: fanotify_init / fanotify_mark over inotify */
+  /* F4: fanotify_init / fanotify_mark / read(fanotify_event_metadata) / FAN_MARK_REMOVE */
   long f_perm = ayana_engine_syscall(&t, 262, (long[6]){0x04, O_RDONLY, 0, 0, 0, 0}, 0);
   long ffd    = ayana_engine_syscall(&t, 262, (long[6]){0x01 | 0x02, O_RDONLY, 0, 0, 0, 0}, 0);
   long fm_mnt = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01 | 0x10, 0x02, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
-  long fm_ok  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x02 | 0x08, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  long fm_badm = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x80000000ULL, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  long fm_ok  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x02, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
   long fm_no  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x01, 0x02, AT_FDCWD, (long)(uintptr_t)"/missing.txt", 0}, 0);
-  if (ffd >= 0) close((int)ffd);
-  check("f4: fanotify_init/mark over inotify resolves container path and rejects CONTENT/MOUNT with -EOPNOTSUPP",
-        f_perm == -EOPNOTSUPP && ffd >= 0 && fm_mnt == -EOPNOTSUPP &&
-        fm_ok == 0 && fm_no == -ENOENT);
 
-  /* F5: syslog(2) */
-  long sl_sz  = ayana_engine_syscall(&t, 116, (long[6]){10, 0, 0, 0, 0, 0}, 0);
-  long sl_un  = ayana_engine_syscall(&t, 116, (long[6]){9, 0, 0, 0, 0, 0}, 0);
+  /* Modify /a.txt -> read(ffd) MUST deliver a 24-byte fanotify_event_metadata (vers=3)! */
+  int wf = open(f1p, O_WRONLY | O_APPEND);
+  if (wf >= 0) { ssize_t _w = write(wf, "hi", 2); (void)_w; close(wf); }
+  struct {
+    uint32_t event_len;
+    uint8_t  vers;
+    uint8_t  reserved;
+    uint16_t metadata_len;
+    uint64_t mask;
+    int32_t  fd;
+    int32_t  pid;
+  } fev;
+  memset(&fev, 0, sizeof(fev));
+  long r_small = ayana_engine_syscall(&t, 63, (long[6]){ffd, (long)(uintptr_t)&fev, 8, 0, 0, 0}, 0);
+  long r_ev    = ayana_engine_syscall(&t, 63, (long[6]){ffd, (long)(uintptr_t)&fev, sizeof(fev), 0, 0, 0}, 0);
+  int ev_fd_ok = (fev.fd >= 0);
+  if (fev.fd >= 0) ayana_engine_syscall(&t, 57, (long[6]){fev.fd, 0, 0, 0, 0, 0}, 0);
+
+  /* FAN_MARK_REMOVE must actually remove the inotify watch -> next modify gives -EAGAIN! */
+  long fm_rm   = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x02, 0x02, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  long fm_rm2  = ayana_engine_syscall(&t, 263, (long[6]){ffd, 0x02, 0x02, AT_FDCWD, (long)(uintptr_t)"/a.txt", 0}, 0);
+  wf = open(f1p, O_WRONLY | O_APPEND);
+  if (wf >= 0) { ssize_t _w = write(wf, "no", 2); (void)_w; close(wf); }
+  long r_after_rm = ayana_engine_syscall(&t, 63, (long[6]){ffd, (long)(uintptr_t)&fev, sizeof(fev), 0, 0, 0}, 0);
+  if (ffd >= 0) ayana_engine_syscall(&t, 57, (long[6]){ffd, 0, 0, 0, 0, 0}, 0);
+  check("f4: fanotify emits 24B fanotify_event_metadata(vers=3, valid fd), FAN_MARK_REMOVE stops events, rejects bad mask/CONTENT/MOUNT",
+        f_perm == -EOPNOTSUPP && ffd >= 0 && fm_mnt == -EOPNOTSUPP && fm_badm == -EINVAL &&
+        fm_ok == 0 && fm_no == -ENOENT && r_small == -EINVAL &&
+        r_ev == 24 && fev.event_len == 24u && fev.vers == 3u && fev.metadata_len == 24u &&
+        (fev.mask & 0x02ULL) != 0ULL && ev_fd_ok && fev.pid == 100 &&
+        fm_rm == 0 && fm_rm2 == -ENOENT && r_after_rm == -EAGAIN);
+
+  /* F5: syslog(2) consuming READ loop + non-destructive READ_ALL + READ_CLEAR */
+  long sl_sz = ayana_engine_syscall(&t, 116, (long[6]){10, 0, 0, 0, 0, 0}, 0);
+  long sl_u0 = ayana_engine_syscall(&t, 116, (long[6]){9, 0, 0, 0, 0, 0}, 0);
   char sbuf[128]; memset(sbuf, 0, sizeof(sbuf));
-  long sl_rd  = ayana_engine_syscall(&t, 116, (long[6]){3, (long)(uintptr_t)sbuf, sizeof(sbuf), 0, 0, 0}, 0);
+  long total_read = 0;
+  int loops = 0;
+  for (; loops < 10; loops++) {
+    long n = ayana_engine_syscall(&t, 116, (long[6]){2 /* READ */, (long)(uintptr_t)(sbuf + total_read), 16, 0, 0, 0}, 0);
+    if (n <= 0) break;
+    total_read += n;
+  }
+  long sl_u1  = ayana_engine_syscall(&t, 116, (long[6]){9, 0, 0, 0, 0, 0}, 0);
+  char sbuf2[128]; memset(sbuf2, 0, sizeof(sbuf2));
+  long sl_all = ayana_engine_syscall(&t, 116, (long[6]){3 /* READ_ALL */, (long)(uintptr_t)sbuf2, sizeof(sbuf2), 0, 0, 0}, 0);
+  long sl_clr = ayana_engine_syscall(&t, 116, (long[6]){4 /* READ_CLEAR */, (long)(uintptr_t)sbuf2, sizeof(sbuf2), 0, 0, 0}, 0);
+  long sl_all_after = ayana_engine_syscall(&t, 116, (long[6]){3, (long)(uintptr_t)sbuf2, sizeof(sbuf2), 0, 0, 0}, 0);
   long sl_bad = ayana_engine_syscall(&t, 116, (long[6]){99, 0, 0, 0, 0, 0}, 0);
-  check("f5: syslog(2) returns buffer size, unread count, and container log line",
-        sl_sz == 16384 && sl_un > 0 && sl_rd == sl_un &&
-        strstr(sbuf, "Ayana container runtime") != NULL && sl_bad == -EINVAL);
+  check("f5: syslog(READ) loop terminates with 0 & drains SIZE_UNREAD, READ_ALL non-destructive, READ_CLEAR clears",
+        sl_sz == 16384 && sl_u0 > 0 && loops < 10 && total_read == sl_u0 &&
+        sl_u1 == 0 && strstr(sbuf, "Ayana container runtime") != NULL &&
+        sl_all == sl_u0 && sl_clr == sl_u0 && sl_all_after == 0 && sl_bad == -EINVAL);
 
   unlink(f1p); unlink(f2p); rmdir(tmpdir);
 }
 
-static void test_f6_dev_kmsg_vfd_keeper(void) {
+static void test_f6_dev_kmsg_and_sysctl_keeper(void) {
   char base[] = "/tmp/ayana-f6-XXXXXX";
   check("f6: mkdtemp", mkdtemp(base) != NULL);
 
@@ -295,30 +384,75 @@ static void test_f6_dev_kmsg_vfd_keeper(void) {
   t.keeper_conn = &kc;
   int att_ok = (conn_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
 
-  long kfd = -1, ufd = -1;
-  long w_kmsg = -1, w_ro = -1, r_kmsg = -1;
-  char kbuf[512]; memset(kbuf, 0, sizeof(kbuf));
+  long kfd = -1, kfd_ro = -1, ufd = -1, ufd_wo = -1;
+  long w_kmsg = -1, w_big = -1, w_kmsg_ro = -1, w_up_ro = -1, r_kmsg = -1;
+  long sl_got = -1, sl_eof = -1;
+  char kbuf[512], slbuf[512];
+  memset(kbuf, 0, sizeof(kbuf));
+  memset(slbuf, 0, sizeof(slbuf));
+  char bigmsg[2200];
+  memset(bigmsg, 'A', sizeof(bigmsg));
+
+  long hfd = -1, pfd = -1, hw = -1, hr = -1, pw = -1, pr = -1, pw_bad = -1;
+  char hbuf[64], pbuf[64];
+  memset(hbuf, 0, sizeof(hbuf));
+  memset(pbuf, 0, sizeof(pbuf));
+
   if (att_ok) {
     kfd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/dev/kmsg", O_RDWR, 0, 0, 0}, 0);
-    const char *msg = "<5>round_f_kmsg_ping\n";
+    const char *msg = "<5>round_g_kmsg_ping\n";
     if (kfd >= 0) {
       w_kmsg = ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)msg, (long)strlen(msg), 0, 0, 0}, 0);
+      w_big  = ayana_engine_syscall(&t, 64, (long[6]){kfd, (long)(uintptr_t)bigmsg, sizeof(bigmsg), 0, 0, 0}, 0);
       r_kmsg = ayana_engine_syscall(&t, 63, (long[6]){kfd, (long)(uintptr_t)kbuf, sizeof(kbuf) - 1u, 0, 0, 0}, 0);
     }
+    /* O_RDONLY /dev/kmsg rejects write with -EBADF (Linux ABI) */
+    kfd_ro = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/dev/kmsg", O_RDONLY, 0, 0, 0}, 0);
+    if (kfd_ro >= 0) {
+      w_kmsg_ro = ayana_engine_syscall(&t, 64, (long[6]){kfd_ro, (long)(uintptr_t)"x", 1, 0, 0, 0}, 0);
+    }
+    /* syslog(READ) connected to keeper sees /dev/kmsg write & then returns 0! */
+    sl_got = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)slbuf, sizeof(slbuf) - 1u, 0, 0, 0}, 0);
+    sl_eof = ayana_engine_syscall(&t, 116, (long[6]){2, (long)(uintptr_t)slbuf, sizeof(slbuf) - 1u, 0, 0, 0}, 0);
+
+    /* /proc/uptime rejects O_WRONLY open (-EACCES) and O_RDONLY write (-EBADF) */
+    ufd_wo = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/uptime", O_WRONLY, 0, 0, 0}, 0);
     ufd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/uptime", O_RDONLY, 0, 0, 0}, 0);
     if (ufd >= 0) {
-      w_ro = ayana_engine_syscall(&t, 64, (long[6]){ufd, (long)(uintptr_t)"x", 1, 0, 0, 0}, 0);
+      w_up_ro = ayana_engine_syscall(&t, 64, (long[6]){ufd, (long)(uintptr_t)"x", 1, 0, 0, 0}, 0);
+    }
+
+    /* /proc/sys/kernel/hostname & pid_max writable */
+    hfd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/sys/kernel/hostname", O_RDWR, 0, 0, 0}, 0);
+    if (hfd >= 0) {
+      hw = ayana_engine_syscall(&t, 64, (long[6]){hfd, (long)(uintptr_t)"lab-box\n", 8, 0, 0, 0}, 0);
+      hr = ayana_engine_syscall(&t, 63, (long[6]){hfd, (long)(uintptr_t)hbuf, sizeof(hbuf) - 1u, 0, 0, 0}, 0);
+    }
+    pfd = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/proc/sys/kernel/pid_max", O_RDWR, 0, 0, 0}, 0);
+    if (pfd >= 0) {
+      pw_bad = ayana_engine_syscall(&t, 64, (long[6]){pfd, (long)(uintptr_t)"10\n", 3, 0, 0, 0}, 0);
+      pw = ayana_engine_syscall(&t, 64, (long[6]){pfd, (long)(uintptr_t)"65536\n", 6, 0, 0, 0}, 0);
+      pr = ayana_engine_syscall(&t, 63, (long[6]){pfd, (long)(uintptr_t)pbuf, sizeof(pbuf) - 1u, 0, 0, 0}, 0);
     }
   }
-  check("f6: /dev/kmsg VFD is writable & readable via keeper, while /proc/uptime rejects write (-EACCES)",
-        att_ok && ayana_vfd_is_generated_path("/dev/kmsg") == 1 &&
-        kfd >= 0 && w_kmsg == 21 && r_kmsg > 0 &&
+
+  check("f6a: /dev/kmsg write/read/EMSGSIZE/EBADF(O_RDONLY) + live syslog(READ)->0 + /proc/uptime EACCES/EBADF",
+        att_ok && kfd >= 0 && w_kmsg == 21 && w_big == -EMSGSIZE && r_kmsg > 0 &&
         strstr(kbuf, "Ayana container runtime initialized") != NULL &&
-        strstr(kbuf, "5,1,") != NULL && strstr(kbuf, ";round_f_kmsg_ping\n") != NULL &&
-        ufd >= 0 && w_ro == -EACCES);
+        strstr(kbuf, ";round_g_kmsg_ping\n") != NULL &&
+        kfd_ro >= 0 && w_kmsg_ro == -EBADF &&
+        sl_got > 0 && strstr(slbuf, ";round_g_kmsg_ping\n") != NULL && sl_eof == 0 &&
+        ufd_wo == -EACCES && ufd >= 0 && w_up_ro == -EBADF);
+
+  check("f6b: /proc/sys/kernel/hostname & pid_max accept valid writes and reflect new values",
+        hfd >= 0 && hw == 8 && hr > 0 && strcmp(hbuf, "lab-box\n") == 0 &&
+        pfd >= 0 && pw_bad == -EINVAL && pw == 6 && pr > 0 && strcmp(pbuf, "65536\n") == 0);
 
   if (kfd >= 0) close((int)kfd);
+  if (kfd_ro >= 0) close((int)kfd_ro);
   if (ufd >= 0) close((int)ufd);
+  if (hfd >= 0) close((int)hfd);
+  if (pfd >= 0) close((int)pfd);
   if (shfd >= 0) close(shfd);
   ayana_keeper_conn_close(&kc, translated_host_gate, 57);
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
@@ -327,7 +461,7 @@ static void test_f6_dev_kmsg_vfd_keeper(void) {
 
 int main(void) {
   test_f1_to_f5_syscalls();
-  test_f6_dev_kmsg_vfd_keeper();
+  test_f6_dev_kmsg_and_sysctl_keeper();
 
   printf("  round_f_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {

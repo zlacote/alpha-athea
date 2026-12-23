@@ -226,6 +226,9 @@ struct keeper_ctx {
   char     kmsg_buf[16384];
   uint32_t kmsg_len;
   uint64_t kmsg_seq;
+  uint8_t  kmsg_initialized;
+  char     sysctl_hostname[65];
+  uint32_t sysctl_pid_max;
   pthread_mutex_t hl_mu;
   pthread_t recount_th;
   int      recount_started;
@@ -1583,7 +1586,8 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
 
   int n = 0;
   if (strcmp(vs->path, "/dev/kmsg") == 0) {
-    if (k->kmsg_len == 0u) {
+    if (!k->kmsg_initialized) {
+      k->kmsg_initialized = 1u;
       kmsg_append_line(k, "Ayana container runtime initialized", 35u);
     }
     uint32_t cp = (k->kmsg_len < sizeof(vs->content) - 1u) ? k->kmsg_len : (uint32_t)(sizeof(vs->content) - 1u);
@@ -1621,12 +1625,14 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
       n = snprintf(vs->content, sizeof(vs->content), "Linux version 5.15.0 (ayana)\n");
     }
   } else if (strcmp(vs->path, "/proc/sys/kernel/hostname") == 0) {
-    n = snprintf(vs->content, sizeof(vs->content), "ayana\n");
+    const char *hn = k->sysctl_hostname[0] ? k->sysctl_hostname : "ayana";
+    n = snprintf(vs->content, sizeof(vs->content), "%s\n", hn);
   } else if (strcmp(vs->path, "/proc/sys/kernel/osrelease") == 0) {
     struct utsname u;
     n = snprintf(vs->content, sizeof(vs->content), "%s\n", (uname(&u) == 0) ? u.release : "5.15.0");
   } else if (strcmp(vs->path, "/proc/sys/kernel/pid_max") == 0) {
-    n = snprintf(vs->content, sizeof(vs->content), "4194304\n");
+    uint32_t pm = k->sysctl_pid_max ? k->sysctl_pid_max : 4194304u;
+    n = snprintf(vs->content, sizeof(vs->content), "%u\n", pm);
   } else if (strcmp(vs->path, "/sys/devices/system/cpu/online") == 0 ||
              strcmp(vs->path, "/sys/devices/system/cpu/possible") == 0 ||
              strcmp(vs->path, "/sys/devices/system/cpu/present") == 0) {
@@ -1761,7 +1767,7 @@ static void release_vfd_slot(struct keeper_ctx *k, uint32_t idx) {
 
 static void handle_client_msg(struct keeper_ctx *k, int cfd) {
   struct ayana_keeper_req req;
-  char pay[2048];
+  char pay[AYANA_KEEPER_MAX_IO + 1];
   struct iovec iov[2] = { { &req, sizeof(req) }, { pay, sizeof(pay) - 1u } };
   struct msghdr msg;
   memset(&msg, 0, sizeof(msg));
@@ -1965,6 +1971,15 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     }
 
     case AYANA_KOP_VFD_OPEN: {
+      int acc = (int)((uint32_t)req.arg0 & (uint32_t)O_ACCMODE);
+      int is_writable_vfd = (strcmp(pay, "/dev/kmsg") == 0 ||
+                             strcmp(pay, "/proc/sys/kernel/hostname") == 0 ||
+                             strcmp(pay, "/proc/sys/kernel/pid_max") == 0);
+      if ((acc == O_WRONLY || acc == O_RDWR) && !is_writable_vfd) {
+        rep.status = -EACCES;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
       int slot = -1;
       for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (!k->vfds[i].in_use) { slot = (int)i; break; }
@@ -2023,7 +2038,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
-      if (!vs) {
+      if (!vs || (int)(vs->open_flags & (uint32_t)O_ACCMODE) == O_WRONLY) {
         rep.status = -EBADF;
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
@@ -2048,21 +2063,72 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       for (uint32_t i = 0; i < k->vfds_cap; i++) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
-      if (!vs) {
+      if (!vs || (int)(vs->open_flags & (uint32_t)O_ACCMODE) == O_RDONLY) {
         rep.status = -EBADF;
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }
-      if (strcmp(vs->path, "/dev/kmsg") != 0) {
+      if (strcmp(vs->path, "/dev/kmsg") == 0) {
+        if (req.arg2 > AYANA_KMSG_MAX_WRITE || pay_len > AYANA_KMSG_MAX_WRITE) {
+          rep.status = -EMSGSIZE;
+          send_reply_io(cfd, &rep, NULL, 0u, -1);
+          break;
+        }
+        if (!k->kmsg_initialized) {
+          k->kmsg_initialized = 1u;
+          kmsg_append_line(k, "Ayana container runtime initialized", 35u);
+        }
+        if (pay_len > 0u) kmsg_append_line(k, pay, pay_len);
+        rep.val0 = pay_len;
+      } else if (strcmp(vs->path, "/proc/sys/kernel/hostname") == 0) {
+        uint32_t len = pay_len;
+        while (len > 0u && (pay[len - 1u] == '\n' || pay[len - 1u] == '\r')) len--;
+        if (len == 0u || len >= sizeof(k->sysctl_hostname)) {
+          rep.status = -EINVAL;
+        } else {
+          memcpy(k->sysctl_hostname, pay, len);
+          k->sysctl_hostname[len] = '\0';
+          rep.val0 = pay_len;
+        }
+      } else if (strcmp(vs->path, "/proc/sys/kernel/pid_max") == 0) {
+        char *endp = NULL;
+        unsigned long v = strtoul(pay, &endp, 10);
+        if (endp == pay || v < 301UL || v > 4194304UL) {
+          rep.status = -EINVAL;
+        } else {
+          k->sysctl_pid_max = (uint32_t)v;
+          rep.val0 = pay_len;
+        }
+      } else {
         rep.status = -EACCES;
-        send_reply_io(cfd, &rep, NULL, 0u, -1);
-        break;
       }
-      if (pay_len > 0u) {
-        kmsg_append_line(k, pay, pay_len);
-      }
-      rep.val0 = pay_len;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
+    case AYANA_KOP_KMSG_READ: {
+      if (!k->kmsg_initialized) {
+        k->kmsg_initialized = 1u;
+        kmsg_append_line(k, "Ayana container runtime initialized", 35u);
+      }
+      uint64_t off = req.arg0;
+      uint32_t want = (uint32_t)req.arg1;
+      if (want > AYANA_KEEPER_MAX_IO) want = AYANA_KEEPER_MAX_IO;
+      uint32_t total = k->kmsg_len;
+      uint32_t avail = (off < (uint64_t)total) ? (total - (uint32_t)off) : 0u;
+      uint32_t send_n = (want < avail) ? want : avail;
+      rep.val0 = total;
+      rep.val1 = send_n;
+      if ((req.flags & 1u) != 0u) {
+        /* Copy out before clearing if both read and clear requested. */
+        char tmp_copy[AYANA_KEEPER_MAX_IO];
+        if (send_n > 0u) memcpy(tmp_copy, k->kmsg_buf + off, send_n);
+        k->kmsg_len = 0u;
+        k->kmsg_buf[0] = '\0';
+        send_reply_io(cfd, &rep, send_n ? tmp_copy : NULL, send_n, -1);
+      } else {
+        send_reply_io(cfd, &rep, send_n ? (k->kmsg_buf + off) : NULL, send_n, -1);
+      }
       break;
     }
 
