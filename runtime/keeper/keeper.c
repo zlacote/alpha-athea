@@ -1868,7 +1868,10 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
     }
     if (wrc < 0) break;
     ph.page_count = proc_pages;
-    if (ph_off >= 0) (void)pwrite(fd, &ph, sizeof(ph), ph_off);
+    if (ph_off >= 0 && pwrite(fd, &ph, sizeof(ph), ph_off) != (ssize_t)sizeof(ph)) {
+      wrc = -EIO;
+      break;
+    }
     hdr.proc_count++;
   }
 
