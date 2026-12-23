@@ -930,8 +930,9 @@ void sync_uts_from_shstate(struct ayana_min_ctx *ctx) {
 }
 
 static __attribute__((noinline))
-void push_uts_to_keeper(struct ayana_thread *t, uint32_t is_domain, const char *val) {
-  if (!t || !val || !t->keeper_conn) return;
+void push_uts_to_keeper(struct ayana_thread *t, const struct ayana_min_ctx *ctx,
+                        uint32_t is_domain, const char *val) {
+  if (!t || !ctx || ctx->uts.ns_id != 1u || !val || !t->keeper_conn) return;
   struct ayana_keeper_conn *kc = (struct ayana_keeper_conn *)t->keeper_conn;
   if (kc->fd < 0) return;
   size_t len = ayana_strnlen(val, AYANA_UTS_NAME_LEN - 1u);
@@ -2960,7 +2961,8 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         uint64_t acc = oflags & 3ULL;
         if ((acc == 1ULL || acc == 2ULL) &&
             (ayana_strcmp(vp_chk, "/proc/sys/kernel/hostname") == 0 ||
-             ayana_strcmp(vp_chk, "/proc/sys/kernel/pid_max") == 0) &&
+             ayana_strcmp(vp_chk, "/proc/sys/kernel/pid_max") == 0 ||
+             ayana_strcmp(vp_chk, "/proc/ayana/ctl") == 0) &&
             !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) {
           ayana_arena_free(ar, sc, sizeof(*sc));
           return -E_ACCES;
@@ -5474,13 +5476,13 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     if (nr == NR_SETHOSTNAME) {
       long hr = ayana_uts_sethostname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1],
                                       ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN));
-      if (hr == 0) push_uts_to_keeper(t, 0u, ctx->uts.nodename);
+      if (hr == 0) push_uts_to_keeper(t, ctx, 0u, ctx->uts.nodename);
       return hr;
     }
     if (nr == NR_SETDOMAINNAME) {
       long dr = ayana_uts_setdomainname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1],
                                         ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN));
-      if (dr == 0) push_uts_to_keeper(t, 1u, ctx->uts.domainname);
+      if (dr == 0) push_uts_to_keeper(t, ctx, 1u, ctx->uts.domainname);
       return dr;
     }
     if (nr == NR_CLOCK_GETTIME) {

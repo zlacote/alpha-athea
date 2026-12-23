@@ -21,7 +21,7 @@ PAGE="-Wl,-z,max-page-size=16384"
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
 
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch snapshot engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $TGT $CORE_FS -c "runtime/core/runtime/${mod}.c" -o "runtime/build/obj-arm64/${mod}.o"
@@ -65,7 +65,7 @@ fi
   -Iruntime/core/include -Iruntime/keeper \
   -o "$OUT/libayanakeeper.so" \
   runtime/keeper/keeper.c runtime/keeper/keeper_main.c \
-  runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/util.o
+  runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/snapshot.o runtime/build/obj-arm64/util.o
 
 # 3. Per-device platform seccomp census helper.
 "$CC" $TGT -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror $PAGE \

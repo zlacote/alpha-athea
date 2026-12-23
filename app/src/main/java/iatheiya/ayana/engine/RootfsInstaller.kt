@@ -54,6 +54,7 @@ internal class RootfsInstaller(private val context: Context) {
         ensureWorldReadable(File(rootfsDir, "etc/resolv.conf"))
         syncBashrc()
         syncAptSpaceHook()
+        syncAyanaCtl()
     }
 
     fun writeResolvConf(nameserverIp: String) {
@@ -67,6 +68,7 @@ internal class RootfsInstaller(private val context: Context) {
             attachmentsDir,
             File(rootfsDir, "etc/ayana"),
             File(rootfsDir, "etc/apt/apt.conf.d"),
+            File(rootfsDir, "usr/local/bin"),
             File(rootfsDir, "usr/local/libexec"),
             File(rootfsDir, "tmp"),
             File(rootfsDir, "dev/shm"),
@@ -90,6 +92,38 @@ internal class RootfsInstaller(private val context: Context) {
      * Installs an apt pre-invoke storage guard (execution-model section 6)
      * without modifying any Debian package file.
      */
+    /**
+     * Installs the in-container /usr/local/bin/ayanactl CLI that talks to the
+     * keeper via the generated /proc/ayana/ctl VFD without exposing /.ayana/.
+     */
+    private fun syncAyanaCtl() {
+        val script = (
+            "#!/bin/sh\n" +
+                "set -eu\n" +
+                "CTL=\"/proc/ayana/ctl\"\n" +
+                "if [ \$# -eq 0 ] || [ \"\$1\" = \"help\" ] || [ \"\$1\" = \"-h\" ] || [ \"\$1\" = \"--help\" ]; then\n" +
+                "  printf 'Usage: ayanactl <command> [args...]\\n'\n" +
+                "  printf '  status                    Show keeper, tables, cache, and snapshot telemetry\\n'\n" +
+                "  printf '  cache stats               Show persistent patch cache file count and bytes\\n'\n" +
+                "  printf '  cache clear               Clear cached .sites files from the hidden cache\\n'\n" +
+                "  printf '  snapshot save [full|inc]  Save a container snapshot (default: full)\\n'\n" +
+                "  printf '  snapshot list             List saved container snapshots\\n'\n" +
+                "  printf '  snapshot delete <gen|all> Delete a saved snapshot generation or all\\n'\n" +
+                "  exit 0\n" +
+                "fi\n" +
+                "if [ \"\$1\" = \"status\" ] && [ \$# -eq 1 ]; then\n" +
+                "  exec cat \"\$CTL\"\n" +
+                "fi\n" +
+                "cmd=\"\$*\"\n" +
+                "exec 3<>\"\$CTL\"\n" +
+                "printf '%s\\n' \"\$cmd\" >&3\n" +
+                "cat <&3\n" +
+                "exec 3<&-\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        val ctlFile = File(rootfsDir, "usr/local/bin/ayanactl")
+        writeBytesIfChanged(ctlFile, script, 0x1ed) // 0755
+    }
+
     private fun syncAptSpaceHook() {
         val hookScript = (
             "#!/bin/sh\n" +

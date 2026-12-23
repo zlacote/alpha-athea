@@ -27,6 +27,7 @@
 int ayana_vfd_is_generated_path(const char *p) {
   if (!p || p[0] != '/') return 0;
   if (ayana_strcmp(p, "/dev/kmsg") == 0) return 1;
+  if (ayana_strcmp(p, "/proc/ayana/ctl") == 0) return 1;
   if (ayana_strcmp(p, "/proc/uptime") == 0) return 1;
   if (ayana_strcmp(p, "/proc/loadavg") == 0) return 1;
   if (ayana_strcmp(p, "/proc/stat") == 0) return 1;
