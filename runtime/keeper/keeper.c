@@ -1628,18 +1628,40 @@ static int snap_read_remote_page(pid_t rpid, uint64_t vaddr, void *buf, uint32_t
   return err;
 }
 
-static char proc_read_state_char(pid_t pid) {
-  char sp[64], buf[512];
+static int proc_read_stat_info(pid_t pid, char *out_state, uint64_t *out_starttime) {
+  if (out_state) *out_state = '\0';
+  if (out_starttime) *out_starttime = 0ULL;
+  char sp[64], buf[1024];
   snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)pid);
   int fd = open(sp, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return '\0';
+  if (fd < 0) return 0;
   ssize_t n = read(fd, buf, sizeof(buf) - 1u);
   close(fd);
-  if (n <= 0) return '\0';
+  if (n <= 0) return 0;
   buf[n] = '\0';
   char *rp = strrchr(buf, ')');
-  if (!rp || rp[1] != ' ' || rp[2] == '\0') return '\0';
-  return rp[2];
+  if (!rp || rp[1] != ' ' || rp[2] == '\0') return 0;
+  if (out_state) *out_state = rp[2];
+  if (out_starttime) {
+    /* Fields after ") ": idx 0 = state (field 3), ..., idx 19 = starttime (field 22). */
+    const char *p = rp + 2;
+    for (int f = 0; f < 19; f++) {
+      while (*p && *p != ' ') p++;
+      while (*p == ' ') p++;
+      if (*p == '\0') return 0;
+    }
+    char *endp = NULL;
+    unsigned long long st = strtoull(p, &endp, 10);
+    if (endp == p) return 0;
+    *out_starttime = (uint64_t)st;
+  }
+  return 1;
+}
+
+static char proc_read_state_char(pid_t pid) {
+  char st = '\0';
+  (void)proc_read_stat_info(pid, &st, NULL);
+  return st;
 }
 
 static uint32_t proc_read_thread_count(pid_t pid) {
@@ -1819,25 +1841,133 @@ static int keeper_ring_doorbell_pageout(struct keeper_ctx *k,
   return 0;
 }
 
-static void keeper_save_paused_pids(struct keeper_ctx *k, const pid_t *pids, uint32_t n) {
-  if (!k || k->root_real[0] == '\0' || !pids || n == 0u) return;
+static int keeper_ring_doorbell_stop(struct keeper_ctx *k, uint32_t caller_rpid,
+                                     uint32_t *out_stopped, uint32_t *out_skipped) {
+  uint32_t stopped = 0u, skipped = 0u;
+  pid_t self_pid = getpid();
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    if (!k->procs[i].in_use || (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
+    pid_t rpid = (pid_t)k->procs[i].pid_real;
+    if (rpid <= 0 || rpid == self_pid || (uint32_t)rpid == caller_rpid || kill(rpid, 0) != 0) {
+      skipped++;
+      continue;
+    }
+    struct ayana_header_page rhdr;
+    memset(&rhdr, 0, sizeof(rhdr));
+    struct iovec rloc = { &rhdr, sizeof(rhdr) };
+    struct iovec rrem = { (void *)(uintptr_t)AYANA_HEADER_ADDR_64, sizeof(rhdr) };
+    if (process_vm_readv(rpid, &rloc, 1, &rrem, 1, 0) != (ssize_t)sizeof(rhdr) ||
+        rhdr.magic != AYANA_HEADER_MAGIC || rhdr.version != AYANA_HEADER_VERSION ||
+        rhdr.doorbell_entry == 0ULL) {
+      skipped++;
+      continue;
+    }
+    uint64_t new_exit = rhdr.pending_exit_work | AYANA_EXIT_STOP_BOUNDARY;
+    uint64_t new_work = rhdr.doorbell_work | AYANA_DOORBELL_STOP;
+    uint64_t bell_addr = AYANA_DOORBELL_ADDR_64;
+    struct iovec wloc[3] = {
+      { &new_exit, sizeof(new_exit) },
+      { &new_work, sizeof(new_work) },
+      { &bell_addr, sizeof(bell_addr) },
+    };
+    struct iovec wrem[3] = {
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, pending_exit_work)), sizeof(new_exit) },
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, doorbell_work)), sizeof(new_work) },
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, dispatch_table)), sizeof(bell_addr) },
+    };
+    if (process_vm_writev(rpid, wloc, 3, wrem, 3, 0) == (ssize_t)(sizeof(new_exit) + sizeof(new_work) + sizeof(bell_addr))) {
+      stopped++;
+    } else {
+      skipped++;
+    }
+  }
+  if (out_stopped) *out_stopped = stopped;
+  if (out_skipped) *out_skipped = skipped;
+  return 0;
+}
+
+static int keeper_clear_stop_boundary(struct keeper_ctx *k,
+                                      uint32_t *out_resumed, uint32_t *out_skipped) {
+  uint32_t resumed = 0u, skipped = 0u;
+  pid_t self_pid = getpid();
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    if (!k->procs[i].in_use || (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
+    pid_t rpid = (pid_t)k->procs[i].pid_real;
+    if (rpid <= 0 || rpid == self_pid || kill(rpid, 0) != 0) { skipped++; continue; }
+    struct ayana_header_page rhdr;
+    memset(&rhdr, 0, sizeof(rhdr));
+    struct iovec rloc = { &rhdr, sizeof(rhdr) };
+    struct iovec rrem = { (void *)(uintptr_t)AYANA_HEADER_ADDR_64, sizeof(rhdr) };
+    if (process_vm_readv(rpid, &rloc, 1, &rrem, 1, 0) != (ssize_t)sizeof(rhdr) ||
+        rhdr.magic != AYANA_HEADER_MAGIC || rhdr.version != AYANA_HEADER_VERSION) {
+      skipped++;
+      continue;
+    }
+    uint64_t new_exit = rhdr.pending_exit_work & ~AYANA_EXIT_STOP_BOUNDARY;
+    uint64_t new_work = rhdr.doorbell_work & ~AYANA_DOORBELL_STOP;
+    uint64_t own_tbl = rhdr.own_dispatch_table ? rhdr.own_dispatch_table : AYANA_DISPATCH_ADDR_64;
+    uint64_t new_disp = (rhdr.dispatch_table == AYANA_DOORBELL_ADDR_64 && new_work == 0ULL)
+                            ? own_tbl
+                            : rhdr.dispatch_table;
+    struct iovec wloc[3] = {
+      { &new_exit, sizeof(new_exit) },
+      { &new_work, sizeof(new_work) },
+      { &new_disp, sizeof(new_disp) },
+    };
+    struct iovec wrem[3] = {
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, pending_exit_work)), sizeof(new_exit) },
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, doorbell_work)), sizeof(new_work) },
+      { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, dispatch_table)), sizeof(new_disp) },
+    };
+    if (process_vm_writev(rpid, wloc, 3, wrem, 3, 0) == (ssize_t)(sizeof(new_exit) + sizeof(new_work) + sizeof(new_disp))) {
+      resumed++;
+    } else {
+      skipped++;
+    }
+  }
+  if (out_resumed) *out_resumed = resumed;
+  if (out_skipped) *out_skipped = skipped;
+  return 0;
+}
+
+static int keeper_save_paused_pids(struct keeper_ctx *k, const pid_t *pids,
+                                   const uint64_t *starttimes, uint32_t n) {
+  if (!k || k->root_real[0] == '\0' || !pids || !starttimes || n == 0u) return 0;
   char pfile[1280], tfile[1344];
   int fn = snprintf(pfile, sizeof(pfile), "%s/.ayana/snapshots/.paused_pids", k->root_real);
-  if (fn <= 0 || (size_t)fn >= sizeof(pfile)) return;
+  if (fn <= 0 || (size_t)fn >= sizeof(pfile)) return -ENAMETOOLONG;
   int tn = snprintf(tfile, sizeof(tfile), "%s.tmp.%d", pfile, (int)getpid());
-  if (tn <= 0 || (size_t)tn >= sizeof(tfile)) return;
-  int fd = open(tfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (fd < 0) return;
-  char buf[4096];
+  if (tn <= 0 || (size_t)tn >= sizeof(tfile)) return -ENAMETOOLONG;
+  size_t cap = (size_t)n * 40u + 64u;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return -ENOMEM;
   size_t pos = 0u;
-  for (uint32_t i = 0u; i < n && pos + 20u < sizeof(buf); i++) {
-    int w = snprintf(buf + pos, sizeof(buf) - pos, "%d\n", (int)pids[i]);
-    if (w > 0) pos += (size_t)w;
+  for (uint32_t i = 0u; i < n; i++) {
+    int w = snprintf(buf + pos, cap - pos, "%d %llu\n",
+                     (int)pids[i], (unsigned long long)starttimes[i]);
+    if (w <= 0 || (size_t)w >= cap - pos) {
+      free(buf);
+      return -E2BIG;
+    }
+    pos += (size_t)w;
   }
-  int ok = (pos == 0u || snap_write_exact(fd, buf, pos) == 0);
-  if (ok) (void)fsync(fd);
+  int fd = open(tfile, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    int err = -errno;
+    free(buf);
+    return err;
+  }
+  int wrc = (pos == 0u) ? 0 : snap_write_exact(fd, buf, pos);
+  free(buf);
+  if (wrc == 0) (void)fsync(fd);
   close(fd);
-  if (!ok || rename(tfile, pfile) != 0) unlink(tfile);
+  if (wrc < 0) { unlink(tfile); return wrc; }
+  if (rename(tfile, pfile) != 0) {
+    int err = -errno;
+    unlink(tfile);
+    return err;
+  }
+  return 0;
 }
 
 static void keeper_clear_paused_pids(struct keeper_ctx *k) {
@@ -1855,35 +1985,50 @@ static void keeper_recover_paused_pids(struct keeper_ctx *k) {
   int fd = open(pfile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return;
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+    close(fd);
+    (void)unlink(pfile);
+    return;
+  }
+  size_t sz = (size_t)st.st_size;
+  char *buf = (char *)malloc(sz + 1u);
+  if (!buf) {
     close(fd);
     return;
   }
-  char buf[4096];
-  ssize_t nr = read(fd, buf, sizeof(buf) - 1u);
+  size_t got = 0u;
+  while (got < sz) {
+    ssize_t nr = read(fd, buf + got, sz - got);
+    if (nr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (nr == 0) break;
+    got += (size_t)nr;
+  }
   close(fd);
   (void)unlink(pfile);
-  if (nr <= 0) return;
-  buf[nr] = '\0';
+  if (got == 0u) { free(buf); return; }
+  buf[got] = '\0';
   uint32_t resumed = 0u;
   const char *p = buf;
   while (*p) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (*p == '\0') break;
-    char *endp = NULL;
-    long v = strtol(p, &endp, 10);
-    if (endp == p) {
-      while (*p && *p != '\n') p++;
-      continue;
-    }
-    p = endp;
-    if (v > 1L && v < 4194304L && (pid_t)v != getpid()) {
-      char stc = proc_read_state_char((pid_t)v);
-      if (stc == 'T' || stc == 't') {
-        if (kill((pid_t)v, SIGCONT) == 0) resumed++;
+    const char *eol = strchr(p, '\n');
+    long pid_v = 0L;
+    unsigned long long saved_st = 0ULL;
+    if (sscanf(p, "%ld %llu", &pid_v, &saved_st) == 2 &&
+        pid_v > 1L && pid_v < 4194304L && (pid_t)pid_v != getpid()) {
+      char stc = '\0';
+      uint64_t cur_st = 0ULL;
+      if (proc_read_stat_info((pid_t)pid_v, &stc, &cur_st) &&
+          (stc == 'T' || stc == 't') && cur_st == (uint64_t)saved_st) {
+        if (kill((pid_t)pid_v, SIGCONT) == 0) resumed++;
       }
     }
+    if (!eol) break;
+    p = eol + 1;
   }
+  free(buf);
   if (resumed > 0u) {
     k->recovered_paused_pids += resumed;
     fprintf(stderr, "ayana-keeper: recovered %u SIGSTOP-paused process(es) from prior crash\n", resumed);
@@ -1967,8 +2112,16 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
   int all_quiesced = (paused_pids != NULL) ? 1 : 0;
   pid_t self_pid = getpid();
   if (paused_pids) {
-    pid_t *cand_pids = (pid_t *)malloc((size_t)(k->procs_cap ? k->procs_cap : 1u) * sizeof(pid_t));
+    size_t ccap = (size_t)(k->procs_cap ? k->procs_cap : 1u);
+    pid_t *cand_pids = (pid_t *)malloc(ccap * sizeof(pid_t));
+    uint64_t *cand_st = (uint64_t *)malloc(ccap * sizeof(uint64_t));
     uint32_t cand_n = 0u;
+    if (!cand_pids || !cand_st) {
+      free(cand_pids); free(cand_st); free(paused_pids);
+      free(pbuf); free(cbuf); free(new_hashes);
+      close(fd); unlink(tmp_p);
+      return -ENOMEM;
+    }
     for (uint32_t pi = 0u; pi < k->procs_cap; pi++) {
       if (!k->procs[pi].in_use || (k->procs[pi].flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
       pid_t rpid = (pid_t)k->procs[pi].pid_real;
@@ -1978,13 +2131,23 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
         if (tc > 1u) all_quiesced = 0;
         continue;
       }
-      char st = proc_read_state_char(rpid);
+      char st = '\0';
+      uint64_t st_time = 0ULL;
+      if (!proc_read_stat_info(rpid, &st, &st_time)) continue;
       if (st == 'T' || st == 't') continue;
-      if (cand_pids) cand_pids[cand_n++] = rpid;
+      cand_pids[cand_n] = rpid;
+      cand_st[cand_n] = st_time;
+      cand_n++;
     }
-    if (cand_pids && cand_n > 0u) {
-      /* Persist recovery list BEFORE SIGSTOP so a keeper crash never strands stopped procs. */
-      keeper_save_paused_pids(k, cand_pids, cand_n);
+    if (cand_n > 0u) {
+      /* Persist recovery list (pid + starttime) BEFORE SIGSTOP; abort save if write fails. */
+      int prc = keeper_save_paused_pids(k, cand_pids, cand_st, cand_n);
+      if (prc < 0) {
+        free(cand_pids); free(cand_st); free(paused_pids);
+        free(pbuf); free(cbuf); free(new_hashes);
+        close(fd); unlink(tmp_p);
+        return prc;
+      }
       for (uint32_t i = 0u; i < cand_n; i++) {
         if (kill(cand_pids[i], SIGSTOP) == 0) {
           paused_pids[paused_n++] = cand_pids[i];
@@ -1994,6 +2157,7 @@ static int keeper_snapshot_save(struct keeper_ctx *k, int incremental,
       }
     }
     free(cand_pids);
+    free(cand_st);
     for (uint32_t i = 0u; i < paused_n; i++) {
       int stopped = 0;
       for (int tries = 0; tries < 50; tries++) {
@@ -2440,6 +2604,14 @@ static int ctl_handle_command(struct keeper_ctx *k, struct keeper_vfd_slot *vs,
     uint32_t ringed = 0u, skipped = 0u;
     (void)keeper_ring_doorbell_pageout(k, &ringed, &skipped);
     n = snprintf(vs->content, sizeof(vs->content), "ringed=%u skipped=%u\n", ringed, skipped);
+  } else if (strcmp(p, "boundary stop") == 0) {
+    uint32_t stopped = 0u, skipped = 0u;
+    (void)keeper_ring_doorbell_stop(k, caller_rpid, &stopped, &skipped);
+    n = snprintf(vs->content, sizeof(vs->content), "stopped=%u skipped=%u\n", stopped, skipped);
+  } else if (strcmp(p, "boundary resume") == 0) {
+    uint32_t resumed = 0u, skipped = 0u;
+    (void)keeper_clear_stop_boundary(k, &resumed, &skipped);
+    n = snprintf(vs->content, sizeof(vs->content), "resumed=%u skipped=%u\n", resumed, skipped);
   } else {
     return -EINVAL;
   }
@@ -3074,14 +3246,15 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
           rep.val0 = pay_len;
         }
       } else if (strcmp(vs->path, "/proc/ayana/ctl") == 0) {
-        uint32_t caller_rpid = req.pid_real ? req.pid_real : vs->owner_rpid;
+        uint32_t caller_rpid = 0u;
+        struct ucred uc;
+        socklen_t ulen = sizeof(uc);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) == 0 &&
+            uc.pid > 0 && (pid_t)uc.pid != getpid()) {
+          caller_rpid = (uint32_t)uc.pid;
+        }
         if (caller_rpid == 0u) {
-          struct ucred uc;
-          socklen_t ulen = sizeof(uc);
-          if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) == 0 &&
-              uc.pid > 0 && (pid_t)uc.pid != getpid()) {
-            caller_rpid = (uint32_t)uc.pid;
-          }
+          caller_rpid = req.pid_real ? req.pid_real : vs->owner_rpid;
         }
         int crc = ctl_handle_command(k, vs, caller_rpid, pay, (uint32_t)pay_len);
         if (crc < 0) rep.status = crc;

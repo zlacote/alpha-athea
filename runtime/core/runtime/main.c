@@ -86,6 +86,7 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_EXIT           93
 #define NR_EXIT_GROUP     94
 #define NR_TGKILL         131
+#define NR_RT_TGSIGQUEUE  240
 #define NR_SIGALTSTACK    132
 #define NR_RT_SIGACTION   134
 #define NR_RT_SIGPROCMASK 135
@@ -866,8 +867,15 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
                              (uint64_t)uc->uc_mcontext.pc,
                              (uint64_t)uc->uc_mcontext.sp)) {
     if (ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si) < 0) {
-      if (__atomic_exchange_n(&g_sig_drop_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        rt_write_err("ayana-rt: deferred RT signal queue full (-EAGAIN)\n");
+      uint64_t ucmask = 0ULL;
+      ayana_memcpy(&ucmask, &uc->uc_sigmask, sizeof(ucmask));
+      long rq = ayana_sig_requeue_overflow(t, sig, (const struct ayana_siginfo_raw *)si,
+                                           &ucmask, NR_RT_TGSIGQUEUE, NR_TGKILL);
+      ayana_memcpy(&uc->uc_sigmask, &ucmask, sizeof(ucmask));
+      if (rq < 0) {
+        if (__atomic_exchange_n(&g_sig_drop_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+          rt_write_err("ayana-rt: deferred RT signal queue full and requeue failed\n");
+        }
       }
     }
     return;

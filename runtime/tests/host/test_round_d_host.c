@@ -113,6 +113,47 @@ static void test_d1_rt_signal_queue_64(void) {
         hdr.pending_exit_work == 0ULL);
 }
 
+static long g_d1b_tgsig_calls = 0;
+static long g_d1b_tgkill_calls = 0;
+static int  g_d1b_fail_tgsig = 0;
+
+static long d1b_mock_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  if (nr == 240) {
+    g_d1b_tgsig_calls++;
+    return g_d1b_fail_tgsig ? -ENOSYS : 0;
+  }
+  if (nr == 131) {
+    g_d1b_tgkill_calls++;
+    return 0;
+  }
+  return 0;
+}
+
+static void test_d1b_sig_overflow_requeue(void) {
+  struct ayana_runtime_ops ops = { d1b_mock_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_thread t;
+  memset(&t, 0, sizeof(t));
+  t.ops = &ops; t.pid_real = 4242u; t.tid_real = 4243u;
+  struct ayana_siginfo_raw si;
+  memset(&si, 0, sizeof(si)); si.si_signo = 40; si.si_code = 77;
+
+  g_d1b_tgsig_calls = 0; g_d1b_tgkill_calls = 0; g_d1b_fail_tgsig = 0;
+  uint64_t ucmask1 = 0ULL;
+  long r1 = ayana_sig_requeue_overflow(&t, 40, &si, &ucmask1, 240, 131);
+  int ok1 = (r1 == 0 && g_d1b_tgsig_calls == 1 && g_d1b_tgkill_calls == 0 &&
+             (ucmask1 & ~AYANA_SIG_PROTECTED_MASK) == ~AYANA_SIG_PROTECTED_MASK &&
+             (ucmask1 & AYANA_SIG_PROTECTED_MASK) == 0ULL);
+
+  g_d1b_tgsig_calls = 0; g_d1b_tgkill_calls = 0; g_d1b_fail_tgsig = 1;
+  uint64_t ucmask2 = 0ULL;
+  long r2 = ayana_sig_requeue_overflow(&t, 40, &si, &ucmask2, 240, 131);
+  int ok2 = (r2 == 0 && g_d1b_tgsig_calls == 1 && g_d1b_tgkill_calls == 1);
+
+  check("d1b: ayana_sig_requeue_overflow masks async signals & requeues via rt_tgsigqueueinfo (fallback tgkill)",
+        ok1 && ok2);
+}
+
 static void test_d2_raised_capacities(void) {
   static struct ayana_patch_table pt;
   ayana_patch_table_init(&pt);
@@ -591,6 +632,7 @@ static void test_d7e_exit_syscall_wiring(void) {
 
 int main(void) {
   test_d1_rt_signal_queue_64();
+  test_d1b_sig_overflow_requeue();
   test_d2_raised_capacities();
   test_d3_d4_d5_engine_syscalls();
   test_d6_keeper_long_root_and_4096_cache();

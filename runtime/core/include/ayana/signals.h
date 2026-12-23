@@ -237,6 +237,16 @@ int ayana_sig_defer_push(struct ayana_thread_sig_state *ts,
                          const struct ayana_siginfo_raw *info);
 
 /* Pop the next unblocked deferred signal from `ts`. Returns 1 if popped. */
+/* Re-queue an overflowing deferred signal back into the kernel pending queue
+ * while masking async signals in *uc_sigmask until runtime exit restores
+ * virt_mask. Returns 0 on success or negative errno if re-queue failed. */
+long ayana_sig_requeue_overflow(struct ayana_thread *t,
+                                int sig,
+                                const struct ayana_siginfo_raw *info,
+                                uint64_t *uc_sigmask,
+                                long nr_rt_tgsigqueueinfo,
+                                long nr_tgkill);
+
 int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
                                   struct ayana_header_page *hdr,
                                   struct ayana_deferred_sig *out);

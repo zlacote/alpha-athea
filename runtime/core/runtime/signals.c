@@ -335,6 +335,29 @@ int ayana_sig_defer_push(struct ayana_thread_sig_state *ts,
   return 1;
 }
 
+long ayana_sig_requeue_overflow(struct ayana_thread *t,
+                                int sig,
+                                const struct ayana_siginfo_raw *info,
+                                uint64_t *uc_sigmask,
+                                long nr_rt_tgsigqueueinfo,
+                                long nr_tgkill) {
+  if (!t || !t->ops || !t->ops->gate || sig < 1 || sig > (int)AYANA_NSIG) {
+    return -E_INVAL;
+  }
+  if (uc_sigmask) {
+    *uc_sigmask |= ~AYANA_SIG_PROTECTED_MASK;
+  }
+  long r = -E_INVAL;
+  if (info && nr_rt_tgsigqueueinfo > 0) {
+    r = t->ops->gate(nr_rt_tgsigqueueinfo, (long)t->pid_real, (long)t->tid_real,
+                     (long)sig, (long)(uintptr_t)info, 0, 0);
+  }
+  if (r < 0 && nr_tgkill > 0) {
+    r = t->ops->gate(nr_tgkill, (long)t->pid_real, (long)t->tid_real, (long)sig, 0, 0, 0);
+  }
+  return r;
+}
+
 int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
                                   struct ayana_header_page *hdr,
                                   struct ayana_deferred_sig *out) {

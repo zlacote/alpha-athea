@@ -92,9 +92,11 @@ static inline int ayana_is_runtime_tag(uint32_t data) {
 #define AYANA_DOORBELL_STOP       (1ULL << 1)
 
 /* Pending exit-work bits checked in one load on runtime exit (4.4, 9). */
+/* Bits 0..29 hold the deferred-signal refcount; bits 30..31 hold stop/doorbell
+ * flags (staying inside the low 32-bit word for 32-bit futex wait). */
 #define AYANA_EXIT_DEFERRED_SIG  (1ULL << 0)
-#define AYANA_EXIT_STOP_BOUNDARY (1ULL << 1)
-#define AYANA_EXIT_DOORBELL      (1ULL << 2)
+#define AYANA_EXIT_STOP_BOUNDARY (1ULL << 30)
+#define AYANA_EXIT_DOORBELL      (1ULL << 31)
 
 struct ayana_header_page {
   uint32_t magic;              /* offset 0x00 */

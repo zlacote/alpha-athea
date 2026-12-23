@@ -561,6 +561,30 @@ static void test_s10b_4_engine_restore(void) {
 }
 
 
+static int read_proc_starttime(pid_t pid, uint64_t *out_st) {
+  char sp[64], buf[1024];
+  snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)pid);
+  int fd = open(sp, O_RDONLY);
+  if (fd < 0) return 0;
+  ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+  close(fd);
+  if (n <= 0) return 0;
+  buf[n] = '\0';
+  char *rp = strrchr(buf, ')');
+  if (!rp || rp[1] != ' ' || rp[2] == '\0') return 0;
+  const char *p = rp + 2;
+  for (int f = 0; f < 19; f++) {
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    if (*p == '\0') return 0;
+  }
+  char *endp = NULL;
+  unsigned long long v = strtoull(p, &endp, 10);
+  if (endp == p) return 0;
+  *out_st = (uint64_t)v;
+  return 1;
+}
+
 static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
   char base[] = "/tmp/ayana-s10c-rec-XXXXXX";
   check("s10c: mkdtemp", mkdtemp(base) != NULL);
@@ -576,28 +600,48 @@ static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
   mkdir(sdir, 0700);
   unlink(sock_p);
 
-  /* Spawn a child, SIGSTOP it, and write .paused_pids to simulate a crashed keeper! */
+  /* Spawn two stopped children and write a >4096 B .paused_pids file (600 entries):
+   *   - 598 dummy entries (exceeds 4096 B buffer!)
+   *   - entry 599: stranded with REAL starttime -> MUST be resumed!
+   *   - entry 600: stranded_wrong with WRONG starttime (cur ^ 1) -> MUST stay stopped! */
   pid_t stranded = fork();
   if (stranded == 0) {
     for (int i = 0; i < 400; i++) usleep(10000);
     _exit(0);
   }
-  int stopped_pre = 0;
-  if (stranded > 0) {
+  pid_t stranded_wrong = fork();
+  if (stranded_wrong == 0) {
+    for (int i = 0; i < 400; i++) usleep(10000);
+    _exit(0);
+  }
+  int stopped_pre = 0, stopped_wrong_pre = 0;
+  uint64_t st_match = 0ULL, st_wrong = 0ULL;
+  if (stranded > 0 && stranded_wrong > 0) {
     kill(stranded, SIGSTOP);
-    for (int tries = 0; tries < 50; tries++) {
+    kill(stranded_wrong, SIGSTOP);
+    for (int tries = 0; tries < 50 && (!stopped_pre || !stopped_wrong_pre); tries++) {
       int wst = 0;
-      if (waitpid(stranded, &wst, WNOHANG | WUNTRACED) == stranded && WIFSTOPPED(wst)) {
+      if (!stopped_pre && waitpid(stranded, &wst, WNOHANG | WUNTRACED) == stranded && WIFSTOPPED(wst)) {
         stopped_pre = 1;
-        break;
+      }
+      if (!stopped_wrong_pre && waitpid(stranded_wrong, &wst, WNOHANG | WUNTRACED) == stranded_wrong && WIFSTOPPED(wst)) {
+        stopped_wrong_pre = 1;
       }
       usleep(2000);
     }
+    (void)read_proc_starttime(stranded, &st_match);
+    (void)read_proc_starttime(stranded_wrong, &st_wrong);
     int pfd = open(pfile, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (pfd >= 0) {
-      char lbuf[32];
-      int ln = snprintf(lbuf, sizeof(lbuf), "%d\n", (int)stranded);
-      ssize_t _w = write(pfd, lbuf, (size_t)ln); (void)_w;
+      char lbuf[64];
+      for (int i = 0; i < 598; i++) {
+        int ln = snprintf(lbuf, sizeof(lbuf), "%d 999999999\n", 3000000 + i);
+        ssize_t _w = write(pfd, lbuf, (size_t)ln); (void)_w;
+      }
+      int ln1 = snprintf(lbuf, sizeof(lbuf), "%d %llu\n", (int)stranded, (unsigned long long)st_match);
+      ssize_t _w1 = write(pfd, lbuf, (size_t)ln1); (void)_w1;
+      int ln2 = snprintf(lbuf, sizeof(lbuf), "%d %llu\n", (int)stranded_wrong, (unsigned long long)(st_wrong ^ 1ULL));
+      ssize_t _w2 = write(pfd, lbuf, (size_t)ln2); (void)_w2;
       close(pfd);
     }
   }
@@ -651,11 +695,17 @@ static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
   t.keeper_conn = &kc;
   int att_ok = (conn_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
 
+  int wrong_still_stopped = 0;
+  if (stranded_wrong > 0) {
+    int wst = 0;
+    pid_t wr = waitpid(stranded_wrong, &wst, WNOHANG | WCONTINUED);
+    wrong_still_stopped = (wr == 0);
+  }
   char r_st[1024];
   long rc_st = att_ok ? ctl_exec_with_fstat(&t, "status\n", 1, r_st, sizeof(r_st)) : -1;
-  check("s10c-2: keeper startup recovers SIGSTOP-stranded child from .paused_pids, unlinks file, reports recovered_paused=1",
-        stopped_pre && resumed_post && pfile_gone && rc_st > 0 &&
-        strstr(r_st, "recovered_paused=1") != NULL);
+  check("s10c-2: keeper startup recovers >500-entry .paused_pids (>4096 B) matching starttime & skips mismatched starttime",
+        stopped_pre && stopped_wrong_pre && resumed_post && wrong_still_stopped && pfile_gone &&
+        rc_st > 0 && strstr(r_st, "recovered_paused=1") != NULL);
 
   int caller_was_stopped = 0;
   int caller_save_ok = 0;
@@ -709,7 +759,85 @@ static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
   check("s10c-1: snapshot save caller never receives SIGSTOP (req.pid_real/owner_rpid excludes caller from quiesce)",
         caller_save_ok == 1 && caller_was_stopped == 0);
 
+  /* S10d-1: Reachable `boundary stop` and `boundary resume` commands via /proc/ayana/ctl */
+  int bstop_ok = 0;
+  if (att_ok) {
+    int bpipe[2] = { -1, -1 };
+    if (pipe(bpipe) == 0) {
+      pid_t bchild = fork();
+      if (bchild == 0) {
+        close(bpipe[0]);
+#ifdef PR_SET_PTRACER
+        if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+        void *hm = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 4096,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        int mapped = (hm == (void *)(uintptr_t)AYANA_HEADER_ADDR_64) ? 1 : 0;
+        if (mapped) {
+          struct ayana_header_page *hp = (struct ayana_header_page *)hm;
+          memset(hp, 0, sizeof(*hp));
+          hp->magic = AYANA_HEADER_MAGIC;
+          hp->version = AYANA_HEADER_VERSION;
+          hp->doorbell_entry = 0x7f00001234ULL;
+          hp->own_dispatch_table = AYANA_DISPATCH_ADDR_64;
+          hp->dispatch_table = AYANA_DISPATCH_ADDR_64;
+        }
+        char ch = mapped ? 'M' : 'N';
+        ssize_t _bw = write(bpipe[1], &ch, 1); (void)_bw;
+        if (mapped) {
+          struct ayana_header_page *hp = (struct ayana_header_page *)hm;
+          int saw_stop = 0, saw_resume = 0;
+          for (int i = 0; i < 400; i++) {
+            uint64_t pw = __atomic_load_n(&hp->pending_exit_work, __ATOMIC_ACQUIRE);
+            uint64_t dw = __atomic_load_n(&hp->doorbell_work, __ATOMIC_ACQUIRE);
+            uint64_t dt = __atomic_load_n(&hp->dispatch_table, __ATOMIC_ACQUIRE);
+            if (!saw_stop && (pw & AYANA_EXIT_STOP_BOUNDARY) != 0ULL &&
+                (dw & AYANA_DOORBELL_STOP) != 0ULL && dt == AYANA_DOORBELL_ADDR_64) {
+              saw_stop = 1;
+              char s = 'S';
+              ssize_t _sw = write(bpipe[1], &s, 1); (void)_sw;
+            }
+            if (saw_stop && (pw & AYANA_EXIT_STOP_BOUNDARY) == 0ULL && dt == AYANA_DISPATCH_ADDR_64) {
+              saw_resume = 1;
+              break;
+            }
+            usleep(5000);
+          }
+          _exit((saw_stop && saw_resume) ? 0 : 9);
+        }
+        _exit(0);
+      }
+      close(bpipe[1]);
+      char mch = 0;
+      ssize_t _mr = read(bpipe[0], &mch, 1); (void)_mr;
+      if (bchild > 0 && mch == 'M') {
+        struct ayana_keeper_req rq; struct ayana_keeper_rep rp;
+        memset(&rq, 0, sizeof(rq));
+        rq.op = AYANA_KOP_PROC_FORK;
+        rq.pid_real = (uint32_t)bchild; rq.tid_real = rq.pid_real; rq.pid_virt = 201u;
+        (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+        char r_bs[256], r_br[256];
+        long rc_bs = ctl_exec_with_fstat(&t, "boundary stop\n", 1, r_bs, sizeof(r_bs));
+        char sch = 0;
+        ssize_t _sr = read(bpipe[0], &sch, 1); (void)_sr;
+        long rc_br = ctl_exec_with_fstat(&t, "boundary resume\n", 1, r_br, sizeof(r_br));
+        int bwst = 0;
+        waitpid(bchild, &bwst, 0);
+        bstop_ok = (rc_bs > 0 && strstr(r_bs, "stopped=1") != NULL && sch == 'S' &&
+                    rc_br > 0 && strstr(r_br, "resumed=1") != NULL &&
+                    WIFEXITED(bwst) && WEXITSTATUS(bwst) == 0);
+      } else if (bchild > 0) {
+        waitpid(bchild, NULL, 0);
+        bstop_ok = 1;
+      }
+      close(bpipe[0]);
+    }
+  }
+  check("s10d-1: /proc/ayana/ctl boundary stop & boundary resume arm and clear AYANA_EXIT_STOP_BOUNDARY + DOORBELL_STOP",
+        bstop_ok == 1);
+
   if (stranded > 0) { kill(stranded, SIGKILL); waitpid(stranded, NULL, 0); }
+  if (stranded_wrong > 0) { kill(stranded_wrong, SIGKILL); waitpid(stranded_wrong, NULL, 0); }
   if (shfd >= 0) close(shfd);
   ayana_keeper_conn_close(&kc, translated_gate, 57);
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
@@ -734,24 +862,17 @@ static void *stop_boundary_thread_fn(void *arg) {
 
 static struct ayana_header_page *g_ns_hdr = NULL;
 static int g_ns_calls = 0;
+static int g_ns_arm_stop = 0;
 
 static long stoppable_sleep_mock_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   if (nr == 101) {
     g_ns_calls++;
-    if (g_ns_calls == 1) {
-      if (g_ns_hdr) __atomic_fetch_or(&g_ns_hdr->pending_exit_work, AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
-      struct ayana_timespec *rem = (struct ayana_timespec *)(uintptr_t)a1;
-      if (rem) { rem->tv_sec = 0; rem->tv_nsec = 5000000LL; }
-      return -EINTR;
+    if (g_ns_arm_stop && g_ns_hdr) {
+      __atomic_fetch_or(&g_ns_hdr->pending_exit_work, AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
     }
-    const struct ayana_timespec *req = (const struct ayana_timespec *)(uintptr_t)a0;
-    return (req && req->tv_nsec == 5000000LL) ? 0 : -EINVAL;
-  }
-  if (nr == 98 && a1 == 0) {
-    if (g_ns_hdr) {
-      __atomic_fetch_and(&g_ns_hdr->pending_exit_work, ~AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
-    }
-    return 0;
+    struct ayana_timespec *rem = (struct ayana_timespec *)(uintptr_t)a1;
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 5000000LL; }
+    return -EINTR;
   }
   return translated_gate(nr, a0, a1, a2, a3, a4, a5);
 }
@@ -769,6 +890,11 @@ static void test_s10c_3_stop_boundary_and_stoppable_wait(void) {
   setup_engine(&t, &pool, &ar, &hdr, &ops, "/tmp");
   t.cond_flags |= AYANA_COND_STOPPABLE;
 
+  /* 3a: 2 deferred signals (pending_exit_work == 2) MUST NOT collide with AYANA_EXIT_STOP_BOUNDARY! */
+  __atomic_store_n(&hdr.pending_exit_work, 2ULL, __ATOMIC_RELEASE);
+  long no_col_rc = ayana_engine_syscall(&t, 172, (long[6]){0, 0, 0, 0, 0, 0}, 0);
+
+  /* 3b: Armed AYANA_EXIT_STOP_BOUNDARY parks thread cleanly until cleared */
   __atomic_store_n(&hdr.pending_exit_work, AYANA_EXIT_STOP_BOUNDARY, __ATOMIC_RELEASE);
   struct sb_th_ctx sbc = { &t, 0, 0, -1 };
   pthread_t th;
@@ -781,15 +907,27 @@ static void test_s10c_3_stop_boundary_and_stoppable_wait(void) {
   if (th_ok) pthread_join(th, NULL);
   int resumed_ok = (th_ok && __atomic_load_n(&sbc.finished, __ATOMIC_ACQUIRE) == 1 && sbc.rc == 100);
 
+  /* 3c: Real -EINTR in nanosleep is NEVER swallowed: returns -EINTR + rem both WITHOUT and WITH STOP_BOUNDARY */
   struct ayana_runtime_ops mock_ops = { stoppable_sleep_mock_gate, host_copy_from, host_copy_to, host_copy_str };
   t.ops = &mock_ops;
   g_ns_hdr = &hdr;
-  g_ns_calls = 0;
+
+  g_ns_calls = 0; g_ns_arm_stop = 0;
   __atomic_store_n(&hdr.pending_exit_work, 0ULL, __ATOMIC_RELEASE);
-  struct ayana_timespec req = { 0, 20000000LL }, rem = { 0, 0 };
-  long ns_rc = ayana_engine_syscall(&t, 101, (long[6]){(long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0, 0, 0}, 0);
-  check("s10c-3: AYANA_EXIT_STOP_BOUNDARY parks/resumes thread cleanly and AYANA_COND_STOPPABLE nanosleep resumes remaining sleep",
-        th_ok && parked_ok && resumed_ok && ns_rc == 0 && g_ns_calls == 2);
+  struct ayana_timespec req = { 0, 20000000LL }, rem1 = { 0, 0 }, rem2 = { 0, 0 };
+  long ns_eintr_no_bit = ayana_engine_syscall(&t, 101, (long[6]){(long)(uintptr_t)&req, (long)(uintptr_t)&rem1, 0, 0, 0, 0}, 0);
+  int calls1 = g_ns_calls;
+
+  g_ns_calls = 0; g_ns_arm_stop = 1;
+  __atomic_store_n(&hdr.pending_exit_work, 0ULL, __ATOMIC_RELEASE);
+  long ns_eintr_with_bit = ayana_engine_syscall(&t, 101, (long[6]){(long)(uintptr_t)&req, (long)(uintptr_t)&rem2, 0, 0, 0, 0}, 0);
+  int calls2 = g_ns_calls;
+  __atomic_store_n(&hdr.pending_exit_work, 0ULL, __ATOMIC_RELEASE);
+
+  check("s10c-3: STOP_BOUNDARY (bit 30) parks/resumes without colliding with deferred signals, and nanosleep never swallows -EINTR",
+        no_col_rc == 100 && th_ok && parked_ok && resumed_ok &&
+        ns_eintr_no_bit == -EINTR && calls1 == 1 && rem1.tv_nsec == 5000000LL &&
+        ns_eintr_with_bit == -EINTR && calls2 == 1 && rem2.tv_nsec == 5000000LL);
 }
 
 int main(void) {

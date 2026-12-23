@@ -5525,23 +5525,21 @@ void ayana_min_wait_stop_boundary(struct ayana_thread *t) {
 static __attribute__((noinline))
 long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                                 long nr, const long args[6]) {
+  /* Honor any pending stop boundary before sleeping, then never swallow a real
+   * signal -EINTR: always copy `rem` out and return -EINTR to the guest. */
+  if (t->header &&
+      (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
+    ayana_min_wait_stop_boundary(t);
+  }
   int clk_id = (nr == NR_CLOCK_NSLEEP) ? (int)args[0] : 1;
   int flags = (nr == NR_CLOCK_NSLEEP) ? (int)args[1] : 0;
   const void *ureq = (const void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[2] : args[0]);
   void *urem = (void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[3] : args[1]);
 
   if ((flags & 1) != 0) {
-    for (;;) {
-      long r = (nr == NR_CLOCK_NSLEEP && ctx)
-                   ? ayana_time_clock_nanosleep(t, &ctx->time_ns, clk_id, flags, ureq, urem, NR_CLOCK_NSLEEP)
-                   : t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
-      if (r == -E_INTR && t->header &&
-          (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
-        ayana_min_wait_stop_boundary(t);
-        continue;
-      }
-      return r;
-    }
+    return (nr == NR_CLOCK_NSLEEP && ctx)
+               ? ayana_time_clock_nanosleep(t, &ctx->time_ns, clk_id, flags, ureq, urem, NR_CLOCK_NSLEEP)
+               : t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
   }
 
   struct ayana_timespec req, rem;
@@ -5549,24 +5547,15 @@ long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ct
   if (cr < 0) return cr;
   if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000LL) return -E_INVAL;
 
-  for (;;) {
-    rem.tv_sec = 0;
-    rem.tv_nsec = 0;
-    long r = (nr == NR_CLOCK_NSLEEP)
-                 ? t->ops->gate(NR_CLOCK_NSLEEP, clk_id, 0, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0)
-                 : t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0, 0, 0);
-    if (r == -E_INTR && t->header &&
-        (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
-      ayana_min_wait_stop_boundary(t);
-      if (rem.tv_sec == 0 && rem.tv_nsec == 0) return 0;
-      req = rem;
-      continue;
-    }
-    if (r == -E_INTR && urem) {
-      (void)t->ops->copy_to_user(urem, &rem, sizeof(rem));
-    }
-    return r;
+  rem.tv_sec = 0;
+  rem.tv_nsec = 0;
+  long r = (nr == NR_CLOCK_NSLEEP)
+               ? t->ops->gate(NR_CLOCK_NSLEEP, clk_id, 0, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0)
+               : t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0, 0, 0);
+  if (r == -E_INTR && urem) {
+    (void)t->ops->copy_to_user(urem, &rem, sizeof(rem));
   }
+  return r;
 }
 
 void ayana_min_exit_robust_list(struct ayana_thread *t) {
