@@ -11,6 +11,7 @@ import android.provider.Settings
 import iatheiya.ayana.util.AyanaLog
 import iatheiya.ayana.util.notificationsAllowed
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 /** Snapshot of Android platform prerequisites from execution-model sections 6 & 7. */
@@ -36,7 +37,14 @@ internal data class DeviceSetupStatus(
  */
 internal object DeviceSetupChecker {
 
-    fun probeHostBinary(path: String, vararg args: String): String {
+    private const val PROBE_TIMEOUT_MS = 3000L
+    private const val MAX_PROBE_OUT_CHARS = 120
+
+    fun probeHostBinary(
+        path: String,
+        vararg args: String,
+        timeoutMs: Long = PROBE_TIMEOUT_MS,
+    ): String {
         return try {
             val cmd = ArrayList<String>(1 + args.size)
             cmd.add(path)
@@ -45,15 +53,41 @@ internal object DeviceSetupChecker {
                 .redirectErrorStream(true)
                 .start()
             runCatching { proc.outputStream.close() }
-            val text = proc.inputStream.bufferedReader().readText().trim()
-                .replace('\r', ' ')
-                .replace('\n', ' ')
-                .take(120)
-            val finished = proc.waitFor(3, TimeUnit.SECONDS)
+            val captured = StringBuilder()
+            val readerThread = Thread({
+                try {
+                    val buf = ByteArray(256)
+                    val inp = proc.inputStream
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        synchronized(captured) {
+                            if (captured.length < MAX_PROBE_OUT_CHARS) {
+                                val chunk = String(buf, 0, n, StandardCharsets.UTF_8)
+                                val rem = MAX_PROBE_OUT_CHARS - captured.length
+                                captured.append(if (chunk.length <= rem) chunk else chunk.substring(0, rem))
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }, "ayana-probe-reader").apply {
+                isDaemon = true
+                start()
+            }
+            val finished = proc.waitFor(timeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+                runCatching { readerThread.join(250) }
                 return "timeout"
             }
+            runCatching { readerThread.join(500) }
+            val text = synchronized(captured) { captured.toString() }
+                .trim()
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .take(MAX_PROBE_OUT_CHARS)
             val code = proc.exitValue()
             if (text.isEmpty()) "exit=$code" else "exit=$code out=$text"
         } catch (e: Exception) {

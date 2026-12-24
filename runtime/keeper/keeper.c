@@ -2097,9 +2097,14 @@ static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
       errno = 0;
       ssize_t rn = process_vm_readv(pid_v, &rloc, 1, &rrem, 1, 0);
       if (rn != (ssize_t)sizeof(rhdr)) {
-        /* Preserve entry for a live matching process on transient read failure
-         * (only drop if the process exited with ESRCH). */
-        if (errno != ESRCH) {
+        /* Preserve only on a genuine transient read error (rn < 0 && errno != ESRCH)
+         * after confirming the target is still alive (not Z/X, same starttime).
+         * Short reads (rn >= 0), ESRCH, and zombies are dropped. */
+        char stc2 = '\0';
+        uint64_t cur_st2 = 0ULL;
+        if (rn < 0 && errno != ESRCH &&
+            proc_read_stat_info(pid_v, &stc2, &cur_st2) &&
+            stc2 != 'Z' && stc2 != 'X' && cur_st2 == saved_st) {
           arr[remain_n++] = arr[i];
         }
       } else if (rhdr.magic == AYANA_HEADER_MAGIC && rhdr.version == AYANA_HEADER_VERSION &&
@@ -2107,10 +2112,17 @@ static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
         uint64_t zero = 0ULL;
         struct iovec wloc = { &zero, sizeof(zero) };
         struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(zero) };
+        errno = 0;
         if (process_vm_writev(pid_v, &wloc, 1, &wrem, 1, 0) == (ssize_t)sizeof(zero)) {
           recovered++;
         } else {
-          arr[remain_n++] = arr[i];
+          char stc2 = '\0';
+          uint64_t cur_st2 = 0ULL;
+          if (errno != ESRCH &&
+              proc_read_stat_info(pid_v, &stc2, &cur_st2) &&
+              stc2 != 'Z' && stc2 != 'X' && cur_st2 == saved_st) {
+            arr[remain_n++] = arr[i];
+          }
         }
       }
     }

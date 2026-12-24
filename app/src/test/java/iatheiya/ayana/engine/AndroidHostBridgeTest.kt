@@ -133,4 +133,118 @@ class AndroidHostBridgeTest {
             bridge.stop()
         }
     }
+
+    @Test
+    fun `drops oversized pre-auth flood without newline and stays healthy`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { listOf("status" to "ok") },
+        )
+        val ep = bridge.start()
+        try {
+            Socket(ep.host, ep.port).use { sock ->
+                sock.soTimeout = 3000
+                val chunk = ByteArray(8192) { 'A'.code.toByte() }
+                var writeFailed = false
+                try {
+                    val out = sock.getOutputStream()
+                    for (i in 0 until 128) { // up to 1 MB without newline
+                        out.write(chunk)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    writeFailed = true
+                }
+                val eof = try {
+                    sock.getInputStream().read() == -1
+                } catch (_: Exception) {
+                    true
+                }
+                assertTrue("oversized pre-auth flood must close socket", writeFailed || eof)
+            }
+
+            val rep = invokeBridge(ep, ep.token, "info")
+            assertEquals(0, rep.exitCode)
+            assertEquals("status=ok\n", rep.stdout)
+        } finally {
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun `enforces pre-auth connection cap and recovers when slots free`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { listOf("cap" to "ok") },
+            maxClients = 2,
+            maxPreAuth = 2,
+        )
+        val ep = bridge.start()
+        val held = ArrayList<Socket>()
+        try {
+            repeat(2) {
+                val s = Socket(ep.host, ep.port)
+                s.soTimeout = 2000
+                held.add(s)
+            }
+            // Give acceptLoop a moment to accept both sockets and acquire permits.
+            Thread.sleep(100)
+
+            // 3rd unauthenticated connection must be closed immediately by acceptLoop.
+            Socket(ep.host, ep.port).use { s3 ->
+                s3.soTimeout = 2000
+                val b = try {
+                    s3.getInputStream().read()
+                } catch (_: Exception) {
+                    -1
+                }
+                assertEquals(-1, b)
+            }
+
+            for (s in held) runCatching { s.close() }
+            held.clear()
+            Thread.sleep(100)
+
+            val rep = invokeBridge(ep, ep.token, "info")
+            assertEquals(0, rep.exitCode)
+            assertEquals("cap=ok\n", rep.stdout)
+        } finally {
+            for (s in held) runCatching { s.close() }
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun `rejects absolute paths outside allowed directories and dot-dot traversal`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { emptyList() },
+            searchDirs = listOf("/bin", "/usr/bin"),
+        )
+        val ep = bridge.start()
+        try {
+            val r1 = invokeBridge(ep, ep.token, "/etc/passwd")
+            assertEquals(126, r1.exitCode)
+            assertTrue(r1.stderr.contains("outside allowed"))
+
+            val r2 = invokeBridge(ep, ep.token, "/bin/../etc/passwd")
+            assertEquals(126, r2.exitCode)
+            assertTrue(r2.stderr.contains("outside allowed"))
+
+            val r3 = invokeBridge(ep, ep.token, "/bin/echo", "allowed-ok")
+            assertEquals(0, r3.exitCode)
+            assertEquals("allowed-ok\n", r3.stdout)
+        } finally {
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun `probeHostBinary enforces timeout on hanging process`() {
+        val t0 = System.nanoTime()
+        val res = DeviceSetupChecker.probeHostBinary("/bin/sh", "-c", "sleep 10", timeoutMs = 200L)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertEquals("timeout", res)
+        assertTrue("probeHostBinary took too long: ${elapsedMs}ms", elapsedMs < 3000L)
+
+        val ok = DeviceSetupChecker.probeHostBinary("/bin/sh", "-c", "echo probe_ok", timeoutMs = 2000L)
+        assertEquals("exit=0 out=probe_ok", ok)
+    }
 }

@@ -1850,6 +1850,84 @@ static void test_s10h_1_to_2_recovery_preserve_and_unknown_state(void) {
   check("s10h-2: unreadable /proc/<pid>/stat reports State: ? (unknown) and ) ? instead of R",
         unk_ok == 1);
 
+  /* S10h-3: Vanished (nonexistent) PID and unreaped zombie PID in .boundary_pids
+   * MUST both be dropped on keeper startup recovery (and .boundary_pids unlinked). */
+  int drop_ok = 0;
+  {
+    char base2[] = "/tmp/ayana-s10h3-XXXXXX";
+    if (mkdtemp(base2) != NULL) {
+      char ayd2[256], sdir2[300], bfile2[360], lk2[128], st2[128], sk2[108];
+      snprintf(ayd2, sizeof(ayd2), "%s/.ayana", base2);
+      snprintf(sdir2, sizeof(sdir2), "%s/.ayana/snapshots", base2);
+      snprintf(bfile2, sizeof(bfile2), "%s/.boundary_pids", sdir2);
+      snprintf(lk2, sizeof(lk2), "%s/k.lock", base2);
+      snprintf(st2, sizeof(st2), "%s/state", base2);
+      snprintf(sk2, sizeof(sk2), "/tmp/ayana-s10h3-%d.sock", (int)getpid());
+      mkdir(ayd2, 0700);
+      mkdir(sdir2, 0700);
+      unlink(sk2);
+
+      /* Spawn child that exits immediately and stays zombie until reaped after keeper starts. */
+      pid_t zpid = fork();
+      if (zpid == 0) _exit(0);
+      uint64_t z_st = 0ULL;
+      if (zpid > 0) {
+        for (int tries = 0; tries < 50; tries++) {
+          char sp[64], sbuf[512];
+          snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)zpid);
+          int sfd = open(sp, O_RDONLY);
+          if (sfd >= 0) {
+            ssize_t nr = read(sfd, sbuf, sizeof(sbuf) - 1u);
+            close(sfd);
+            if (nr > 0) {
+              sbuf[nr] = '\0';
+              char *rp2 = strrchr(sbuf, ')');
+              if (rp2 && rp2[1] == ' ' && rp2[2] == 'Z') break;
+            }
+          }
+          usleep(2000);
+        }
+        (void)read_proc_starttime(zpid, &z_st);
+      }
+
+      int bfd2 = open(bfile2, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (bfd2 >= 0) {
+        char lines2[160];
+        int ln2 = snprintf(lines2, sizeof(lines2), "3999997 987654321\n%d %llu\n",
+                           (int)(zpid > 0 ? zpid : 3999996), (unsigned long long)z_st);
+        ssize_t _bw2 = write(bfd2, lines2, (size_t)ln2); (void)_bw2;
+        close(bfd2);
+      }
+
+      pid_t kp2 = fork();
+      if (kp2 == 0) {
+        execl("./build/bin/ayana-keeper", "ayana-keeper",
+              "--lock", lk2, "--state", st2, "--sock", sk2,
+              "--root", base2, "--container-id", "17", (char *)NULL);
+        _exit(127);
+      }
+      struct ayana_keeper_conn kc2;
+      ayana_keeper_conn_init(&kc2);
+      int c2_ok = 0;
+      for (int w = 0; w < 60; w++) {
+        if (ayana_keeper_conn_connect(&kc2, sk2, (uint32_t)strlen(sk2), translated_gate, &knrs) == 0) {
+          c2_ok = 1; break;
+        }
+        usleep(20000);
+      }
+      struct stat b2st;
+      drop_ok = (c2_ok && lstat(bfile2, &b2st) != 0 && errno == ENOENT);
+
+      ayana_keeper_conn_close(&kc2, translated_gate, 57);
+      if (kp2 > 0) { kill(kp2, SIGTERM); waitpid(kp2, NULL, 0); }
+      if (zpid > 0) waitpid(zpid, NULL, 0);
+      unlink(bfile2); rmdir(sdir2); rmdir(ayd2);
+      unlink(sk2); unlink(lk2); unlink(st2); rmdir(base2);
+    }
+  }
+  check("s10h-3: keeper_recover_boundary_pids drops vanished and zombie PIDs and unlinks .boundary_pids",
+        drop_ok == 1);
+
   if (shfd >= 0) close(shfd);
   ayana_keeper_conn_close(&kc, translated_gate, 57);
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
