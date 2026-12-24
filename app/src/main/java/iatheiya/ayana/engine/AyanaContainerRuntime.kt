@@ -21,6 +21,8 @@ internal data class ContainerLaunchSpec(
     val keeperSock: String,
     val censusCsv: String,
     val hostname: String,
+    val bridgePort: Int,
+    val bridgeToken: String,
 )
 
 /**
@@ -38,6 +40,9 @@ internal class AyanaContainerRuntime(private val context: Context) {
     val installer = RootfsInstaller(context)
     val imageManager = ContainerImageManager(File(context.filesDir, "images"))
     private val dnsProxy = AndroidDnsProxy(context)
+    private val hostBridge = AndroidHostBridge(
+        platformInfoProvider = { DeviceSetupChecker.collectBridgeInfo(context) },
+    )
     private val monitors = AyanaBridgeMonitors(context, context.filesDir)
     private val runtimeDir = File(context.filesDir, "runtime")
     private val lockFile = File(runtimeDir, "keeper.lock")
@@ -64,6 +69,8 @@ internal class AyanaContainerRuntime(private val context: Context) {
         monitors.start()
         val dnsEndpoints = dnsProxy.start()
         installer.writeResolvConf(dnsEndpoints.bindIp)
+        val bridgeEndpoint = hostBridge.start()
+        installer.writeBridgeEndpoint(bridgeEndpoint.port, bridgeEndpoint.token)
 
         if (!runtimeDir.isDirectory && !runtimeDir.mkdirs()) {
             throw IOException("cannot create runtime dir: ${runtimeDir.absolutePath}")
@@ -89,6 +96,8 @@ internal class AyanaContainerRuntime(private val context: Context) {
             keeperSock = keeperSock,
             censusCsv = censusCsv,
             hostname = DEFAULT_HOSTNAME,
+            bridgePort = bridgeEndpoint.port,
+            bridgeToken = bridgeEndpoint.token,
         )
     }
 
@@ -97,6 +106,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
     @Synchronized
     fun shutdown() {
         monitors.stop()
+        hostBridge.stop()
         dnsProxy.stop()
         val kp = keeperProcess
         keeperProcess = null

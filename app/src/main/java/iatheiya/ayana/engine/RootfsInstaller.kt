@@ -63,6 +63,11 @@ internal class RootfsInstaller(private val context: Context) {
         writeTextAtomic(File(rootfsDir, "etc/resolv.conf"), content)
     }
 
+    fun writeBridgeEndpoint(port: Int, token: String) {
+        val content = "$port\n$token\n"
+        writeTextAtomic(File(rootfsDir, "etc/ayana/bridge"), content, MODE_0600)
+    }
+
     private fun ensureStandardDirs() {
         val dirs = listOf(
             File(rootfsDir, "root"),
@@ -136,27 +141,76 @@ internal class RootfsInstaller(private val context: Context) {
 
 
     /**
-     * Installs /usr/local/bin/android to run Android system binaries
-     * (/system/bin, /vendor/bin, /product/bin, /system_ext/bin) with clean
-     * Android environment variables without polluting Debian's PATH.
+     * Installs /usr/local/bin/android to invoke Android system commands and
+     * platform probes (`android info`) through the authenticated Android app
+     * loopback bridge (with direct execution fallback when no bridge is configured).
      */
     private fun syncAndroidBridge() {
         val script = (
-            "#!/bin/sh\n" +
+            "#!/bin/bash\n" +
                 "set -eu\n" +
                 "ANDROID_PATH=\"/system/bin:/system/xbin:/vendor/bin:/product/bin:/system_ext/bin\"\n" +
                 "if [ \$# -eq 0 ] || [ \"\$1\" = \"-h\" ] || [ \"\$1\" = \"--help\" ]; then\n" +
                 "  printf 'Usage: android <command> [args...]\\n'\n" +
+                "  printf '       android info\\n'\n" +
                 "  printf '       android --list\\n'\n" +
-                "  printf 'Run an Android system command with clean Android PATH and linker env.\\n'\n" +
+                "  printf 'Run an Android system command or query Android host info.\\n'\n" +
                 "  exit 0\n" +
+                "fi\n" +
+                "BRIDGE_PORT=\"\${AYANA_BRIDGE_PORT:-}\"\n" +
+                "BRIDGE_TOKEN=\"\${AYANA_BRIDGE_TOKEN:-}\"\n" +
+                "if [ -z \"\$BRIDGE_PORT\" ] || [ -z \"\$BRIDGE_TOKEN\" ]; then\n" +
+                "  if [ -r /etc/ayana/bridge ]; then\n" +
+                "    {\n" +
+                "      IFS= read -r BRIDGE_PORT || true\n" +
+                "      IFS= read -r BRIDGE_TOKEN || true\n" +
+                "    } < /etc/ayana/bridge\n" +
+                "  fi\n" +
+                "fi\n" +
+                "if [ -n \"\$BRIDGE_PORT\" ] && [ -n \"\$BRIDGE_TOKEN\" ]; then\n" +
+                "  exec 4>&2 2>/dev/null\n" +
+                "  if ! exec 3<>/dev/tcp/127.0.0.1/\"\$BRIDGE_PORT\"; then\n" +
+                "    exec 2>&4 4>&-\n" +
+                "    printf 'android: bridge unavailable on 127.0.0.1:%s\\n' \"\$BRIDGE_PORT\" >&2\n" +
+                "    exit 126\n" +
+                "  fi\n" +
+                "  exec 2>&4 4>&-\n" +
+                "  printf 'AYANA-BRIDGE 1 %s\\nCMD %d\\n' \"\$BRIDGE_TOKEN\" \"\$#\" >&3\n" +
+                "  for arg in \"\$@\"; do\n" +
+                "    printf '%s' \"\$arg\" | base64 -w0 >&3\n" +
+                "    printf '\\n' >&3\n" +
+                "  done\n" +
+                "  rc=1\n" +
+                "  while IFS=' ' read -r tag payload <&3; do\n" +
+                "    case \"\$tag\" in\n" +
+                "      O)\n" +
+                "        if [ -n \"\${payload:-}\" ]; then\n" +
+                "          printf '%s' \"\$payload\" | base64 -d\n" +
+                "        fi\n" +
+                "        ;;\n" +
+                "      E)\n" +
+                "        if [ -n \"\${payload:-}\" ]; then\n" +
+                "          printf '%s' \"\$payload\" | base64 -d >&2\n" +
+                "        fi\n" +
+                "        ;;\n" +
+                "      X)\n" +
+                "        rc=\"\${payload:-1}\"\n" +
+                "        break\n" +
+                "        ;;\n" +
+                "    esac\n" +
+                "  done\n" +
+                "  exec 3<&-\n" +
+                "  exit \"\$rc\"\n" +
                 "fi\n" +
                 "if [ \"\$1\" = \"--list\" ] && [ \$# -eq 1 ]; then\n" +
                 "  for d in /system/bin /system/xbin /vendor/bin /product/bin /system_ext/bin; do\n" +
-                "    [ -d \"\$d\" ] || continue\n" +
-                "    for f in \"\$d\"/*; do\n" +
-                "      [ -x \"\$f\" ] && [ ! -d \"\$f\" ] && printf '%s\\n' \"\${f##*/}\"\n" +
-                "    done\n" +
+                "    if [ -d \"\$d\" ] && [ -r \"\$d\" ]; then\n" +
+                "      for f in \"\$d\"/*; do\n" +
+                "        if [ -x \"\$f\" ] && [ ! -d \"\$f\" ]; then\n" +
+                "          printf '%s\\n' \"\${f##*/}\"\n" +
+                "        fi\n" +
+                "      done\n" +
+                "    fi\n" +
                 "  done | sort -u\n" +
                 "  exit 0\n" +
                 "fi\n" +
@@ -491,5 +545,6 @@ internal class RootfsInstaller(private val context: Context) {
         const val MARKER_NAME = "rootfs-trixie-v1.ok"
         const val IO_BUFFER_SIZE = 65536
         const val MODE_0644 = 0x1a4
+        const val MODE_0600 = 0x180
     }
 }

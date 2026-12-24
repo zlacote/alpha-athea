@@ -1698,7 +1698,7 @@ static const char *proc_state_label(char st) {
     case 'Z': return "Z (zombie)";
     case 'X': return "X (dead)";
     case 'I': return "I (idle)";
-    default:  return "R (running)";
+    default:  return "? (unknown)";
   }
 }
 
@@ -2094,9 +2094,16 @@ static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
       memset(&rhdr, 0, sizeof(rhdr));
       struct iovec rloc = { &rhdr, sizeof(rhdr) };
       struct iovec rrem = { (void *)(uintptr_t)AYANA_HEADER_ADDR_64, sizeof(rhdr) };
-      if (process_vm_readv(pid_v, &rloc, 1, &rrem, 1, 0) == (ssize_t)sizeof(rhdr) &&
-          rhdr.magic == AYANA_HEADER_MAGIC && rhdr.version == AYANA_HEADER_VERSION &&
-          rhdr.stop_state != 0ULL) {
+      errno = 0;
+      ssize_t rn = process_vm_readv(pid_v, &rloc, 1, &rrem, 1, 0);
+      if (rn != (ssize_t)sizeof(rhdr)) {
+        /* Preserve entry for a live matching process on transient read failure
+         * (only drop if the process exited with ESRCH). */
+        if (errno != ESRCH) {
+          arr[remain_n++] = arr[i];
+        }
+      } else if (rhdr.magic == AYANA_HEADER_MAGIC && rhdr.version == AYANA_HEADER_VERSION &&
+                 rhdr.stop_state != 0ULL) {
         uint64_t zero = 0ULL;
         struct iovec wloc = { &zero, sizeof(zero) };
         struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(zero) };
@@ -3237,7 +3244,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
       }
     }
     char stc = (target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0';
-    if (stc == '\0') stc = 'R';
+    if (stc == '\0') stc = '?';
     n = snprintf(vs->content, sizeof(vs->content),
                  "%u (%s) %c %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
                  want_vpid, comm, stc, ppid, pgid, sid);

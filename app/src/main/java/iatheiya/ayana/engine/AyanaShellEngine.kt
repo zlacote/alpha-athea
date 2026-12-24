@@ -110,7 +110,7 @@ internal class AyanaShellEngine(
 
             val (rows, cols) = synchronized(ioLock) { lastRows to lastCols }
             val argv = buildArgv(spec)
-            val envp = buildEnvp()
+            val envp = buildEnvp(spec)
             val workDir = resolveInitialWorkDir(spec)
 
             AyanaLog.log("shell", "launching $shellPath inside container (${cols}x$rows)")
@@ -198,7 +198,7 @@ internal class AyanaShellEngine(
         return args.toTypedArray()
     }
 
-    private fun buildEnvp(): Array<String> = arrayOf(
+    private fun buildEnvp(spec: ContainerLaunchSpec): Array<String> = arrayOf(
         "HOME=$CONTAINER_HOME",
         "USER=root",
         "LOGNAME=root",
@@ -210,6 +210,8 @@ internal class AyanaShellEngine(
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TMPDIR=/tmp",
         "ENV=$CONTAINER_BASHRC",
+        "AYANA_BRIDGE_PORT=${spec.bridgePort}",
+        "AYANA_BRIDGE_TOKEN=${spec.bridgeToken}",
     )
 
     private fun writeToMaster(fd: Int, data: ByteArray) {
