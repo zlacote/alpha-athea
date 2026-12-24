@@ -1235,6 +1235,16 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     } else if (act == AYANA_SECCOMP_RET_USER_NOTIF) {
       ret = -38L; /* -ENOSYS when no listener is attached */
       ran = 0;
+    } else if (act == AYANA_SECCOMP_RET_TRACE) {
+      long tr = ayana_min_prog_seccomp_trace(t, data);
+      if (tr < 0) {
+        ret = tr;
+        ran = 0;
+      } else {
+        enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
+            (uint32_t)nr, t->cond_flags, t->platform_blocked);
+        target = (base_k == AYANA_DISP_DIRECT) ? t->header->gate_entry : t->header->engine_entry;
+      }
     } else {
       enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
           (uint32_t)nr, t->cond_flags, t->platform_blocked);
@@ -1343,6 +1353,16 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     } else if (act == AYANA_SECCOMP_RET_USER_NOTIF) {
       ret = -38L; /* -ENOSYS when no listener is attached */
       ran_syscall = 0;
+    } else if (act == AYANA_SECCOMP_RET_TRACE) {
+      long tr = ayana_min_prog_seccomp_trace(t, data);
+      if (tr < 0) {
+        ret = tr;
+        ran_syscall = 0;
+      } else {
+        enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
+            (uint32_t)nr, t->cond_flags, t->platform_blocked);
+        target = (base_k == AYANA_DISP_DIRECT) ? t->header->gate_entry : t->header->engine_entry;
+      }
     } else {
       /* ALLOW / LOG: continue to base dispatch route. */
       enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(

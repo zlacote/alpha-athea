@@ -247,4 +247,73 @@ class AndroidHostBridgeTest {
         val ok = DeviceSetupChecker.probeHostBinary("/bin/sh", "-c", "echo probe_ok", timeoutMs = 2000L)
         assertEquals("exit=0 out=probe_ok", ok)
     }
+
+    @Test
+    fun `enforces total pre-auth deadline against slowloris byte drip`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { listOf("drip" to "ok") },
+            preAuthTotalTimeoutMs = 600L,
+        )
+        val ep = bridge.start()
+        try {
+            val t0 = System.nanoTime()
+            Socket(ep.host, ep.port).use { sock ->
+                sock.soTimeout = 2000
+                val out = sock.getOutputStream()
+                var closed = false
+                for (i in 0 until 20) {
+                    try {
+                        out.write('A'.code)
+                        out.flush()
+                        Thread.sleep(150)
+                    } catch (_: Exception) {
+                        closed = true
+                        break
+                    }
+                    if (sock.getInputStream().available() == 0 && (System.nanoTime() - t0) > 1_200_000_000L) {
+                        val b = try { sock.getInputStream().read() } catch (_: Exception) { -1 }
+                        if (b < 0) {
+                            closed = true
+                            break
+                        }
+                    }
+                }
+                if (!closed) {
+                    val b = try { sock.getInputStream().read() } catch (_: Exception) { -1 }
+                    closed = (b < 0)
+                }
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                assertTrue("slowloris connection must be closed promptly (${elapsedMs}ms)", closed && elapsedMs < 3500L)
+            }
+
+            val rep = invokeBridge(ep, ep.token, "info")
+            assertEquals(0, rep.exitCode)
+            assertEquals("drip=ok\n", rep.stdout)
+        } finally {
+            bridge.stop()
+        }
+    }
+
+    @Test
+    fun `handles large 256KB stderr stream without deadlock`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { emptyList() },
+            searchDirs = listOf("/bin", "/usr/bin"),
+        )
+        val ep = bridge.start()
+        try {
+            val rep = invokeBridge(
+                ep,
+                ep.token,
+                "sh",
+                "-c",
+                "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'E' >&2; echo stdout_done",
+            )
+            assertEquals(0, rep.exitCode)
+            assertEquals("stdout_done\n", rep.stdout)
+            assertEquals(256 * 1024, rep.stderr.length)
+        } finally {
+            bridge.stop()
+        }
+    }
 }

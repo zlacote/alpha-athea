@@ -42,6 +42,9 @@ enum ayana_keeper_op {
   AYANA_KOP_VFD_WRITE    = 22,
   AYANA_KOP_KMSG_READ    = 23,
   AYANA_KOP_UTS_SET      = 24,
+  AYANA_KOP_PTRACE_OP    = 25,
+  AYANA_KOP_PTRACE_WAIT  = 26,
+  AYANA_KOP_PTRACE_EVENT = 27,
 };
 
 struct ayana_keeper_req {

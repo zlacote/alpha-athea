@@ -3544,11 +3544,272 @@ void sync_reaped_child(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32
   }
 }
 
+
+/* =========================================================================
+ * Step 11a: Virtual ptrace control plane & runtime-window hiding (section 4.7)
+ * ========================================================================= */
+#define VPTRACE_PEEKTEXT    1L
+#define VPTRACE_PEEKDATA    2L
+#define VPTRACE_POKETEXT    4L
+#define VPTRACE_POKEDATA    5L
+#define VPTRACE_GETEVENTMSG 0x4201L
+#define VPTRACE_GETSIGINFO  0x4202L
+#define VPTRACE_SETSIGINFO  0x4203L
+#define VPTRACE_GETREGSET   0x4204L
+#define VPTRACE_SETREGSET   0x4205L
+
+struct ayana_user_iovec {
+  uint64_t iov_base;
+  uint64_t iov_len;
+};
+
+static __attribute__((noinline))
+long handle_process_vm_rw(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                          long nr, const long args[6]) {
+  int32_t vpid = (int32_t)args[0];
+  uint64_t riovcnt = (uint64_t)args[4];
+  uint64_t riov_ptr = (uint64_t)args[3];
+  if (vpid <= 0) return -E_SRCH;
+  if (t->window_size != 0ULL && riovcnt > 0ULL) {
+    if (riovcnt > 1024ULL) return -E_INVAL;
+    if (riov_ptr == 0ULL) return -E_FAULT;
+    for (uint64_t i = 0ULL; i < riovcnt; i++) {
+      struct ayana_user_iovec iv;
+      long cr = t->ops->copy_from_user(
+          &iv, (const void *)(uintptr_t)(riov_ptr + i * sizeof(iv)), sizeof(iv));
+      if (cr < 0) return cr;
+      if (iv.iov_len > 0ULL &&
+          ayana_overlaps_window(iv.iov_base, iv.iov_len, t->window_base, t->window_size)) {
+        return -E_FAULT;
+      }
+    }
+  }
+  uint32_t rpid = ctx ? ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)vpid)
+                      : ((uint32_t)vpid == t->pid_virt ? t->pid_real : 0u);
+  if (rpid == 0u) return -E_SRCH;
+  return t->ops->gate(nr, (long)rpid, args[1], args[2], args[3], args[4], args[5]);
+}
+
+static __attribute__((noinline))
+long handle_ptrace(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
+  long req_op = args[0];
+  int32_t target_vpid = (int32_t)args[1];
+  uint64_t addr = (uint64_t)args[2];
+  uint64_t data = (uint64_t)args[3];
+
+  if (!t->keeper_conn || ((struct ayana_keeper_conn *)t->keeper_conn)->fd < 0) {
+    return -E_NOSYS;
+  }
+  struct ayana_keeper_conn *kc = (struct ayana_keeper_conn *)t->keeper_conn;
+
+  if ((req_op == VPTRACE_PEEKTEXT || req_op == VPTRACE_PEEKDATA ||
+       req_op == VPTRACE_POKETEXT || req_op == VPTRACE_POKEDATA) &&
+      t->window_size != 0ULL &&
+      ayana_overlaps_window(addr, 8ULL, t->window_base, t->window_size)) {
+    return -E_IO;
+  }
+
+  struct ayana_arena *ar = thread_arena(t, ctx);
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PTRACE_OP;
+  req.flags = ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_PTRACE) ? 1u : 0u;
+  req.pid_real = t->pid_real;
+  req.tid_real = t->tid_real;
+  req.pid_virt = ctx->pid_ns.pid_virt ? ctx->pid_ns.pid_virt : t->pid_virt;
+  req.arg0 = (uint64_t)req_op;
+  req.arg1 = (uint64_t)(uint32_t)target_vpid;
+  req.arg2 = addr;
+  req.arg3 = data;
+
+  struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+
+  if (req_op == VPTRACE_GETSIGINFO) {
+    if (data == 0ULL) return -E_FAULT;
+    if (!ar) return -E_NOMEM;
+    void *sbuf = ayana_arena_alloc(ar, 128u);
+    if (!sbuf) return -E_NOMEM;
+    uint32_t got = 0u;
+    long r = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, sbuf, 128u, &got,
+                                      NULL, t->ops->gate, &mnrs);
+    if (r == 0) {
+      if (got < 128u) ayana_memset((uint8_t *)sbuf + got, 0, 128u - got);
+      long cr = t->ops->copy_to_user((void *)(uintptr_t)data, sbuf, 128ULL);
+      if (cr < 0) r = cr;
+    }
+    ayana_arena_free(ar, sbuf, 128u);
+    return r;
+  }
+
+  if (req_op == VPTRACE_SETSIGINFO) {
+    if (data == 0ULL) return -E_FAULT;
+    if (!ar) return -E_NOMEM;
+    void *sbuf = ayana_arena_alloc(ar, 128u);
+    if (!sbuf) return -E_NOMEM;
+    long cr = t->ops->copy_from_user(sbuf, (const void *)(uintptr_t)data, 128ULL);
+    long r = (cr < 0) ? cr : ayana_keeper_conn_rpc_io(kc, &req, sbuf, 128u, &rep,
+                                                      NULL, 0u, NULL, NULL, t->ops->gate, &mnrs);
+    ayana_arena_free(ar, sbuf, 128u);
+    return r;
+  }
+
+  if (req_op == VPTRACE_GETREGSET || req_op == VPTRACE_SETREGSET) {
+    if (data == 0ULL) return -E_FAULT;
+    struct ayana_user_iovec uiov;
+    long cr = t->ops->copy_from_user(&uiov, (const void *)(uintptr_t)data, sizeof(uiov));
+    if (cr < 0) return cr;
+    if (uiov.iov_len == 0ULL) return 0;
+    uint32_t rlen = (uiov.iov_len > (uint64_t)AYANA_KEEPER_MAX_IO)
+                        ? (uint32_t)AYANA_KEEPER_MAX_IO
+                        : (uint32_t)uiov.iov_len;
+    if (uiov.iov_base == 0ULL) return -E_FAULT;
+    if (!ar) return -E_NOMEM;
+    void *rbuf = ayana_arena_alloc(ar, rlen);
+    if (!rbuf) return -E_NOMEM;
+    req.arg3 = (uint64_t)rlen;
+    long r = 0;
+    if (req_op == VPTRACE_SETREGSET) {
+      cr = t->ops->copy_from_user(rbuf, (const void *)(uintptr_t)uiov.iov_base, (uint64_t)rlen);
+      r = (cr < 0) ? cr : ayana_keeper_conn_rpc_io(kc, &req, rbuf, rlen, &rep,
+                                                   NULL, 0u, NULL, NULL, t->ops->gate, &mnrs);
+    } else {
+      uint32_t got = 0u;
+      r = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, rbuf, rlen, &got,
+                                   NULL, t->ops->gate, &mnrs);
+      if (r == 0) {
+        if (got > 0u) {
+          cr = t->ops->copy_to_user((void *)(uintptr_t)uiov.iov_base, rbuf, (uint64_t)got);
+          if (cr < 0) r = cr;
+        }
+        if (r == 0) {
+          uiov.iov_len = (uint64_t)got;
+          cr = t->ops->copy_to_user((void *)(uintptr_t)data, &uiov, sizeof(uiov));
+          if (cr < 0) r = cr;
+        }
+      }
+    }
+    ayana_arena_free(ar, rbuf, rlen);
+    return r;
+  }
+
+  long r = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL,
+                                    NULL, t->ops->gate, &mnrs);
+  if (r < 0) return r;
+
+  if (req_op == VPTRACE_PEEKTEXT || req_op == VPTRACE_PEEKDATA || req_op == VPTRACE_GETEVENTMSG) {
+    if (data == 0ULL) return -E_FAULT;
+    uint64_t val = rep.val0;
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)data, &val, sizeof(val));
+    return (cr < 0) ? cr : 0;
+  }
+  return 0;
+}
+
+static __attribute__((noinline))
+long vptrace_poll_wait(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                       int32_t pid_arg, int32_t opts, uint32_t *out_wstatus) {
+  if (!t->keeper_conn || ((struct ayana_keeper_conn *)t->keeper_conn)->fd < 0) {
+    return -E_CHILD;
+  }
+  struct ayana_keeper_conn *kc = (struct ayana_keeper_conn *)t->keeper_conn;
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PTRACE_WAIT;
+  req.pid_real = t->pid_real;
+  req.tid_real = t->tid_real;
+  req.pid_virt = ctx->pid_ns.pid_virt ? ctx->pid_ns.pid_virt : t->pid_virt;
+  req.arg0 = (uint64_t)(int64_t)pid_arg;
+  req.arg1 = (uint64_t)(uint32_t)opts;
+  struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+  long r = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL,
+                                    NULL, t->ops->gate, &mnrs);
+  if (r < 0) return r;
+  if (out_wstatus) *out_wstatus = (uint32_t)rep.val0;
+  return (long)rep.val1;
+}
+
+static __attribute__((noinline))
+long vptrace_fill_waitid_siginfo(struct ayana_thread *t, void *uinfop,
+                                 int32_t vpid_i, uint32_t vw) {
+  uint8_t si_buf[128];
+  ayana_memset(si_buf, 0, sizeof(si_buf));
+  int32_t signo = 17; /* SIGCHLD */
+  int32_t code = 4;   /* CLD_TRAPPED */
+  int32_t st_i = (int32_t)((vw >> 8) & 0xffffu);
+  ayana_memcpy(si_buf + 0u, &signo, 4u);
+  ayana_memcpy(si_buf + 8u, &code, 4u);
+  ayana_memcpy(si_buf + 16u, &vpid_i, 4u);
+  ayana_memcpy(si_buf + 24u, &st_i, 4u);
+  return t->ops->copy_to_user(uinfop, si_buf, sizeof(si_buf));
+}
+
+__attribute__((noinline))
+long ayana_min_prog_seccomp_trace(struct ayana_thread *t, uint32_t data) {
+  if (!t || !t->ops || !t->ops->gate) return -E_NOSYS;
+  if (!t->keeper_conn || ((struct ayana_keeper_conn *)t->keeper_conn)->fd < 0) {
+    return -E_NOSYS;
+  }
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  struct ayana_keeper_conn *kc = (struct ayana_keeper_conn *)t->keeper_conn;
+  struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PTRACE_EVENT;
+  req.flags = 0u; /* raise event */
+  req.pid_real = t->pid_real;
+  req.tid_real = t->tid_real;
+  req.pid_virt = (ctx && ctx->pid_ns.pid_virt) ? ctx->pid_ns.pid_virt : t->pid_virt;
+  req.arg0 = 7ULL; /* PTRACE_EVENT_SECCOMP */
+  req.arg1 = (uint64_t)data;
+  long r = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL,
+                                    NULL, t->ops->gate, &mnrs);
+  if (r < 0) return r;
+  if (rep.val0 == 0ULL) return 0; /* allowed immediately (no PTRACE_O_TRACESECCOMP) */
+
+  for (;;) {
+    struct ayana_timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 2000000LL; /* 2 ms */
+    (void)t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)&ts, 0, 0, 0, 0, 0);
+    ayana_memset(&req, 0, sizeof(req));
+    ayana_memset(&rep, 0, sizeof(rep));
+    req.op = AYANA_KOP_PTRACE_EVENT;
+    req.flags = 1u; /* poll resume */
+    req.pid_real = t->pid_real;
+    req.tid_real = t->tid_real;
+    req.pid_virt = (ctx && ctx->pid_ns.pid_virt) ? ctx->pid_ns.pid_virt : t->pid_virt;
+    long pr = ayana_keeper_conn_rpc_io(kc, &req, NULL, 0u, &rep, NULL, 0u, NULL,
+                                       NULL, t->ops->gate, &mnrs);
+    if (pr < 0) return pr;
+    if (rep.val0 == 0ULL) return 0; /* resumed by tracer */
+  }
+}
+
 static __attribute__((noinline))
 long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   int32_t idtype = (int32_t)args[0];
   int32_t id32 = (int32_t)args[1];
   int32_t opts = (int32_t)args[3];
+  if (t->keeper_conn && ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0 &&
+      (idtype == 0 /* P_ALL */ || idtype == 1 /* P_PID */)) {
+    int32_t qpid = (idtype == 1) ? id32 : -1;
+    uint32_t vw = 0u;
+    long vr = vptrace_poll_wait(t, ctx, qpid, opts, &vw);
+    if (vr > 0) {
+      if (args[2] != 0) {
+        long cr = vptrace_fill_waitid_siginfo(t, (void *)(uintptr_t)args[2], (int32_t)vr, vw);
+        if (cr < 0) return cr;
+      }
+      return 0;
+    }
+  }
   long id_in = (long)id32;
   if (idtype == 1 /* P_PID */ && id32 > 0) {
     uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)id32);
@@ -3595,6 +3856,51 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, vpgid);
     if (rpgid == 0u) return -E_CHILD;
     pid_in = -(long)rpgid;
+  }
+  int32_t wopts = (int32_t)args[2];
+  if (t->keeper_conn && ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0) {
+    uint32_t vw = 0u;
+    long vr = vptrace_poll_wait(t, ctx, pid32, wopts, &vw);
+    if (vr > 0) {
+      if (args[1] != 0) {
+        int32_t ws = (int32_t)vw;
+        long cr = t->ops->copy_to_user((void *)(uintptr_t)args[1], &ws, sizeof(ws));
+        if (cr < 0) return cr;
+      }
+      return vr;
+    }
+    if (vr == 0) {
+      if ((wopts & 1 /* WNOHANG */) != 0) {
+        long kr = t->ops->gate(NR_WAIT4, pid_in, args[1], args[2], args[3], 0, 0);
+        if (kr > 0) {
+          sync_reaped_child(t, ctx, (uint32_t)kr);
+          return ctx->shstate.base ? (long)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)kr) : kr;
+        }
+        return (kr == -E_CHILD) ? 0 : kr;
+      }
+      for (;;) {
+        long kr = t->ops->gate(NR_WAIT4, pid_in, args[1], (long)(wopts | 1), args[3], 0, 0);
+        if (kr > 0) {
+          sync_reaped_child(t, ctx, (uint32_t)kr);
+          return ctx->shstate.base ? (long)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)kr) : kr;
+        }
+        vr = vptrace_poll_wait(t, ctx, pid32, wopts, &vw);
+        if (vr > 0) {
+          if (args[1] != 0) {
+            int32_t ws = (int32_t)vw;
+            long cr = t->ops->copy_to_user((void *)(uintptr_t)args[1], &ws, sizeof(ws));
+            if (cr < 0) return cr;
+          }
+          return vr;
+        }
+        if (vr == -E_CHILD) break;
+        struct ayana_timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 2000000LL; /* 2 ms */
+        long sr = t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)&ts, 0, 0, 0, 0, 0);
+        if (sr == -E_INTR) return -E_INTR;
+      }
+    }
   }
   long r = t->ops->gate(NR_WAIT4, pid_in, args[1], args[2], args[3], 0, 0);
   if (r > 0) {
@@ -5663,6 +5969,13 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     if (vh) return vr;
   }
 
+  if (ctx && nr == NR_PTRACE &&
+      t->keeper_conn && ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0) {
+    return handle_ptrace(t, ctx, args);
+  }
+  if (nr == NR_PROCESS_VM_READV || nr == NR_PROCESS_VM_WRITEV) {
+    return handle_process_vm_rw(t, ctx, nr, args);
+  }
   if (ctx && nr == NR_WAIT4) {
     return handle_wait4(t, ctx, args);
   }

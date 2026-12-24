@@ -181,6 +181,7 @@ internal class RootfsInstaller(private val context: Context) {
                 "    printf '\\n' >&3\n" +
                 "  done\n" +
                 "  rc=1\n" +
+                "  got_x=0\n" +
                 "  while IFS=' ' read -r tag payload <&3; do\n" +
                 "    case \"\$tag\" in\n" +
                 "      O)\n" +
@@ -195,11 +196,16 @@ internal class RootfsInstaller(private val context: Context) {
                 "        ;;\n" +
                 "      X)\n" +
                 "        rc=\"\${payload:-1}\"\n" +
+                "        got_x=1\n" +
                 "        break\n" +
                 "        ;;\n" +
                 "    esac\n" +
                 "  done\n" +
                 "  exec 3<&-\n" +
+                "  if [ \"\$got_x\" -eq 0 ]; then\n" +
+                "    printf 'android: bridge closed without result\\n' >&2\n" +
+                "    exit 126\n" +
+                "  fi\n" +
                 "  exit \"\$rc\"\n" +
                 "fi\n" +
                 "if [ \"\$1\" = \"--list\" ] && [ \$# -eq 1 ]; then\n" +

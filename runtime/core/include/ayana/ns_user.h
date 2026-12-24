@@ -25,6 +25,7 @@
 #define AYANA_CAP_SETGID          6u
 #define AYANA_CAP_SETUID          7u
 #define AYANA_CAP_SYS_CHROOT      18u
+#define AYANA_CAP_SYS_PTRACE      19u
 #define AYANA_CAP_SYS_ADMIN       21u
 #define AYANA_CAP_SYS_RESOURCE    24u
 #define AYANA_CAP_SYS_TIME        25u

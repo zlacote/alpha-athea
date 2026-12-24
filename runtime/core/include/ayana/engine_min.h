@@ -74,5 +74,6 @@ const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_t
 void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex);
 void ayana_min_exit_robust_list(struct ayana_thread *t);
 void ayana_min_wait_stop_boundary(struct ayana_thread *t);
+long ayana_min_prog_seccomp_trace(struct ayana_thread *t, uint32_t data);
 
 #endif /* AYANA_ENGINE_MIN_H */

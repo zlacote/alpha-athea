@@ -1,6 +1,7 @@
 package iatheiya.ayana.engine
 
 import iatheiya.ayana.util.AyanaLog
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -40,6 +41,7 @@ internal class AndroidHostBridge(
     private val searchDirs: List<String> = DEFAULT_SEARCH_DIRS,
     private val maxClients: Int = DEFAULT_MAX_CLIENTS,
     private val maxPreAuth: Int = DEFAULT_MAX_PRE_AUTH,
+    private val preAuthTotalTimeoutMs: Long = PRE_AUTH_TOTAL_TIMEOUT_MS,
 ) {
 
     data class Endpoint(
@@ -75,7 +77,7 @@ internal class AndroidHostBridge(
         )
         val helperPool = ThreadPoolExecutor(
             0,
-            clientCap * 2,
+            clientCap * 3,
             30L,
             TimeUnit.SECONDS,
             SynchronousQueue(),
@@ -155,8 +157,10 @@ internal class AndroidHostBridge(
 
         try {
             client.use { sock ->
-                sock.soTimeout = HEADER_TIMEOUT_MS
-                val input = sock.getInputStream()
+                val helloTimeoutMs = preAuthTotalTimeoutMs.coerceAtLeast(100L)
+                val helloDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(helloTimeoutMs)
+                sock.soTimeout = helloTimeoutMs.toInt()
+                val input = BufferedInputStream(sock.getInputStream(), 4096)
                 val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8))
                 val writeLock = Any()
 
@@ -187,7 +191,7 @@ internal class AndroidHostBridge(
                 }
 
                 val hello = try {
-                    readBoundedLine(input, MAX_HELLO_LINE_BYTES)
+                    readBoundedLine(input, MAX_HELLO_LINE_BYTES, sock, helloDeadlineNs)
                 } catch (_: IOException) {
                     return
                 } ?: return
@@ -199,6 +203,7 @@ internal class AndroidHostBridge(
 
                 // Authentication succeeded; free the pre-auth handshake slot immediately.
                 releasePreAuth()
+                sock.soTimeout = HEADER_TIMEOUT_MS
 
                 val cmdLine = try {
                     readBoundedLine(input, MAX_CMD_LINE_BYTES)
@@ -330,14 +335,15 @@ internal class AndroidHostBridge(
                 val errFuture = try {
                     helperPool.submit { pumpStream(proc.errorStream, 'E') }
                 } catch (_: RejectedExecutionException) {
-                    null
+                    clientGone.set(true)
+                    proc.destroyForcibly()
+                    watcher?.cancel(true)
+                    sendErrorText("android: bridge busy\n", 126)
+                    runCatching { sock.close() }
+                    return
                 }
                 pumpStream(proc.inputStream, 'O')
-                if (errFuture != null) {
-                    runCatching { errFuture.get() }
-                } else {
-                    pumpStream(proc.errorStream, 'E')
-                }
+                runCatching { errFuture.get() }
 
                 val exitCode = try {
                     proc.waitFor()
@@ -410,6 +416,7 @@ internal class AndroidHostBridge(
         const val LOOPBACK_HOST = "127.0.0.1"
         private const val PROTOCOL_PREFIX = "AYANA-BRIDGE 1 "
         private const val HEADER_TIMEOUT_MS = 5000
+        private const val PRE_AUTH_TOTAL_TIMEOUT_MS = 2000L
         private const val DEFAULT_MAX_CLIENTS = 16
         private const val DEFAULT_MAX_PRE_AUTH = 8
         private const val MAX_HELLO_LINE_BYTES = 128
@@ -432,10 +439,23 @@ internal class AndroidHostBridge(
          * [maxBytes] bytes arrive without a newline.
          */
         @Throws(IOException::class)
-        internal fun readBoundedLine(input: InputStream, maxBytes: Int): String? {
+        internal fun readBoundedLine(
+            input: InputStream,
+            maxBytes: Int,
+            sock: Socket? = null,
+            deadlineNanos: Long = 0L,
+        ): String? {
             val out = ByteArrayOutputStream(minOf(maxBytes, 128))
             var count = 0
             while (true) {
+                if (deadlineNanos != 0L) {
+                    val remNs = deadlineNanos - System.nanoTime()
+                    if (remNs <= 0L) throw IOException("pre-auth deadline exceeded")
+                    if (sock != null) {
+                        val remMs = ((remNs + 999_999L) / 1_000_000L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                        sock.soTimeout = remMs
+                    }
+                }
                 val b = input.read()
                 if (b < 0) {
                     return if (count == 0) null else String(out.toByteArray(), StandardCharsets.UTF_8)
