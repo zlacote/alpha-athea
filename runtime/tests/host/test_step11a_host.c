@@ -53,6 +53,7 @@ static long host_nr_from_a64(long a64_nr) {
     case 78:  return __NR_readlinkat;
     case 79:  return __NR_newfstatat;
     case 80:  return __NR_fstat;
+    case 95:  return __NR_waitid;
     case 101: return __NR_nanosleep;
     case 198: return __NR_socket;
     case 203: return __NR_connect;
@@ -168,6 +169,24 @@ static void *seccomp_trace_thread(void *arg) {
   a->rc = ayana_min_prog_seccomp_trace(a->t, a->data);
   __atomic_store_n(&a->finished, 1, __ATOMIC_RELEASE);
   return NULL;
+}
+
+struct intr_delay_arg {
+  struct ayana_thread *tracer;
+  int32_t target_vpid;
+};
+
+static void *delayed_interrupt_thread(void *arg) {
+  struct intr_delay_arg *a = (struct intr_delay_arg *)arg;
+  usleep(15000);
+  (void)ayana_engine_syscall(a->tracer, 117, (long[6]){0x4207 /* INTERRUPT */, a->target_vpid, 0, 0, 0, 0}, 0);
+  return NULL;
+}
+
+static volatile sig_atomic_t g_usr1_got = 0;
+static void on_usr1_test(int sig) {
+  (void)sig;
+  g_usr1_got = 1;
 }
 
 static void run_step11a_suite(void) {
@@ -366,11 +385,177 @@ static void run_step11a_suite(void) {
   int ws_end = 0;
   (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){201, (long)(uintptr_t)&ws_end, 0, 0, 0, 0}, 0);
   long r_det2 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 201, 0, 0, 0, 0}, 0);
-  check("s11a-4: SECCOMP_RET_TRACE returns -ENOSYS untraced, 0 without TRACESECCOMP, and parks/delivers EVENT_SECCOMP + GETEVENTMSG with TRACESECCOMP",
-        sc_untraced == -ENOSYS && sc_noopt == 0 && sth_ok &&
+  check("s11a-4: SECCOMP_RET_TRACE returns -ENOSYS untraced and without TRACESECCOMP, and parks/delivers EVENT_SECCOMP + GETEVENTMSG with TRACESECCOMP",
+        sc_untraced == -ENOSYS && sc_noopt == -ENOSYS && sth_ok &&
         w_sc == 201 && WIFSTOPPED(ws_sc) && WSTOPSIG(ws_sc) == SIGTRAP &&
         ((ws_sc >> 16) & 0xff) == 7 && parked_sc &&
         r_evmsg == 0 && ev_msg == 0x5678ULL && r_cont2 == 0 && sta.rc == 0 && r_det2 == 0);
+
+  /* S11a-6: Detached grandchild (NOT a kernel child of harness) waitid(WSTOPPED),
+   * waitid(WNOHANG|WSTOPPED) -> 0 + si_pid==0 (never -ECHILD), blocking waitid on
+   * subsequent PTRACE_INTERRUPT, SINGLESTEP/SYSCALL -> -EOPNOTSUPP keeping State: t,
+   * and PTRACE_LISTEN on seized tracee returning 0 while keeping State: t. */
+  int s6_ok = 0;
+  {
+    int gp[2] = {-1, -1};
+    if (pipe(gp) == 0) {
+      pid_t mid = fork();
+      if (mid == 0) {
+        close(gp[0]);
+        pid_t gc = fork();
+        if (gc == 0) {
+          close(gp[1]);
+          sleep(30);
+          _exit(0);
+        }
+        ssize_t _w = write(gp[1], &gc, sizeof(gc)); (void)_w;
+        close(gp[1]);
+        _exit(0);
+      }
+      close(gp[1]);
+      pid_t gcpid = -1;
+      ssize_t _r = read(gp[0], &gcpid, sizeof(gcpid)); (void)_r;
+      close(gp[0]);
+      if (mid > 0) waitpid(mid, NULL, 0);
+
+      if (gcpid > 0) {
+        int greged = register_proc(&kc, (uint32_t)gcpid, 250u, 1u, 0u);
+        long ga = greged ? ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, 250, 0, 0, 0, 0}, 0) : -1;
+        uint8_t si1[128]; memset(si1, 0, sizeof(si1));
+        long gw1 = ayana_engine_syscall(&t_tracer, 95 /* waitid */, (long[6]){1 /* P_PID */, 250, (long)(uintptr_t)si1, 2 /* WSTOPPED */, 0, 0}, 0);
+        int32_t si1_code = 0, si1_pid = 0;
+        memcpy(&si1_code, si1 + 8u, 4u);
+        memcpy(&si1_pid,  si1 + 16u, 4u);
+
+        /* After consuming stop, WNOHANG|WSTOPPED on detached grandchild MUST return 0 with si_pid==0! */
+        uint8_t si_nh[128]; memset(si_nh, 0x55, sizeof(si_nh));
+        long gw_nh = ayana_engine_syscall(&t_tracer, 95, (long[6]){1, 250, (long)(uintptr_t)si_nh, 1 | 2 /* WNOHANG|WSTOPPED */, 0, 0}, 0);
+        int32_t si_nh_pid = -1;
+        memcpy(&si_nh_pid, si_nh + 16u, 4u);
+
+        /* SINGLESTEP & SYSCALL -> -EOPNOTSUPP, LISTEN on non-seized -> -EIO, tracee stays State: t! */
+        long r_ss = ayana_engine_syscall(&t_tracer, 117, (long[6]){9 /* SINGLESTEP */, 250, 0, 0, 0, 0}, 0);
+        long r_sc = ayana_engine_syscall(&t_tracer, 117, (long[6]){24 /* SYSCALL */, 250, 0, 0, 0, 0}, 0);
+        long r_ln_ns = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4208 /* LISTEN */, 250, 0, 0, 0, 0}, 0);
+        char st_t1[1024];
+        long rs_t1 = vfd_read_path(&t_tracer, "/proc/250/status", st_t1, sizeof(st_t1));
+        long r_det_g1 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 250, 0, 0, 0, 0}, 0);
+
+        /* Re-attach with PTRACE_SEIZE, test blocking waitid(WSTOPPED) woken by delayed INTERRUPT, then LISTEN keeps State: t! */
+        long r_sz_g = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206 /* SEIZE */, 250, 0, 0, 0, 0}, 0);
+        struct ayana_keeper_conn kc_intr;
+        ayana_keeper_conn_init(&kc_intr);
+        int ki_ok = (ayana_keeper_conn_connect(&kc_intr, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+        static uint8_t p5[256 * 1024];
+        struct ayana_alloc_pool pool5; struct ayana_arena ar5;
+        ayana_alloc_pool_init(&pool5, p5, sizeof(p5)); ayana_arena_init(&ar5, &pool5);
+        struct ayana_header_page h5; struct ayana_thread t_intr;
+        setup_engine(&t_intr, &pool5, &ar5, &h5, &ops, base, self_rpid, 100u, 0u, AYANA_CAP_FULL_MASK);
+        t_intr.keeper_conn = &kc_intr;
+        (void)ayana_min_attach_shstate(&t_intr, shfd, 98304u);
+
+        struct intr_delay_arg ida = { &t_intr, 250 };
+        pthread_t ith;
+        int ith_ok = ki_ok && (pthread_create(&ith, NULL, delayed_interrupt_thread, &ida) == 0);
+        uint8_t si_blk[128]; memset(si_blk, 0, sizeof(si_blk));
+        long gw_blk = ith_ok ? ayana_engine_syscall(&t_tracer, 95, (long[6]){1, 250, (long)(uintptr_t)si_blk, 2 /* WSTOPPED */, 0, 0}, 0) : -1;
+        if (ith_ok) pthread_join(ith, NULL);
+        ayana_keeper_conn_close(&kc_intr, translated_gate, 57);
+        int32_t si_blk_pid = 0;
+        memcpy(&si_blk_pid, si_blk + 16u, 4u);
+
+        long r_ln_ok = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4208 /* LISTEN */, 250, 0, 0, 0, 0}, 0);
+        char st_t2[1024];
+        long rs_t2 = vfd_read_path(&t_tracer, "/proc/250/status", st_t2, sizeof(st_t2));
+        long r_det_g2 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 250, 0, 0, 0, 0}, 0);
+        kill(gcpid, SIGKILL);
+
+        s6_ok = (ga == 0 && gw1 == 0 && si1_code == 4 && si1_pid == 250 &&
+                 gw_nh == 0 && si_nh_pid == 0 &&
+                 r_ss == -EOPNOTSUPP && r_sc == -EOPNOTSUPP && r_ln_ns == -EIO &&
+                 rs_t1 > 0 && strstr(st_t1, "State:\tt (tracing stop)\n") != NULL &&
+                 r_det_g1 == 0 && r_sz_g == 0 && gw_blk == 0 && si_blk_pid == 250 &&
+                 r_ln_ok == 0 && rs_t2 > 0 && strstr(st_t2, "State:\tt (tracing stop)\n") != NULL &&
+                 r_det_g2 == 0);
+      }
+    }
+  }
+  check("s11a-6: detached grandchild waitid(WNOHANG|WSTOPPED)->0+si_pid=0 & blocking waitid; SINGLESTEP/SYSCALL->-EOPNOTSUPP & LISTEN keep State: t",
+        s6_ok == 1);
+
+  /* S11a-7: PTRACE_CONT(SIGUSR1) delivers signal even on non-SIGSTOP virtual stop +
+   * process_vm_readv succeeds on valid remote memory via TOCTOU-safe arena iovec copy. */
+  int s7_ok = 0;
+  {
+    int sp7[2] = {-1, -1};
+    if (pipe(sp7) == 0) {
+      pid_t c7 = fork();
+      if (c7 == 0) {
+        close(sp7[0]);
+#ifdef PR_SET_PTRACER
+        if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+        g_usr1_got = 0;
+        signal(SIGUSR1, on_usr1_test);
+        static volatile uint64_t val7 = 0x55aa12349876fedcULL;
+        uint64_t a7 = (uint64_t)(uintptr_t)&val7;
+        ssize_t _w = write(sp7[1], &a7, sizeof(a7)); (void)_w;
+        for (int i = 0; i < 200 && !g_usr1_got; i++) usleep(5000);
+        uint8_t got = (uint8_t)(g_usr1_got ? 1 : 0);
+        ssize_t _w2 = write(sp7[1], &got, 1); (void)_w2;
+        close(sp7[1]);
+        _exit(0);
+      }
+      close(sp7[1]);
+      uint64_t addr7 = 0ULL;
+      ssize_t _r7 = read(sp7[0], &addr7, sizeof(addr7)); (void)_r7;
+      if (c7 > 0 && addr7 != 0ULL) {
+        int r7 = register_proc(&kc, (uint32_t)c7, 260u, 100u, 0u);
+        uint64_t read_back = 0ULL;
+        struct { uint64_t base; uint64_t len; } l7 = { (uint64_t)(uintptr_t)&read_back, 8ULL },
+                                                rem7 = { addr7, 8ULL };
+        long vm_ok = r7 ? ayana_engine_syscall(&t_tracer, 270, (long[6]){260, (long)(uintptr_t)&l7, 1, (long)(uintptr_t)&rem7, 1, 0}, 0) : -1;
+
+        /* SEIZE with TRACESECCOMP (stopped_by_signal stays 0!), raise virtual seccomp stop
+         * from a thread, resume with PTRACE_CONT(SIGUSR1) -> real child c7 MUST receive SIGUSR1! */
+        long sz7 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206, 260, 0, 0x80 /* TRACESECCOMP */, 0, 0}, 0);
+        struct ayana_keeper_conn kc_c7;
+        ayana_keeper_conn_init(&kc_c7);
+        int kc7_ok = (ayana_keeper_conn_connect(&kc_c7, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+        static uint8_t p6[256 * 1024];
+        struct ayana_alloc_pool pool6; struct ayana_arena ar6;
+        ayana_alloc_pool_init(&pool6, p6, sizeof(p6)); ayana_arena_init(&ar6, &pool6);
+        struct ayana_header_page h6; struct ayana_thread t_c7;
+        setup_engine(&t_c7, &pool6, &ar6, &h6, &ops, base, (uint32_t)c7, 260u, 0u, 0ULL);
+        t_c7.keeper_conn = &kc_c7;
+        (void)ayana_min_attach_shstate(&t_c7, shfd, 98304u);
+
+        struct seccomp_trace_arg sta7 = { &t_c7, 0x99u, 0, 0, -1 };
+        pthread_t th7;
+        int th7_ok = kc7_ok && (pthread_create(&th7, NULL, seccomp_trace_thread, &sta7) == 0);
+        while (th7_ok && __atomic_load_n(&sta7.started, __ATOMIC_ACQUIRE) == 0) usleep(1000);
+        int ws7 = 0;
+        long w7 = -1;
+        for (int tries = 0; th7_ok && tries < 100; tries++) {
+          w7 = ayana_engine_syscall(&t_tracer, 260, (long[6]){260, (long)(uintptr_t)&ws7, 1, 0, 0, 0}, 0);
+          if (w7 > 0) break;
+          usleep(2000);
+        }
+        long c_sig = ayana_engine_syscall(&t_tracer, 117, (long[6]){7 /* CONT */, 260, 0, SIGUSR1, 0, 0}, 0);
+        if (th7_ok) pthread_join(th7, NULL);
+        ayana_keeper_conn_close(&kc_c7, translated_gate, 57);
+
+        uint8_t got_sig = 0u;
+        ssize_t _rg = read(sp7[0], &got_sig, 1); (void)_rg;
+        waitpid(c7, NULL, 0);
+        s7_ok = (vm_ok == 8 && read_back == 0x55aa12349876fedcULL &&
+                 sz7 == 0 && w7 == 260 && c_sig == 0 && sta7.rc == 0 && got_sig == 1u);
+      }
+      close(sp7[0]);
+    }
+  }
+  check("s11a-7: PTRACE_CONT(SIGUSR1) delivers signal after non-SIGSTOP event stop and process_vm_readv works via copied iovec",
+        s7_ok == 1);
 
   /* S11a-5: Tracer death cleanup */
   pid_t c_norm = fork();

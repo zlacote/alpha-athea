@@ -316,4 +316,33 @@ class AndroidHostBridgeTest {
             bridge.stop()
         }
     }
+
+    @Test
+    fun `returns bridge busy 126 when io helper pool is saturated without deadlock`() {
+        val bridge = AndroidHostBridge(
+            platformInfoProvider = { listOf("busy_ok" to "yes") },
+            searchDirs = listOf("/bin", "/usr/bin"),
+            maxClients = 2,
+            maxIoHelpers = 1,
+        )
+        val ep = bridge.start()
+        try {
+            val rep = invokeBridge(
+                ep,
+                ep.token,
+                "sh",
+                "-c",
+                "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'E' >&2; echo done",
+            )
+            assertEquals(126, rep.exitCode)
+            assertTrue("expected bridge busy error, got: ${rep.stderr}", rep.stderr.contains("bridge busy"))
+
+            // Bridge remains healthy and serves follow-up requests after saturation rejection.
+            val rep2 = invokeBridge(ep, ep.token, "info")
+            assertEquals(0, rep2.exitCode)
+            assertEquals("busy_ok=yes\n", rep2.stdout)
+        } finally {
+            bridge.stop()
+        }
+    }
 }

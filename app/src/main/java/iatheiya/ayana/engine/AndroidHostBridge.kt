@@ -42,6 +42,7 @@ internal class AndroidHostBridge(
     private val maxClients: Int = DEFAULT_MAX_CLIENTS,
     private val maxPreAuth: Int = DEFAULT_MAX_PRE_AUTH,
     private val preAuthTotalTimeoutMs: Long = PRE_AUTH_TOTAL_TIMEOUT_MS,
+    private val maxIoHelpers: Int = -1,
 ) {
 
     data class Endpoint(
@@ -77,7 +78,7 @@ internal class AndroidHostBridge(
         )
         val helperPool = ThreadPoolExecutor(
             0,
-            clientCap * 3,
+            if (maxIoHelpers > 0) maxIoHelpers else clientCap * 3,
             30L,
             TimeUnit.SECONDS,
             SynchronousQueue(),

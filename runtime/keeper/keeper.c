@@ -225,6 +225,7 @@ struct vptrace_entry {
   uint32_t tracer_rpid;
   uint32_t tracee_vpid;
   uint32_t tracee_rpid;
+  uint64_t tracee_starttime;
   uint32_t options;
   uint32_t state;
   uint32_t stop_sig;
@@ -1407,6 +1408,25 @@ static int proc_is_gone_esrch(uint32_t pid_real) {
   return (kill((pid_t)pid_real, 0) == -1 && errno == ESRCH) ? 1 : 0;
 }
 
+static int proc_read_stat_info(pid_t pid, char *out_state, uint64_t *out_starttime);
+
+static int vptrace_verify_tracee_alive(const struct vptrace_entry *vp) {
+  if (!vp) return 0;
+  pid_t tr = (pid_t)vp->tracee_rpid;
+  if (tr <= 1 || tr == getpid()) return 0;
+  char stc = '\0';
+  uint64_t cur_st = 0ULL;
+  if (!proc_read_stat_info(tr, &stc, &cur_st)) return 0;
+  if (stc == 'Z' || stc == 'X') return 0;
+  if (vp->tracee_starttime != 0ULL && cur_st != vp->tracee_starttime) return 0;
+  return 1;
+}
+
+static int vptrace_kill_tracee(const struct vptrace_entry *vp, int sig) {
+  if (!vptrace_verify_tracee_alive(vp)) return -ESRCH;
+  return (kill((pid_t)vp->tracee_rpid, sig) == 0) ? 0 : -errno;
+}
+
 static int vptrace_overlaps_window(uint64_t addr, uint64_t len) {
   if (len == 0ULL) return 0;
   uint64_t end = (addr + len < addr) ? ~0ULL : (addr + len);
@@ -1484,18 +1504,16 @@ static void vptrace_on_proc_death(struct keeper_ctx *k, uint32_t dead_rpid, uint
     }
     if ((dead_rpid != 0u && vp->tracer_rpid == dead_rpid) ||
         (dead_vpid != 0u && vp->tracer_vpid == dead_vpid)) {
-      pid_t tr = (pid_t)vp->tracee_rpid;
+      struct vptrace_entry snap = *vp;
       uint32_t tv = vp->tracee_vpid;
       int kill_it = ((vp->options & VP_O_EXITKILL) != 0u) ? 1 : 0;
       int was_sigstopped = (vp->stopped_by_signal != 0u) ? 1 : 0;
       vp->active = 0;
       changed = 1;
-      if (tr > 1 && tr != getpid() && kill(tr, 0) == 0) {
-        if (kill_it) {
-          (void)kill(tr, SIGKILL);
-        } else if (was_sigstopped) {
-          (void)kill(tr, SIGCONT);
-        }
+      if (kill_it) {
+        (void)vptrace_kill_tracee(&snap, SIGKILL);
+      } else if (was_sigstopped) {
+        (void)vptrace_kill_tracee(&snap, SIGCONT);
       }
       struct keeper_proc_slot *ps = find_proc_by_vpid(k, tv);
       if (ps) ps->flags &= ~AYANA_SHPROC_F_TRACED;
@@ -1538,6 +1556,7 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
     vp->tracer_rpid = par->pid_real;
     vp->tracee_vpid = caller_vpid;
     vp->tracee_rpid = caller_rpid;
+    (void)proc_read_stat_info((pid_t)caller_rpid, NULL, &vp->tracee_starttime);
     vp->state = VPTRACE_STATE_RUNNING;
     vp->stop_delivered = 1u;
     vptrace_set_proc_traced_flag(k, caller_vpid, 1);
@@ -1563,6 +1582,7 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
     vp->tracer_rpid = caller_rpid;
     vp->tracee_vpid = tps->pid_virt;
     vp->tracee_rpid = tps->pid_real;
+    (void)proc_read_stat_info((pid_t)tps->pid_real, NULL, &vp->tracee_starttime);
     if (op == VP_SEIZE) {
       vp->seized = 1u;
       vp->options = (uint32_t)data;
@@ -1577,11 +1597,8 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
       int32_t s_sig = SIGSTOP;
       memcpy(vp->siginfo + 0u, &s_sig, 4u);
       vp->has_siginfo = 1;
-      if (tps->pid_real > 1u && (pid_t)tps->pid_real != getpid() &&
-          kill((pid_t)tps->pid_real, 0) == 0) {
-        if (kill((pid_t)tps->pid_real, SIGSTOP) == 0) {
-          vp->stopped_by_signal = 1u;
-        }
+      if (vptrace_kill_tracee(vp, SIGSTOP) == 0) {
+        vp->stopped_by_signal = 1u;
       }
     }
     vptrace_set_proc_traced_flag(k, tps->pid_virt, 1);
@@ -1593,11 +1610,8 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
 
   if (op == VP_INTERRUPT) {
     if (!vp->seized) return -EIO;
-    if (vp->tracee_rpid > 1u && (pid_t)vp->tracee_rpid != getpid() &&
-        kill((pid_t)vp->tracee_rpid, 0) == 0 && !vp->stopped_by_signal) {
-      if (kill((pid_t)vp->tracee_rpid, SIGSTOP) == 0) {
-        vp->stopped_by_signal = 1u;
-      }
+    if (!vp->stopped_by_signal && vptrace_kill_tracee(vp, SIGSTOP) == 0) {
+      vp->stopped_by_signal = 1u;
     }
     vp->state = VPTRACE_STATE_STOPPED;
     vp->stop_sig = SIGTRAP;
@@ -1607,10 +1621,10 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
   }
 
   if (op == VP_KILL) {
-    pid_t tr = (pid_t)vp->tracee_rpid;
+    struct vptrace_entry snap = *vp;
     vp->active = 0;
     vptrace_set_proc_traced_flag(k, target_vpid, 0);
-    if (tr > 1 && tr != getpid()) (void)kill(tr, SIGKILL);
+    (void)vptrace_kill_tracee(&snap, SIGKILL);
     return 0;
   }
 
@@ -1645,6 +1659,7 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
   }
   if (op == VP_PEEKTEXT || op == VP_PEEKDATA) {
     if (vptrace_overlaps_window(addr, 8ULL)) return -EIO;
+    if (!vptrace_verify_tracee_alive(vp)) return -ESRCH;
     uint64_t word = 0ULL;
     struct iovec loc = { &word, sizeof(word) };
     struct iovec rem = { (void *)(uintptr_t)addr, sizeof(word) };
@@ -1656,6 +1671,7 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
   }
   if (op == VP_POKETEXT || op == VP_POKEDATA) {
     if (vptrace_overlaps_window(addr, 8ULL)) return -EIO;
+    if (!vptrace_verify_tracee_alive(vp)) return -ESRCH;
     uint64_t word = data;
     struct iovec loc = { &word, sizeof(word) };
     struct iovec rem = { (void *)(uintptr_t)addr, sizeof(word) };
@@ -1664,31 +1680,42 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
     }
     return 0;
   }
-  if (op == VP_CONT || op == VP_SYSCALL || op == VP_SINGLESTEP || op == VP_LISTEN) {
+  if (op == VP_SYSCALL || op == VP_SINGLESTEP) {
+    /* Syscall-stop and single-step synthesis arrive in Step 11b; refuse honestly
+     * without transitioning the tracee out of STOPPED state. */
+    return -EOPNOTSUPP;
+  }
+  if (op == VP_LISTEN) {
+    if (!vp->seized) return -EIO;
+    /* PTRACE_LISTEN keeps a seized group-stopped tracee stopped (State: t). */
+    vp->stop_delivered = 1u;
+    return 0;
+  }
+  if (op == VP_CONT) {
     if (data > 64ULL) return -EIO;
     vp->state = VPTRACE_STATE_RUNNING;
     vp->stop_delivered = 1u;
-    vp->resume_mode = (op == VP_SYSCALL) ? 1u : ((op == VP_SINGLESTEP) ? 2u : 0u);
+    vp->resume_mode = 0u;
     if (vp->stopped_by_signal) {
       vp->stopped_by_signal = 0u;
-      if (vp->tracee_rpid > 1u && (pid_t)vp->tracee_rpid != getpid()) {
-        (void)kill((pid_t)vp->tracee_rpid, SIGCONT);
-        if (data > 0ULL && data != (uint64_t)SIGSTOP) {
-          (void)kill((pid_t)vp->tracee_rpid, (int)data);
-        }
-      }
+      (void)vptrace_kill_tracee(vp, SIGCONT);
+    }
+    if (data > 0ULL && data != (uint64_t)SIGSTOP) {
+      (void)vptrace_kill_tracee(vp, (int)data);
     }
     return 0;
   }
   if (op == VP_DETACH) {
     if (data > 64ULL) return -EIO;
-    pid_t tr = (pid_t)vp->tracee_rpid;
+    struct vptrace_entry snap = *vp;
     int was_ss = (vp->stopped_by_signal != 0u) ? 1 : 0;
     vp->active = 0;
     vptrace_set_proc_traced_flag(k, target_vpid, 0);
-    if (was_ss && tr > 1 && tr != getpid()) {
-      (void)kill(tr, SIGCONT);
-      if (data > 0ULL && data != (uint64_t)SIGSTOP) (void)kill(tr, (int)data);
+    if (was_ss) {
+      (void)vptrace_kill_tracee(&snap, SIGCONT);
+    }
+    if (data > 0ULL && data != (uint64_t)SIGSTOP) {
+      (void)vptrace_kill_tracee(&snap, (int)data);
     }
     return 0;
   }
@@ -1715,7 +1742,8 @@ static int vptrace_handle_wait(struct keeper_ctx *k, const struct ayana_keeper_r
     if (!vp->active || vp->tracer_vpid != caller_vpid) continue;
     if (pid_arg > 0 && vp->tracee_vpid != (uint32_t)pid_arg) continue;
     has_match = 1;
-    if (vp->state == VPTRACE_STATE_STOPPED && !vp->stop_delivered) {
+    int want_stop = ((req->flags & 1u) == 0u || (opts & 2u /* WSTOPPED */) != 0u) ? 1 : 0;
+    if (want_stop && vp->state == VPTRACE_STATE_STOPPED && !vp->stop_delivered) {
       uint32_t wstatus = ((vp->stop_event & 0xffu) << 16) |
                          ((vp->stop_sig & 0xffu) << 8) | 0x7fu;
       if ((opts & 0x01000000u /* WNOWAIT */) == 0u) {
@@ -1744,8 +1772,7 @@ static int vptrace_handle_event(struct keeper_ctx *k, const struct ayana_keeper_
     if (!vp) return -ENOSYS;
     uint32_t ev = (uint32_t)req->arg0;
     if (ev == VP_EVENT_SECCOMP && (vp->options & VP_O_TRACESECCOMP) == 0u) {
-      rep->val0 = 0ULL;
-      return 0;
+      return -ENOSYS;
     }
     vp->state = VPTRACE_STATE_STOPPED;
     vp->stop_sig = SIGTRAP;
