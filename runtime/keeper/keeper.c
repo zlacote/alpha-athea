@@ -1688,6 +1688,20 @@ static int is_caller_or_ancestor(pid_t target, pid_t caller) {
   return 0;
 }
 
+static const char *proc_state_label(char st) {
+  switch (st) {
+    case 'R': return "R (running)";
+    case 'S': return "S (sleeping)";
+    case 'D': return "D (disk sleep)";
+    case 'T': return "T (stopped)";
+    case 't': return "t (tracing stop)";
+    case 'Z': return "Z (zombie)";
+    case 'X': return "X (dead)";
+    case 'I': return "I (idle)";
+    default:  return "R (running)";
+  }
+}
+
 static char proc_read_state_char(pid_t pid) {
   char st = '\0';
   (void)proc_read_stat_info(pid, &st, NULL);
@@ -1991,6 +2005,20 @@ static int keeper_save_boundary_pids(struct keeper_ctx *k, const pid_t *pids,
   int lrc = keeper_load_boundary_entries(k, &merged, &merged_n);
   if (lrc < 0) return lrc;
 
+  /* Prune dead or recycled PIDs from previously saved .boundary_pids entries. */
+  if (merged && merged_n > 0u) {
+    uint32_t alive_n = 0u;
+    for (uint32_t j = 0u; j < merged_n; j++) {
+      char stc = '\0';
+      uint64_t cur_st = 0ULL;
+      if (proc_read_stat_info(merged[j].pid, &stc, &cur_st) &&
+          stc != 'Z' && stc != 'X' && cur_st == merged[j].starttime) {
+        merged[alive_n++] = merged[j];
+      }
+    }
+    merged_n = alive_n;
+  }
+
   uint32_t cap = merged_n + n + 8u;
   struct bnd_pid_entry *arr = (struct bnd_pid_entry *)realloc(merged, (size_t)cap * sizeof(*arr));
   if (!arr) { free(merged); return -ENOMEM; }
@@ -2045,17 +2073,23 @@ static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
   struct bnd_pid_entry *arr = NULL;
   uint32_t n = 0u;
   if (keeper_load_boundary_entries(k, &arr, &n) != 0) return;
-  keeper_clear_boundary_pids(k);
-  if (!arr || n == 0u) { free(arr); return; }
+  if (!arr || n == 0u) {
+    free(arr);
+    keeper_clear_boundary_pids(k);
+    return;
+  }
 
   uint32_t recovered = 0u;
+  uint32_t remain_n = 0u;
   pid_t self_pid = getpid();
   for (uint32_t i = 0u; i < n; i++) {
     pid_t pid_v = arr[i].pid;
     uint64_t saved_st = arr[i].starttime;
     if (pid_v <= 1 || pid_v == self_pid) continue;
+    char stc = '\0';
     uint64_t cur_st = 0ULL;
-    if (proc_read_stat_info(pid_v, NULL, &cur_st) && cur_st == saved_st) {
+    if (proc_read_stat_info(pid_v, &stc, &cur_st) &&
+        stc != 'Z' && stc != 'X' && cur_st == saved_st) {
       struct ayana_header_page rhdr;
       memset(&rhdr, 0, sizeof(rhdr));
       struct iovec rloc = { &rhdr, sizeof(rhdr) };
@@ -2068,10 +2102,15 @@ static void keeper_recover_boundary_pids(struct keeper_ctx *k) {
         struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, stop_state)), sizeof(zero) };
         if (process_vm_writev(pid_v, &wloc, 1, &wrem, 1, 0) == (ssize_t)sizeof(zero)) {
           recovered++;
+        } else {
+          arr[remain_n++] = arr[i];
         }
       }
     }
   }
+  /* Only clear or rewrite .boundary_pids AFTER the recovery loop finishes so a
+   * crash mid-recovery never loses unrecovered entries. */
+  (void)keeper_write_boundary_entries(k, arr, remain_n);
   free(arr);
   if (recovered > 0u) {
     k->recovered_boundary_pids += recovered;
@@ -3121,9 +3160,11 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
         }
       }
     }
+    char stc = (target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0';
+    const char *st_label = proc_state_label(stc);
     n = snprintf(vs->content, sizeof(vs->content),
                  "Name:\t%s\n"
-                 "State:\tR (running)\n"
+                 "State:\t%s\n"
                  "Tgid:\t%u\n"
                  "Pid:\t%u\n"
                  "PPid:\t%u\n"
@@ -3137,7 +3178,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
                  "NoNewPrivs:\t0\n"
                  "Seccomp:\t0\n"
                  "Seccomp_filters:\t0\n",
-                 comm, want_vpid, want_vpid, ppid,
+                 comm, st_label, want_vpid, want_vpid, ppid,
                  uid, uid, uid, uid, gid, gid, gid, gid,
                  want_vpid, want_vpid, pgid, sid);
   } else if (strstr(vs->path, "/limits") != NULL) {
@@ -3195,9 +3236,11 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
         }
       }
     }
+    char stc = (target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0';
+    if (stc == '\0') stc = 'R';
     n = snprintf(vs->content, sizeof(vs->content),
-                 "%u (%s) R %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                 want_vpid, comm, ppid, pgid, sid);
+                 "%u (%s) %c %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                 want_vpid, comm, stc, ppid, pgid, sid);
   } else if (strstr(vs->path, "/cmdline") != NULL) {
     n = snprintf(vs->content, sizeof(vs->content), "ayana-proc");
     if (n >= 0 && (size_t)n + 1u < sizeof(vs->content)) n++;

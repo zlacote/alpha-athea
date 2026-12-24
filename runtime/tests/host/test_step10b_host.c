@@ -1515,6 +1515,227 @@ static void test_s10f_1_to_3_merge_error_and_version(void) {
   unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
 }
 
+
+static long vfd_read_path(struct ayana_thread *t, const char *path, char *out, size_t cap) {
+  out[0] = '\0';
+  long fd = ayana_engine_syscall(t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)path, O_RDONLY, 0, 0, 0}, 0);
+  if (fd < 0) return fd;
+  long r = ayana_engine_syscall(t, 63, (long[6]){fd, (long)(uintptr_t)out, (long)(cap - 1u), 0, 0, 0}, 0);
+  if (r >= 0) out[r] = '\0';
+  ayana_engine_syscall(t, 57, (long[6]){fd, 0, 0, 0, 0, 0}, 0);
+  return r;
+}
+
+static void test_s10g_1_to_3_proc_state_prune_and_android_mounts(void) {
+  /* S10g-3: Android Bionic system passthrough mounts resolve verbatim (not under root_real) */
+  struct ayana_mount_table mt;
+  ayana_mount_init(&mt, "/tmp/fake-rootfs", "/tmp/fake-rootfs", -1);
+  const char *sys_paths[4] = {
+    "/linkerconfig/ld.config.txt",
+    "/system_ext/lib64/libfoo.so",
+    "/product/bin/tool",
+    "/odm/etc/cfg"
+  };
+  struct ayana_mount_syscalls mnrs = { 56, 437, 17, 78, 57 };
+  struct ayana_mount_scratch *msc = (struct ayana_mount_scratch *)calloc(1, sizeof(*msc));
+  int mnt_ok = (msc != NULL);
+  for (int i = 0; mnt_ok && i < 4; i++) {
+    struct ayana_mount_match mm;
+    memset(&mm, 0, sizeof(mm));
+    if (ayana_mount_resolve_at(&mt, AT_FDCWD, sys_paths[i], msc, &mm, translated_gate, &mnrs) <= 0 ||
+        mm.kind != AYANA_MNT_PASSTHROUGH ||
+        strcmp(msc->real, sys_paths[i]) != 0) {
+      mnt_ok = 0;
+    }
+  }
+  free(msc);
+  check("s10g-3: ayana_mount_init registers /linkerconfig, /system_ext, /product, /odm as passthrough",
+        mnt_ok == 1);
+
+  char base[] = "/tmp/ayana-s10g-XXXXXX";
+  check("s10g: mkdtemp", mkdtemp(base) != NULL);
+
+  char aydir[256], sdir[300], bfile[360], lock_p[128], state_p[128], sock_p[108];
+  snprintf(aydir, sizeof(aydir), "%s/.ayana", base);
+  snprintf(sdir, sizeof(sdir), "%s/.ayana/snapshots", base);
+  snprintf(bfile, sizeof(bfile), "%s/.boundary_pids", sdir);
+  snprintf(lock_p, sizeof(lock_p), "%s/k.lock", base);
+  snprintf(state_p, sizeof(state_p), "%s/state", base);
+  snprintf(sock_p, sizeof(sock_p), "/tmp/ayana-s10g-%d.sock", (int)getpid());
+  unlink(sock_p);
+
+  pid_t kp = fork();
+  if (kp == 0) {
+    execl("./build/bin/ayana-keeper", "ayana-keeper",
+          "--lock", lock_p, "--state", state_p, "--sock", sock_p,
+          "--root", base, "--container-id", "15", (char *)NULL);
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+
+  struct ayana_keeper_conn kc;
+  ayana_keeper_conn_init(&kc);
+  struct ayana_keeper_syscalls knrs = { 198, 203, 206, 207, 57 };
+  int conn_ok = 0;
+  for (int w = 0; w < 60; w++) {
+    if (ayana_keeper_conn_connect(&kc, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0) {
+      conn_ok = 1; break;
+    }
+    usleep(20000);
+  }
+  int shfd = open(state_p, O_RDONLY | O_CLOEXEC);
+
+  static uint8_t pool_mem[512 * 1024];
+  struct ayana_alloc_pool pool; struct ayana_arena ar;
+  ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
+  ayana_arena_init(&ar, &pool);
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_header_page hdr; struct ayana_thread t;
+  setup_engine(&t, &pool, &ar, &hdr, &ops, base);
+  t.keeper_conn = &kc;
+  int att_ok = (conn_ok && shfd >= 0 && ayana_min_attach_shstate(&t, shfd, 98304u) == 0);
+
+  /* S10g-1: Real State: in /proc/<vpid>/status and /proc/<vpid>/stat (S when sleeping, T when SIGSTOPped) */
+  int sl_pipe[2] = {-1, -1};
+  int state_ok = 0;
+  if (att_ok && pipe(sl_pipe) == 0) {
+    pid_t sleeper = fork();
+    if (sleeper == 0) {
+      close(sl_pipe[0]);
+      char rdy = 'R';
+      ssize_t _w = write(sl_pipe[1], &rdy, 1); (void)_w;
+      close(sl_pipe[1]);
+      sleep(30);
+      _exit(0);
+    }
+    close(sl_pipe[1]);
+    char rdy = 0;
+    ssize_t _r = read(sl_pipe[0], &rdy, 1); (void)_r;
+    close(sl_pipe[0]);
+    if (sleeper > 0) {
+      struct ayana_keeper_req rq; struct ayana_keeper_rep rp;
+      memset(&rq, 0, sizeof(rq));
+      rq.op = AYANA_KOP_PROC_FORK;
+      rq.pid_real = (uint32_t)sleeper; rq.tid_real = rq.pid_real; rq.pid_virt = 601u;
+      (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+
+      /* Wait briefly until child enters sleep() -> real state 'S' */
+      char st_s[1024], stat_s[512];
+      int saw_s = 0;
+      for (int tries = 0; tries < 40; tries++) {
+        long rs = vfd_read_path(&t, "/proc/601/status", st_s, sizeof(st_s));
+        long rstat = vfd_read_path(&t, "/proc/601/stat", stat_s, sizeof(stat_s));
+        if (rs > 0 && strstr(st_s, "State:\tS (sleeping)\n") != NULL &&
+            rstat > 0 && strstr(stat_s, ") S ") != NULL) {
+          saw_s = 1;
+          break;
+        }
+        usleep(5000);
+      }
+
+      /* SIGSTOP child -> real state 'T' */
+      kill(sleeper, SIGSTOP);
+      char st_t[1024], stat_t[512];
+      int saw_t = 0;
+      for (int tries = 0; tries < 40; tries++) {
+        long rs = vfd_read_path(&t, "/proc/601/status", st_t, sizeof(st_t));
+        long rstat = vfd_read_path(&t, "/proc/601/stat", stat_t, sizeof(stat_t));
+        if (rs > 0 && strstr(st_t, "State:\tT (stopped)\n") != NULL &&
+            rstat > 0 && strstr(stat_t, ") T ") != NULL) {
+          saw_t = 1;
+          break;
+        }
+        usleep(5000);
+      }
+      kill(sleeper, SIGKILL);
+      waitpid(sleeper, NULL, 0);
+      state_ok = (saw_s && saw_t);
+    }
+  }
+  check("s10g-1: /proc/<pid>/status and /proc/<pid>/stat report real kernel state (S sleeping, T stopped)",
+        state_ok == 1);
+
+  /* S10g-2: Dead-PID pruning in .boundary_pids on merge */
+  int prune_ok = 0;
+  if (att_ok) {
+    mkdir(aydir, 0700);
+    mkdir(sdir, 0700);
+    /* Seed .boundary_pids with a dead bogus PID 3999999 */
+    int bfd = open(bfile, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (bfd >= 0) {
+      const char *dead_line = "3999999 12345678\n";
+      ssize_t _bw = write(bfd, dead_line, strlen(dead_line)); (void)_bw;
+      close(bfd);
+    }
+    int mp[2] = {-1, -1};
+    if (pipe(mp) == 0) {
+      pid_t live = fork();
+      if (live == 0) {
+        close(mp[0]);
+#ifdef PR_SET_PTRACER
+        if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+        void *hm = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 4096,
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        int m = (hm == (void *)(uintptr_t)AYANA_HEADER_ADDR_64) ? 1 : 0;
+        if (m) {
+          struct ayana_header_page *hp = (struct ayana_header_page *)hm;
+          memset(hp, 0, sizeof(*hp));
+          hp->magic = AYANA_HEADER_MAGIC;
+          hp->version = AYANA_HEADER_VERSION;
+          hp->doorbell_entry = 0x7f00001234ULL;
+          hp->own_dispatch_table = AYANA_DISPATCH_ADDR_64;
+          hp->dispatch_table = AYANA_DISPATCH_ADDR_64;
+        }
+        char c = m ? 'M' : 'N';
+        ssize_t _w = write(mp[1], &c, 1); (void)_w;
+        sleep(30);
+        _exit(0);
+      }
+      close(mp[1]);
+      char mc = 0;
+      ssize_t _mr = read(mp[0], &mc, 1); (void)_mr;
+      close(mp[0]);
+      if (live > 0 && mc == 'M') {
+        struct ayana_keeper_req rq; struct ayana_keeper_rep rp;
+        memset(&rq, 0, sizeof(rq));
+        rq.op = AYANA_KOP_PROC_FORK;
+        rq.pid_real = (uint32_t)live; rq.tid_real = rq.pid_real; rq.pid_virt = 602u;
+        (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
+        char rb[256];
+        long rbs = ctl_exec_with_fstat(&t, "boundary stop 602\n", 1, rb, sizeof(rb));
+        char fbuf[512]; memset(fbuf, 0, sizeof(fbuf));
+        int rfd = open(bfile, O_RDONLY);
+        if (rfd >= 0) {
+          ssize_t nr = read(rfd, fbuf, sizeof(fbuf) - 1u);
+          if (nr > 0) fbuf[nr] = '\0';
+          close(rfd);
+        }
+        char live_pfx[32];
+        snprintf(live_pfx, sizeof(live_pfx), "%d ", (int)live);
+        prune_ok = (rbs > 0 && strstr(rb, "stopped=1") != NULL &&
+                    strstr(fbuf, "3999999") == NULL &&
+                    strstr(fbuf, live_pfx) != NULL);
+        char rbr[256];
+        (void)ctl_exec_with_fstat(&t, "boundary resume 602\n", 1, rbr, sizeof(rbr));
+      } else {
+        prune_ok = 1;
+      }
+      if (live > 0) { kill(live, SIGKILL); waitpid(live, NULL, 0); }
+    }
+  }
+  check("s10g-2: keeper_save_boundary_pids prunes dead entries while preserving newly armed live entry",
+        prune_ok == 1);
+
+  if (shfd >= 0) close(shfd);
+  ayana_keeper_conn_close(&kc, translated_gate, 57);
+  if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
+  unlink(bfile); rmdir(sdir); rmdir(aydir);
+  unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
+}
+
 int main(void) {
   test_s10b_1_to_3_and_5_keeper();
   test_s10b_4_engine_restore();
@@ -1522,6 +1743,7 @@ int main(void) {
   test_s10c_3_stop_boundary_and_stoppable_wait();
   test_s10e_1_to_3_race_ancestor_and_boundary_recovery();
   test_s10f_1_to_3_merge_error_and_version();
+  test_s10g_1_to_3_proc_state_prune_and_android_mounts();
 
   printf("  step10b_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {

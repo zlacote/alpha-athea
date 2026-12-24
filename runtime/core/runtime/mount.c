@@ -115,6 +115,10 @@ void ayana_mount_init(struct ayana_mount_table *mt,
   ayana_mount_add(mt, "/system", "/system", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/apex", "/apex", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/vendor", "/vendor", AYANA_MNT_PASSTHROUGH, 0u, -1);
+  ayana_mount_add(mt, "/linkerconfig", "/linkerconfig", AYANA_MNT_PASSTHROUGH, 0u, -1);
+  ayana_mount_add(mt, "/system_ext", "/system_ext", AYANA_MNT_PASSTHROUGH, 0u, -1);
+  ayana_mount_add(mt, "/product", "/product", AYANA_MNT_PASSTHROUGH, 0u, -1);
+  ayana_mount_add(mt, "/odm", "/odm", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/storage", "/storage", AYANA_MNT_PASSTHROUGH,
                   AYANA_MNT_F_TRIPWIRE | AYANA_MNT_F_SHARED_STORAGE, -1);
   ayana_mount_add(mt, "/sdcard", "/sdcard", AYANA_MNT_PASSTHROUGH,

@@ -55,6 +55,7 @@ internal class RootfsInstaller(private val context: Context) {
         syncBashrc()
         syncAptSpaceHook()
         syncAyanaCtl()
+        syncAndroidBridge()
     }
 
     fun writeResolvConf(nameserverIp: String) {
@@ -131,6 +132,63 @@ internal class RootfsInstaller(private val context: Context) {
             ).toByteArray(StandardCharsets.UTF_8)
         val ctlFile = File(rootfsDir, "usr/local/bin/ayanactl")
         writeBytesIfChanged(ctlFile, script, 0x1ed) // 0755
+    }
+
+
+    /**
+     * Installs /usr/local/bin/android to run Android system binaries
+     * (/system/bin, /vendor/bin, /product/bin, /system_ext/bin) with clean
+     * Android environment variables without polluting Debian's PATH.
+     */
+    private fun syncAndroidBridge() {
+        val script = (
+            "#!/bin/sh\n" +
+                "set -eu\n" +
+                "ANDROID_PATH=\"/system/bin:/system/xbin:/vendor/bin:/product/bin:/system_ext/bin\"\n" +
+                "if [ \$# -eq 0 ] || [ \"\$1\" = \"-h\" ] || [ \"\$1\" = \"--help\" ]; then\n" +
+                "  printf 'Usage: android <command> [args...]\\n'\n" +
+                "  printf '       android --list\\n'\n" +
+                "  printf 'Run an Android system command with clean Android PATH and linker env.\\n'\n" +
+                "  exit 0\n" +
+                "fi\n" +
+                "if [ \"\$1\" = \"--list\" ] && [ \$# -eq 1 ]; then\n" +
+                "  for d in /system/bin /system/xbin /vendor/bin /product/bin /system_ext/bin; do\n" +
+                "    [ -d \"\$d\" ] || continue\n" +
+                "    for f in \"\$d\"/*; do\n" +
+                "      [ -x \"\$f\" ] && [ ! -d \"\$f\" ] && printf '%s\\n' \"\${f##*/}\"\n" +
+                "    done\n" +
+                "  done | sort -u\n" +
+                "  exit 0\n" +
+                "fi\n" +
+                "cmd=\"\$1\"\n" +
+                "shift\n" +
+                "target=\"\"\n" +
+                "case \"\$cmd\" in\n" +
+                "  */*)\n" +
+                "    if [ -x \"\$cmd\" ] && [ ! -d \"\$cmd\" ]; then\n" +
+                "      target=\"\$cmd\"\n" +
+                "    fi\n" +
+                "    ;;\n" +
+                "  *)\n" +
+                "    for d in /system/bin /system/xbin /vendor/bin /product/bin /system_ext/bin; do\n" +
+                "      if [ -x \"\$d/\$cmd\" ] && [ ! -d \"\$d/\$cmd\" ]; then\n" +
+                "        target=\"\$d/\$cmd\"\n" +
+                "        break\n" +
+                "      fi\n" +
+                "    done\n" +
+                "    ;;\n" +
+                "esac\n" +
+                "if [ -z \"\$target\" ]; then\n" +
+                "  printf 'android: %s: not found in %s\\n' \"\$cmd\" \"\$ANDROID_PATH\" >&2\n" +
+                "  exit 127\n" +
+                "fi\n" +
+                "unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT\n" +
+                "export ANDROID_ROOT=\"/system\" ANDROID_DATA=\"/data\" ANDROID_STORAGE=\"/storage\"\n" +
+                "export PATH=\"\$ANDROID_PATH\"\n" +
+                "exec \"\$target\" \"\$@\"\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        val bridgeFile = File(rootfsDir, "usr/local/bin/android")
+        writeBytesIfChanged(bridgeFile, script, 0x1ed) // 0755
     }
 
     private fun syncAptSpaceHook() {
