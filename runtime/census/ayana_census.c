@@ -40,6 +40,9 @@ int main(void) {
       }
       pid_t p = fork();
       if (p == 0) {
+        close(0);
+        close(1);
+        close(2);
         alarm(1);
         (void)syscall(nr, 0L, 0L, 0L, 0L, 0L, 0L);
         syscall(__NR_exit_group, 0L);

@@ -37,7 +37,8 @@ struct ayana_keeper_cfg {
   uint16_t    dns_udp_port;
   uint16_t    dns_tcp_port;
   const char *root_path;
-  uint32_t    max_procs; /* 0 = default AYANA_KEEPER_HARD_MAX_PROCS */
+  uint32_t    max_procs;
+  int         test_hooks; /* 0 = default AYANA_KEEPER_HARD_MAX_PROCS */
 };
 
 int ayana_keeper_run(const struct ayana_keeper_cfg *cfg);

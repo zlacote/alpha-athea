@@ -1168,7 +1168,8 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
    * site_pc, mark it permanently unpatchable, emit a 5-insn retry tail in the
    * stub block that restores guest x16/x17/x30 + sp (+160 B) and executes direct
    * `b <site_pc>`, and bounce to that tail via ret x17 -> ZERO registers lost. */
-  if (!ayana_patch_can_patch_nr(nr)) {
+  if (!ayana_patch_can_patch_nr(nr) ||
+      (t->header && __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) != 0ULL)) {
     uint64_t retry_pc = rt_stub_unpatch_and_make_retry(t, stub_ret_pc);
     if (retry_pc != 0ULL) {
       slot->saved_ret_pc = retry_pc;
@@ -1396,9 +1397,23 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   }
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 
-  /* Step 8b: live learned patching of eligible `svc #0` sites (4.8). */
-  if (ran_syscall) {
-    rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
+  /* Step 11b: while a virtual debugger is attached (header->debug_active != 0),
+   * restore patched code sites to original `svc #0` and pause site learning. */
+  {
+    static uint32_t g_debug_unpatched = 0u;
+    uint64_t dbg = t->header ? __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) : 0ULL;
+    if (dbg != 0ULL) {
+      if (__atomic_exchange_n(&g_debug_unpatched, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        (void)rt_patch_restore_range(0ULL, ~0ULL);
+      }
+    } else {
+      if (__atomic_load_n(&g_debug_unpatched, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&g_debug_unpatched, 0u, __ATOMIC_RELEASE);
+      }
+      if (ran_syscall) {
+        rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
+      }
+    }
   }
 
   if (t->header &&
@@ -1827,7 +1842,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
   t->tid_virt = (t->pid_virt == 1u) ? 1u : t->tid_real;
   if (t->pid_virt == 1u) {
-    ayana_pid_enable_subreaper(ayana_gate, NR_PRCTL);
+    (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
+  ayana_pid_enable_subreaper(ayana_gate, NR_PRCTL);
   }
 
   ayana_memset(&g_init_scfg, 0, sizeof(g_init_scfg));

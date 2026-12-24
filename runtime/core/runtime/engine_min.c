@@ -3571,31 +3571,36 @@ long handle_process_vm_rw(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   uint64_t riov_ptr = (uint64_t)args[3];
   if (vpid <= 0) return -E_SRCH;
 
+  struct ayana_user_iovec stack_iov[8];
   struct ayana_arena *ar = thread_arena(t, ctx);
+  struct ayana_user_iovec *heap_iov = NULL;
   struct ayana_user_iovec *riov_copy = NULL;
   size_t riov_bytes = 0u;
   long gate_riov = args[3];
 
-  if (riovcnt > 0ULL) {
+  if (t->window_size != 0ULL && riovcnt > 0ULL) {
     if (riovcnt > 1024ULL) return -E_INVAL;
     if (riov_ptr == 0ULL) return -E_FAULT;
-    if (!ar) return -E_NOMEM;
     riov_bytes = (size_t)riovcnt * sizeof(*riov_copy);
-    riov_copy = (struct ayana_user_iovec *)ayana_arena_alloc(ar, riov_bytes);
-    if (!riov_copy) return -E_NOMEM;
+    if (riovcnt <= 8ULL) {
+      riov_copy = stack_iov;
+    } else {
+      if (!ar) return -E_NOMEM;
+      heap_iov = (struct ayana_user_iovec *)ayana_arena_alloc(ar, riov_bytes);
+      if (!heap_iov) return -E_NOMEM;
+      riov_copy = heap_iov;
+    }
     long cr = t->ops->copy_from_user(riov_copy, (const void *)(uintptr_t)riov_ptr, (uint64_t)riov_bytes);
     if (cr < 0) {
-      ayana_arena_free(ar, riov_copy, riov_bytes);
+      if (heap_iov) ayana_arena_free(ar, heap_iov, riov_bytes);
       return cr;
     }
-    if (t->window_size != 0ULL) {
-      for (uint64_t i = 0ULL; i < riovcnt; i++) {
-        if (riov_copy[i].iov_len > 0ULL &&
-            ayana_overlaps_window(riov_copy[i].iov_base, riov_copy[i].iov_len,
-                                  t->window_base, t->window_size)) {
-          ayana_arena_free(ar, riov_copy, riov_bytes);
-          return -E_FAULT;
-        }
+    for (uint64_t i = 0ULL; i < riovcnt; i++) {
+      if (riov_copy[i].iov_len > 0ULL &&
+          ayana_overlaps_window(riov_copy[i].iov_base, riov_copy[i].iov_len,
+                                t->window_base, t->window_size)) {
+        if (heap_iov) ayana_arena_free(ar, heap_iov, riov_bytes);
+        return -E_FAULT;
       }
     }
     gate_riov = (long)(uintptr_t)riov_copy;
@@ -3604,11 +3609,11 @@ long handle_process_vm_rw(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   uint32_t rpid = ctx ? ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)vpid)
                       : ((uint32_t)vpid == t->pid_virt ? t->pid_real : 0u);
   if (rpid == 0u) {
-    if (riov_copy) ayana_arena_free(ar, riov_copy, riov_bytes);
+    if (heap_iov) ayana_arena_free(ar, heap_iov, riov_bytes);
     return -E_SRCH;
   }
   long r = t->ops->gate(nr, (long)rpid, args[1], args[2], gate_riov, args[4], args[5]);
-  if (riov_copy) ayana_arena_free(ar, riov_copy, riov_bytes);
+  if (heap_iov) ayana_arena_free(ar, heap_iov, riov_bytes);
   return r;
 }
 
@@ -3913,7 +3918,7 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
           }
           return 0;
         }
-        if (vr == -E_CHILD) break;
+        if (vr < 0 && vr != -E_INTR && vr != -E_AGAIN) break;
         struct ayana_timespec ts;
         ts.tv_sec = 0;
         ts.tv_nsec = delay_ns;
@@ -3984,7 +3989,7 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
           }
           return vr;
         }
-        if (vr == -E_CHILD) break;
+        if (vr < 0 && vr != -E_INTR && vr != -E_AGAIN) break;
         struct ayana_timespec ts;
         ts.tv_sec = 0;
         ts.tv_nsec = 2000000LL; /* 2 ms */

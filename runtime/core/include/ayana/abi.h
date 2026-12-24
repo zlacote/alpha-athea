@@ -121,6 +121,7 @@ struct ayana_header_page {
   uint64_t parked_threads;     /* offset 0x90: atomic count of parked threads (runtime) */
   uint64_t pageout_req;        /* offset 0x98: single-writer keeper pageout seq */
   uint64_t pageout_ack;        /* offset 0xa0: single-writer runtime pageout ack */
+  uint64_t debug_active;       /* offset 0xa8: single-writer keeper debugger flag (0/1) */
 };
 
 /* Frequently-changing per-process state readable from outside via
@@ -167,6 +168,7 @@ _Static_assert(offsetof(struct ayana_header_page, stop_state) == 0x88, "stop_sta
 _Static_assert(offsetof(struct ayana_header_page, parked_threads) == 0x90, "parked_threads offset");
 _Static_assert(offsetof(struct ayana_header_page, pageout_req) == 0x98, "pageout_req offset");
 _Static_assert(offsetof(struct ayana_header_page, pageout_ack) == 0xa0, "pageout_ack offset");
+_Static_assert(offsetof(struct ayana_header_page, debug_active) == 0xa8, "debug_active offset");
 #endif
 
 /* Linux audit architecture constants (fixed values across headers). */

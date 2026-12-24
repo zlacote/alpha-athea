@@ -203,7 +203,7 @@ static void run_step11a_suite(void) {
   if (kp == 0) {
     execl("./build/bin/ayana-keeper", "ayana-keeper",
           "--lock", lock_p, "--state", state_p, "--sock", sock_p,
-          "--root", base, "--container-id", "110", (char *)NULL);
+          "--root", base, "--container-id", "110", "--test-hooks", (char *)NULL);
     _exit(127);
   }
 #ifdef PR_SET_PTRACER
@@ -263,7 +263,9 @@ static void run_step11a_suite(void) {
   setup_engine(&t_tracer, &pool1, &ar1, &h1, &ops, base, self_rpid, 100u, 0u, AYANA_CAP_FULL_MASK);
   setup_engine(&t_other,  &pool2, &ar2, &h2, &ops, base, 3999101u,  101u, 1000u, 0ULL);
   setup_engine(&t_tracee, &pool3, &ar3, &h3, &ops, base, (uint32_t)(child > 0 ? child : 3999200), 200u, 0u, 0ULL);
-  setup_engine(&t_tr2,    &pool4, &ar4, &h4, &ops, base, 3999201u,  201u, 0u, 0ULL);
+  pid_t child201 = fork();
+  if (child201 == 0) { sleep(30); _exit(0); }
+  setup_engine(&t_tr2,    &pool4, &ar4, &h4, &ops, base, (uint32_t)(child201 > 0 ? child201 : 3999201), 201u, 0u, 0ULL);
   t_tracer.keeper_conn = &kc;
   t_other.keeper_conn = &kc_other;
   t_tracee.keeper_conn = &kc_tracee;
@@ -278,7 +280,7 @@ static void run_step11a_suite(void) {
                register_proc(&kc, self_rpid, 100u, 1u, 0u) &&
                register_proc(&kc, 3999101u, 101u, 1u, 1000u) &&
                register_proc(&kc, (uint32_t)child, 200u, 100u, 0u) &&
-               register_proc(&kc, 3999201u, 201u, 100u, 0u);
+               register_proc(&kc, (uint32_t)(child201 > 0 ? child201 : 3999201), 201u, 100u, 0u);
 
   /* S11a-1 */
   long r_self  = reg_ok ? ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 100, 0, 0, 0, 0}, 0) : 0;
@@ -433,16 +435,15 @@ static void run_step11a_suite(void) {
         int32_t si_nh_pid = -1;
         memcpy(&si_nh_pid, si_nh + 16u, 4u);
 
-        /* SINGLESTEP & SYSCALL -> -EOPNOTSUPP, LISTEN on non-seized -> -EIO, tracee stays State: t! */
-        long r_ss = ayana_engine_syscall(&t_tracer, 117, (long[6]){9 /* SINGLESTEP */, 250, 0, 0, 0, 0}, 0);
-        long r_sc = ayana_engine_syscall(&t_tracer, 117, (long[6]){24 /* SYSCALL */, 250, 0, 0, 0, 0}, 0);
+        /* LISTEN on non-seized -> -EIO, tracee stays State: t! */
         long r_ln_ns = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4208 /* LISTEN */, 250, 0, 0, 0, 0}, 0);
         char st_t1[1024];
         long rs_t1 = vfd_read_path(&t_tracer, "/proc/250/status", st_t1, sizeof(st_t1));
         long r_det_g1 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 250, 0, 0, 0, 0}, 0);
 
-        /* Re-attach with PTRACE_SEIZE, test blocking waitid(WSTOPPED) woken by delayed INTERRUPT, then LISTEN keeps State: t! */
+        /* Re-attach with PTRACE_SEIZE (tracee is RUNNING): PTRACE_CONT on running tracee MUST return -ESRCH! */
         long r_sz_g = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206 /* SEIZE */, 250, 0, 0, 0, 0}, 0);
+        long r_cont_run = ayana_engine_syscall(&t_tracer, 117, (long[6]){7 /* CONT */, 250, 0, 0, 0, 0}, 0);
         struct ayana_keeper_conn kc_intr;
         ayana_keeper_conn_init(&kc_intr);
         int ki_ok = (ayana_keeper_conn_connect(&kc_intr, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
@@ -472,7 +473,7 @@ static void run_step11a_suite(void) {
 
         s6_ok = (ga == 0 && gw1 == 0 && si1_code == 4 && si1_pid == 250 &&
                  gw_nh == 0 && si_nh_pid == 0 &&
-                 r_ss == -EOPNOTSUPP && r_sc == -EOPNOTSUPP && r_ln_ns == -EIO &&
+                 r_ln_ns == -EIO && r_cont_run == -ESRCH &&
                  rs_t1 > 0 && strstr(st_t1, "State:\tt (tracing stop)\n") != NULL &&
                  r_det_g1 == 0 && r_sz_g == 0 && gw_blk == 0 && si_blk_pid == 250 &&
                  r_ln_ok == 0 && rs_t2 > 0 && strstr(st_t2, "State:\tt (tracing stop)\n") != NULL &&
@@ -480,7 +481,7 @@ static void run_step11a_suite(void) {
       }
     }
   }
-  check("s11a-6: detached grandchild waitid(WNOHANG|WSTOPPED)->0+si_pid=0 & blocking waitid; SINGLESTEP/SYSCALL->-EOPNOTSUPP & LISTEN keep State: t",
+  check("s11a-6: detached grandchild waitid(WNOHANG|WSTOPPED)->0+si_pid=0 & blocking waitid; CONT-on-running->-ESRCH & LISTEN keep State: t",
         s6_ok == 1);
 
   /* S11a-7: PTRACE_CONT(SIGUSR1) delivers signal even on non-SIGSTOP virtual stop +
@@ -554,8 +555,70 @@ static void run_step11a_suite(void) {
       close(sp7[0]);
     }
   }
-  check("s11a-7: PTRACE_CONT(SIGUSR1) delivers signal after non-SIGSTOP event stop and process_vm_readv works via copied iovec",
+  check("s11a-7: PTRACE_CONT(SIGUSR1) delivers signal to live child after virtual event stop and process_vm_readv works via stack-copied iovec",
         s7_ok == 1);
+
+  /* S11a-8: PID-reuse protection (skewed starttime -> PEEKDATA, CONT(SIGUSR1), GETREGSET all
+   * return -ESRCH and child never receives SIGUSR1) + fail-closed ATTACH on nonexistent rpid -> -ESRCH! */
+  int s8_ok = 0;
+  {
+    register_proc(&kc, 3999280u, 280u, 100u, 0u);
+    long r_att_dead = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 280, 0, 0, 0, 0}, 0);
+
+    int sp8[2] = {-1, -1}, gp8[2] = {-1, -1};
+    if (pipe(sp8) == 0 && pipe(gp8) == 0) {
+      pid_t c8 = fork();
+      if (c8 == 0) {
+        close(sp8[0]); close(gp8[1]);
+#ifdef PR_SET_PTRACER
+        if (kp > 0) (void)prctl(PR_SET_PTRACER, (unsigned long)kp, 0, 0, 0);
+#endif
+        g_usr1_got = 0;
+        signal(SIGUSR1, on_usr1_test);
+        static volatile uint64_t word8 = 0x123456789abcdef0ULL;
+        uint64_t a8 = (uint64_t)(uintptr_t)&word8;
+        ssize_t _w = write(sp8[1], &a8, sizeof(a8)); (void)_w;
+        char go8 = 0;
+        ssize_t _r = read(gp8[0], &go8, 1); (void)_r;
+        uint8_t got8 = (uint8_t)(g_usr1_got ? 1 : 0);
+        ssize_t _w2 = write(sp8[1], &got8, 1); (void)_w2;
+        _exit(0);
+      }
+      close(sp8[1]); close(gp8[0]);
+      uint64_t addr8 = 0ULL;
+      ssize_t _r8 = read(sp8[0], &addr8, sizeof(addr8)); (void)_r8;
+      if (c8 > 0 && addr8 != 0ULL) {
+        register_proc(&kc, (uint32_t)c8, 281u, 100u, 0u);
+        long a8 = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 281, 0, 0, 0, 0}, 0);
+        int ws8 = 0;
+        (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){281, (long)(uintptr_t)&ws8, 0, 0, 0, 0}, 0);
+        long sk8 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x7f01L /* VP_TEST_SKEW_STARTTIME */, 281, 0, 0, 0, 0}, 0);
+        uint64_t pk8 = 0ULL;
+        long r_pk_skew = ayana_engine_syscall(&t_tracer, 117, (long[6]){2, 281, (long)addr8, (long)(uintptr_t)&pk8, 0, 0}, 0);
+        long r_ct_skew = ayana_engine_syscall(&t_tracer, 117, (long[6]){7, 281, 0, SIGUSR1, 0, 0}, 0);
+        uint8_t regbuf8[64];
+        struct { uint64_t base; uint64_t len; } riov8 = { (uint64_t)(uintptr_t)regbuf8, sizeof(regbuf8) };
+        long r_gr_skew = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4204, 281, 1, (long)(uintptr_t)&riov8, 0, 0}, 0);
+        long r_det8 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 281, 0, 0, 0, 0}, 0);
+        uint8_t got_sig8 = 1u;
+        if (r_det8 == 0) {
+          char gch = 'G';
+          ssize_t _gw8 = write(gp8[1], &gch, 1); (void)_gw8;
+          ssize_t _rg8 = read(sp8[0], &got_sig8, 1); (void)_rg8;
+        } else {
+          (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){8 /* KILL */, 281, 0, 0, 0, 0}, 0);
+          kill(c8, SIGKILL);
+        }
+        waitpid(c8, NULL, 0);
+        s8_ok = (r_att_dead == -ESRCH && a8 == 0 && sk8 == 0 &&
+                 r_pk_skew == -ESRCH && r_ct_skew == -ESRCH && r_gr_skew == -ESRCH &&
+                 r_det8 == 0 && got_sig8 == 0u);
+      }
+      close(sp8[0]); close(gp8[1]);
+    }
+  }
+  check("s11a-8: PID-reuse starttime mismatch rejects PEEKDATA/CONT(SIGUSR1)/GETREGSET with -ESRCH (no stray signal) and fail-closed ATTACH rejects dead rpid",
+        s8_ok == 1);
 
   /* S11a-5: Tracer death cleanup */
   pid_t c_norm = fork();
@@ -607,6 +670,7 @@ static void run_step11a_suite(void) {
   ayana_keeper_conn_close(&kc_tracee, translated_gate, 57);
   ayana_keeper_conn_close(&kc_other, translated_gate, 57);
   ayana_keeper_conn_close(&kc, translated_gate, 57);
+  if (child201 > 0) { kill(child201, SIGKILL); waitpid(child201, NULL, 0); }
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
   unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);
 }
