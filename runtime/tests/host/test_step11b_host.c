@@ -73,8 +73,26 @@ static int mock_patch_write_cb(uint64_t page_addr, uint64_t page_size,
   return 0;
 }
 
+static const char *g_last_check = "the start";
+
+/* run.sh ends a hanging suite with SIGTERM: say where it stands. */
+static void on_timeout(int sig) {
+  char cmd[512];
+  (void)sig;
+  fprintf(stderr, "  timed out after: %s\n", g_last_check);
+  snprintf(cmd, sizeof(cmd),
+           "ps -eLo pid,ppid,lwp,stat,wchan:32,args | grep -E 'PID|[s]tep11b|[a]yana-' >&2; "
+           "grep -HE '^(TracerPid|SigPnd|ShdPnd|SigBlk)' /proc/[0-9]*/status 2>/dev/null | "
+           "grep -E '^/proc/(%d|%d|%d|%d|%d|%d)/' >&2",
+           (int)getpid(), (int)getpid() + 1, (int)getpid() + 2, (int)getpid() + 3, (int)getpid() + 4,
+           (int)getpid() + 5);
+  if (system(cmd) != 0) fprintf(stderr, "  no process list\n");
+  _exit(1);
+}
+
 static void check(const char *name, int cond) {
   g_checks++;
+  g_last_check = name;
   if (!cond) {
     g_failures++;
     fprintf(stderr, "  FAIL %s\n", name);
@@ -818,6 +836,7 @@ static void run_step11b_suite(void) {
 }
 
 int main(void) {
+  signal(SIGTERM, on_timeout);
   run_step11b_suite();
   printf("  step11b_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {
