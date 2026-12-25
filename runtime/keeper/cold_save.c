@@ -1407,7 +1407,7 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
   r->umask = si.umask;
   for (int i = 0; i < (int)AYANA_COLD_NLIMITS; i++) {
     struct rlimit rl;
-    if (prlimit((pid_t)pid, (enum __rlimit_resource)i, NULL, &rl) != 0) return AYANA_COLD_X_FS;
+    if (prlimit((pid_t)pid, i, NULL, &rl) != 0) return AYANA_COLD_X_FS;
     r->rlim_cur[i] = (rl.rlim_cur == RLIM_INFINITY) ? ~0ULL : (uint64_t)rl.rlim_cur;
     r->rlim_max[i] = (rl.rlim_max == RLIM_INFINITY) ? ~0ULL : (uint64_t)rl.rlim_max;
   }
