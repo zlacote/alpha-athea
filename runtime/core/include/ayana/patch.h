@@ -177,6 +177,23 @@ uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
                                             uint64_t page_size,
                                             ayana_patch_write_fn write_cb,
                                             void *ctx);
+uint64_t ayana_patch_unpatch_and_make_retry_ex(struct ayana_patch_table *pt,
+                                               uint64_t stub_ret_pc,
+                                               uint64_t page_size,
+                                               int mark_permanent,
+                                               ayana_patch_write_fn write_cb,
+                                               void *ctx);
+
+/* Synchronize code-patch state with header->debug_active (4.7, Step 11b).
+ * On 0 -> 1 transition restores all patched sites to original `svc #0`
+ * without marking them permanently unpatchable. Returns 1 if learning/patching
+ * should proceed (not debugged), 0 if debug_active != 0. */
+int ayana_patch_sync_debug(struct ayana_patch_table *pt,
+                           uint64_t debug_active,
+                           uint32_t *unpatched_flag,
+                           uint64_t page_size,
+                           ayana_patch_write_fn write_cb,
+                           void *ctx);
 
 int ayana_patch_fault_rollback(const struct ayana_patch_table *pt,
                                uint64_t fault_pc, uint64_t sp_in,

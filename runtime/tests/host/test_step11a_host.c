@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -30,6 +31,90 @@
 
 static int g_checks = 0;
 static int g_failures = 0;
+
+
+static long translated_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+
+static int read_bounded(int fd, void *buf, size_t n, int timeout_ms) {
+  struct pollfd pfd = { fd, POLLIN, 0 };
+  if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
+  ssize_t r = read(fd, buf, n);
+  return (r == (ssize_t)n) ? 0 : -1;
+}
+
+static int waitpid_bounded(pid_t pid, int *out_st, int timeout_ms) {
+  if (pid <= 0) return -1;
+  int elapsed = 0;
+  while (elapsed < timeout_ms) {
+    int st = 0;
+    pid_t w = waitpid(pid, &st, WNOHANG);
+    if (w == pid) {
+      if (out_st) *out_st = st;
+      return 0;
+    }
+    if (w < 0) return -1;
+    usleep(5000);
+    elapsed += 5;
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, out_st, 0);
+  return -1;
+}
+
+static pid_t spawn_sleeper_ptraceable(void) {
+  int rp[2] = {-1, -1};
+  if (pipe(rp) != 0) return -1;
+  pid_t p = fork();
+  if (p == 0) {
+    close(rp[0]);
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+    char b = 'R';
+    ssize_t _w = write(rp[1], &b, 1); (void)_w;
+    close(rp[1]);
+    sleep(30);
+    _exit(0);
+  }
+  close(rp[1]);
+  char b = 0;
+  (void)read_bounded(rp[0], &b, 1, 2000);
+  close(rp[0]);
+  return p;
+}
+
+static int g_inj_mode = 0;
+static int g_inj_recv_cnt = 0;
+static int g_inj_saw_spin = 0;
+
+static long waitid_inject_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  if (nr == 211 /* NR_SENDMSG */ && g_inj_mode != 0 && g_inj_recv_cnt >= 1) {
+    return (long)sizeof(struct ayana_keeper_req);
+  }
+  if (nr == 212 /* NR_RECVMSG */ && g_inj_mode != 0) {
+    g_inj_recv_cnt++;
+    if (g_inj_recv_cnt >= 2) {
+      if (g_inj_mode == 1) {
+        if (g_inj_recv_cnt > 8) {
+          g_inj_saw_spin = 1;
+          return -ECHILD;
+        }
+        return -EIO;
+      }
+      if (g_inj_mode == 2) {
+        if (g_inj_recv_cnt > 80) {
+          g_inj_saw_spin = 1;
+          return -ECHILD;
+        }
+        return -EAGAIN;
+      }
+    }
+  }
+  if (nr == 101 /* NR_NANOSLEEP */ && g_inj_mode != 0) {
+    return 0;
+  }
+  return translated_gate(nr, a0, a1, a2, a3, a4, a5);
+}
 
 static void check(const char *name, int cond) {
   g_checks++;
@@ -263,8 +348,7 @@ static void run_step11a_suite(void) {
   setup_engine(&t_tracer, &pool1, &ar1, &h1, &ops, base, self_rpid, 100u, 0u, AYANA_CAP_FULL_MASK);
   setup_engine(&t_other,  &pool2, &ar2, &h2, &ops, base, 3999101u,  101u, 1000u, 0ULL);
   setup_engine(&t_tracee, &pool3, &ar3, &h3, &ops, base, (uint32_t)(child > 0 ? child : 3999200), 200u, 0u, 0ULL);
-  pid_t child201 = fork();
-  if (child201 == 0) { sleep(30); _exit(0); }
+  pid_t child201 = spawn_sleeper_ptraceable();
   setup_engine(&t_tr2,    &pool4, &ar4, &h4, &ops, base, (uint32_t)(child201 > 0 ? child201 : 3999201), 201u, 0u, 0ULL);
   t_tracer.keeper_conn = &kc;
   t_other.keeper_conn = &kc_other;
@@ -328,7 +412,7 @@ static void run_step11a_suite(void) {
     ssize_t _gr = read(tpipe[0], &child_final, sizeof(child_final)); (void)_gr;
     close(rpipe[1]); close(tpipe[0]);
   }
-  if (child > 0) waitpid(child, NULL, 0);
+  if (child > 0) (void)waitpid_bounded(child, NULL, 3000);
 
   check("s11a-1: PTRACE_ATTACH enforces conflicts, sets TracerPid & State: t, delivers wait4 SIGSTOP, DETACH clears TracerPid",
         reg_ok && r_self == -EPERM && r_srch == -ESRCH && r_noper == -EPERM &&
@@ -404,12 +488,24 @@ static void run_step11a_suite(void) {
       pid_t mid = fork();
       if (mid == 0) {
         close(gp[0]);
+        int grp[2] = {-1, -1};
+        if (pipe(grp) != 0) _exit(127);
         pid_t gc = fork();
         if (gc == 0) {
-          close(gp[1]);
+          close(gp[1]); close(grp[0]);
+#ifdef PR_SET_PTRACER
+          (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+          char rb = 'R';
+          ssize_t _gw = write(grp[1], &rb, 1); (void)_gw;
+          close(grp[1]);
           sleep(30);
           _exit(0);
         }
+        close(grp[1]);
+        char rb = 0;
+        (void)read_bounded(grp[0], &rb, 1, 2000);
+        close(grp[0]);
         ssize_t _w = write(gp[1], &gc, sizeof(gc)); (void)_w;
         close(gp[1]);
         _exit(0);
@@ -418,7 +514,7 @@ static void run_step11a_suite(void) {
       pid_t gcpid = -1;
       ssize_t _r = read(gp[0], &gcpid, sizeof(gcpid)); (void)_r;
       close(gp[0]);
-      if (mid > 0) waitpid(mid, NULL, 0);
+      if (mid > 0) (void)waitpid_bounded(mid, NULL, 3000);
 
       if (gcpid > 0) {
         int greged = register_proc(&kc, (uint32_t)gcpid, 250u, 1u, 0u);
@@ -543,14 +639,29 @@ static void run_step11a_suite(void) {
           usleep(2000);
         }
         long c_sig = ayana_engine_syscall(&t_tracer, 117, (long[6]){7 /* CONT */, 260, 0, SIGUSR1, 0, 0}, 0);
-        if (th7_ok) pthread_join(th7, NULL);
+        int th7_resumed_clean = 0;
+        if (th7_ok) {
+          for (int wt = 0; wt < 250; wt++) {
+            if (__atomic_load_n(&sta7.finished, __ATOMIC_ACQUIRE) != 0) {
+              th7_resumed_clean = 1;
+              break;
+            }
+            usleep(2000);
+          }
+          if (!th7_resumed_clean) {
+            /* Stuck in spurious stop (e.g. broken INJECT_SIG): force DETACH so th7 exits cleanly! */
+            (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){17 /* DETACH */, 260, 0, 0, 0, 0}, 0);
+          }
+          pthread_join(th7, NULL);
+        }
         ayana_keeper_conn_close(&kc_c7, translated_gate, 57);
 
         uint8_t got_sig = 0u;
-        ssize_t _rg = read(sp7[0], &got_sig, 1); (void)_rg;
-        waitpid(c7, NULL, 0);
+        int rd7_ok = (read_bounded(sp7[0], &got_sig, 1, 1500) == 0);
+        int wp7_ok = (waitpid_bounded(c7, NULL, 1500) == 0);
         s7_ok = (vm_ok == 8 && read_back == 0x55aa12349876fedcULL &&
-                 sz7 == 0 && w7 == 260 && c_sig == 0 && sta7.rc == 0 && got_sig == 1u);
+                 sz7 == 0 && w7 == 260 && c_sig == 0 && th7_resumed_clean &&
+                 sta7.rc == 0 && rd7_ok && wp7_ok && got_sig == 1u);
       }
       close(sp7[0]);
     }
@@ -604,12 +715,12 @@ static void run_step11a_suite(void) {
         if (r_det8 == 0) {
           char gch = 'G';
           ssize_t _gw8 = write(gp8[1], &gch, 1); (void)_gw8;
-          ssize_t _rg8 = read(sp8[0], &got_sig8, 1); (void)_rg8;
+          (void)read_bounded(sp8[0], &got_sig8, 1, 2000);
         } else {
           (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){8 /* KILL */, 281, 0, 0, 0, 0}, 0);
           kill(c8, SIGKILL);
         }
-        waitpid(c8, NULL, 0);
+        (void)waitpid_bounded(c8, NULL, 3000);
         s8_ok = (r_att_dead == -ESRCH && a8 == 0 && sk8 == 0 &&
                  r_pk_skew == -ESRCH && r_ct_skew == -ESRCH && r_gr_skew == -ESRCH &&
                  r_det8 == 0 && got_sig8 == 0u);
@@ -620,11 +731,111 @@ static void run_step11a_suite(void) {
   check("s11a-8: PID-reuse starttime mismatch rejects PEEKDATA/CONT(SIGUSR1)/GETREGSET with -ESRCH (no stray signal) and fail-closed ATTACH rejects dead rpid",
         s8_ok == 1);
 
+  /* S11a-9: Blocking handle_waitid exits immediately on fatal RPC error (-EIO)
+   * and caps repeated -EAGAIN retries at 64 instead of spinning infinitely (kills X3). */
+  int s9_ok = 0;
+  {
+    int gp9[2] = {-1, -1};
+    if (pipe(gp9) == 0) {
+      pid_t mid9 = fork();
+      if (mid9 == 0) {
+        close(gp9[0]);
+        int grp9[2] = {-1, -1};
+        if (pipe(grp9) != 0) _exit(127);
+        pid_t gc9 = fork();
+        if (gc9 == 0) {
+          close(gp9[1]); close(grp9[0]);
+#ifdef PR_SET_PTRACER
+          (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+          char rb = 'R';
+          ssize_t _gw = write(grp9[1], &rb, 1); (void)_gw;
+          close(grp9[1]);
+          sleep(30);
+          _exit(0);
+        }
+        close(grp9[1]);
+        char rb = 0;
+        (void)read_bounded(grp9[0], &rb, 1, 2000);
+        close(grp9[0]);
+        ssize_t _w = write(gp9[1], &gc9, sizeof(gc9)); (void)_w;
+        close(gp9[1]);
+        _exit(0);
+      }
+      close(gp9[1]);
+      pid_t gc9 = -1;
+      (void)read_bounded(gp9[0], &gc9, sizeof(gc9), 2000);
+      close(gp9[0]);
+      if (mid9 > 0) (void)waitpid_bounded(mid9, NULL, 2000);
+
+      if (gc9 > 0) {
+        register_proc(&kc, (uint32_t)gc9, 285u, 1u, 0u);
+        long sz9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206 /* SEIZE */, 285, 0, 0, 0, 0}, 0);
+        struct ayana_runtime_ops inj_ops = { waitid_inject_gate, host_copy_from, host_copy_to, host_copy_str };
+        uint8_t si9[128];
+        memset(si9, 0, sizeof(si9));
+
+        struct ayana_keeper_conn kc_inj1, kc_inj2;
+        ayana_keeper_conn_init(&kc_inj1);
+        ayana_keeper_conn_init(&kc_inj2);
+        int ki1 = (ayana_keeper_conn_connect(&kc_inj1, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+        int ki2 = (ayana_keeper_conn_connect(&kc_inj2, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+        struct ayana_thread t_inj = t_tracer;
+        t_inj.ops = &inj_ops;
+
+        t_inj.keeper_conn = &kc_inj1;
+        g_inj_mode = 1; g_inj_recv_cnt = 0; g_inj_saw_spin = 0;
+        long r_eio = ki1 ? ayana_engine_syscall(&t_inj, 95 /* waitid */, (long[6]){1, 285, (long)(uintptr_t)si9, 2 /* WSTOPPED */, 0, 0}, 0) : -1;
+        int spin_eio = g_inj_saw_spin;
+        int cnt_eio = g_inj_recv_cnt;
+        g_inj_mode = 0;
+        ayana_keeper_conn_close(&kc_inj1, translated_gate, 57);
+
+        t_inj.keeper_conn = &kc_inj2;
+        g_inj_mode = 2; g_inj_recv_cnt = 0; g_inj_saw_spin = 0;
+        long r_eag = ki2 ? ayana_engine_syscall(&t_inj, 95 /* waitid */, (long[6]){1, 285, (long)(uintptr_t)si9, 2 /* WSTOPPED */, 0, 0}, 0) : -1;
+        int spin_eag = g_inj_saw_spin;
+        int cnt_eag = g_inj_recv_cnt;
+        g_inj_mode = 0;
+        ayana_keeper_conn_close(&kc_inj2, translated_gate, 57);
+
+        long ir9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4207 /* INTERRUPT */, 285, 0, 0, 0, 0}, 0);
+        int ws9 = 0;
+        (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){285, (long)(uintptr_t)&ws9, 0, 0, 0, 0}, 0);
+        long d9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 285, 0, 0, 0, 0}, 0);
+        kill(gc9, SIGKILL);
+        s9_ok = (sz9 == 0 && r_eio == -EIO && spin_eio == 0 && cnt_eio == 2 &&
+                 r_eag == -EAGAIN && spin_eag == 0 && cnt_eag == 65 && ir9 == 0 && d9 == 0);
+      }
+    }
+  }
+  check("s11a-9: blocking handle_waitid returns fatal RPC error (-EIO) immediately and caps repeated -EAGAIN at 64",
+        s9_ok == 1);
+
+  /* S11a-10: Fail-closed TCMD_VATTACH rollback (VP_TEST_FAIL_VATTACH -> ATTACH fails with -EPERM,
+   * TracerPid stays 0, and subsequent ATTACH succeeds). */
+  int s10_ok = 0;
+  {
+    pid_t c10 = spawn_sleeper_ptraceable();
+    if (c10 > 0) {
+      register_proc(&kc, (uint32_t)c10, 286u, 100u, 0u);
+      long arm = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x7f02L /* VP_TEST_FAIL_VATTACH */, 286, 0, 0, 0, 0}, 0);
+      long a_fail = ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, 286, 0, 0, 0, 0}, 0);
+      char st10[1024];
+      long rs10 = vfd_read_path(&t_tracer, "/proc/286/status", st10, sizeof(st10));
+      long a_ok = ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, 286, 0, 0, 0, 0}, 0);
+      long d10 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 286, 0, 0, 0, 0}, 0);
+      kill(c10, SIGKILL); (void)waitpid_bounded(c10, NULL, 2000);
+      s10_ok = (arm == 0 && a_fail == -EPERM && rs10 > 0 &&
+                strstr(st10, "TracerPid:\t0\n") != NULL && a_ok == 0 && d10 == 0);
+    }
+  }
+  check("s11a-10: failed TCMD_VATTACH rolls back virtual entry (-EPERM, TracerPid: 0) and allows clean retry",
+        s10_ok == 1);
+
   /* S11a-5: Tracer death cleanup */
-  pid_t c_norm = fork();
-  if (c_norm == 0) { sleep(30); _exit(0); }
-  pid_t c_kill = fork();
-  if (c_kill == 0) { sleep(30); _exit(0); }
+  pid_t c_norm = spawn_sleeper_ptraceable();
+  pid_t c_kill = spawn_sleeper_ptraceable();
   int d_ok = 0;
   if (c_norm > 0 && c_kill > 0) {
     register_proc(&kc, (uint32_t)c_norm, 301u, 100u, 0u);

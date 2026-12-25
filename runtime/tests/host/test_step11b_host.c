@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -31,10 +32,46 @@
 #include "ayana/engine_min.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/ns_user.h"
+#include "ayana/patch.h"
 #include "ayana/shared_state.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
+
+
+static int read_bounded(int fd, void *buf, size_t n, int timeout_ms) {
+  struct pollfd pfd = { fd, POLLIN, 0 };
+  if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
+  ssize_t r = read(fd, buf, n);
+  return (r == (ssize_t)n) ? 0 : -1;
+}
+
+static int waitpid_bounded(pid_t pid, int *out_st, int timeout_ms) {
+  if (pid <= 0) return -1;
+  int elapsed = 0;
+  while (elapsed < timeout_ms) {
+    int st = 0;
+    pid_t w = waitpid(pid, &st, WNOHANG);
+    if (w == pid) {
+      if (out_st) *out_st = st;
+      return 0;
+    }
+    if (w < 0) return -1;
+    usleep(5000);
+    elapsed += 5;
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, out_st, 0);
+  return -1;
+}
+
+static int mock_patch_write_cb(uint64_t page_addr, uint64_t page_size,
+                               uint64_t page_off, const void *bytes,
+                               uint32_t len, void *ctx) {
+  (void)page_size; (void)ctx;
+  memcpy((void *)(uintptr_t)(page_addr + page_off), bytes, len);
+  return 0;
+}
 
 static void check(const char *name, int cond) {
   g_checks++;
@@ -267,6 +304,7 @@ static void run_step11b_suite(void) {
         int ws = 0;
         long rw = ayana_engine_syscall(&t_tracer, 260, (long[6]){210, (long)(uintptr_t)&ws, 0, 0, 0, 0}, 0);
         long r_hook_off = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x7f01L, 210, 0, 0, 0, 0}, 0);
+        long r_hook2_off = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x7f02L, 210, 0, 0, 0, 0}, 0);
 
         uint8_t rbuf[512], rbuf2[512];
         size_t rlen = 0u, rlen2 = 0u;
@@ -300,8 +338,8 @@ static void run_step11b_suite(void) {
         long sr_bad = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4205, 210, NT_PRSTATUS, (long)(uintptr_t)&biov, 0, 0}, 0);
 
         long rd = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 210, 0, 0, 0, 0}, 0);
-        kill(c, SIGKILL); waitpid(c, NULL, 0);
-        s1_ok = (ra == 0 && rw == 210 && r_hook_off == -EIO &&
+        kill(c, SIGKILL); (void)waitpid_bounded(c, NULL, 3000);
+        s1_ok = (ra == 0 && rw == 210 && r_hook_off == -EIO && r_hook2_off == -EIO &&
                  gr1 == 0 && rlen >= 216u && pc1 != 0ULL &&
                  sr_ok == 0 && gr2 == 0 && got_sent == sentinel &&
                  sr_bad == -EIO && rd == 0);
@@ -374,9 +412,9 @@ static void run_step11b_suite(void) {
           r_res = ayana_engine_syscall(&t_tracer, 117, (long[6]){24, 220, 0, 0, 0, 0}, 0);
         }
         long child_u = -1;
-        ssize_t _ru = read(p[0], &child_u, sizeof(child_u)); (void)_ru;
+        (void)read_bounded(p[0], &child_u, sizeof(child_u), 2000);
         close(p[0]);
-        waitpid(c, NULL, 0);
+        (void)waitpid_bounded(c, NULL, 3000);
         s2_ok = (ra == 0 && ro == 0 && !saw_sigsys && !saw_getpid && !saw_sigret &&
                  saw_getuid_total == 2 && saw_getuid_enter == 1 && saw_getuid_exit_7777 == 1 && child_u == 7777L);
       } else {
@@ -443,9 +481,9 @@ static void run_step11b_suite(void) {
         }
         long rd = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 230, 0, 0, 0, 0}, 0);
         long child_u = -1;
-        ssize_t _ru = read(p[0], &child_u, sizeof(child_u)); (void)_ru;
+        (void)read_bounded(p[0], &child_u, sizeof(child_u), 2000);
         close(p[0]);
-        waitpid(c, NULL, 0);
+        (void)waitpid_bounded(c, NULL, 3000);
         s3_ok = (ra == 0 && !saw_sigsys && trap_steps >= 2 && pc_moved && saw_7777 && rd == 0 && child_u == 7777L);
       } else {
         close(p[0]);
@@ -517,47 +555,238 @@ static void run_step11b_suite(void) {
         struct iovec loc2 = { &dbg2, sizeof(dbg2) };
         ssize_t rd2 = process_vm_readv(c, &loc2, 1, &rem1, 1, 0);
 
-        kill(c, SIGKILL); waitpid(c, NULL, 0);
+        kill(c, SIGKILL); (void)waitpid_bounded(c, NULL, 3000);
         s4_ok = (ra == 0 && rd1 == 8 && dbg1 == 1ULL &&
                  r_pt == 0 && r_gt == 0 && read_bp == bp_word &&
                  r_det == 0 && rd2 == 8 && dbg2 == 0ULL);
       } else if (c > 0) {
-        kill(c, SIGKILL); waitpid(c, NULL, 0);
+        kill(c, SIGKILL); (void)waitpid_bounded(c, NULL, 3000);
       }
     }
   }
   check("s11b-4: PTRACE_POKETEXT patches read-only PROT_READ|PROT_EXEC code page and keeper toggles header->debug_active 0->1->0",
         s4_ok == 1);
 
-  /* S11b-5: ayana-census closes fd 0/1/2 in probe children and NEVER alters stdin file mode! */
+  /* S11b-5: ayana-census closes fd 0/1/2 in probe children and preserves 0666 mode on
+   * BOTH stdin (fd 0) and stderr (fd 2) while writing clean output on stdout (fd 1). */
   int s5_ok = 0;
   {
-    char cen_f[256];
-    snprintf(cen_f, sizeof(cen_f), "%s/census_stdin", base);
-    int cfd = open(cen_f, O_RDWR | O_CREAT | O_TRUNC, 0666);
-    if (cfd >= 0) {
-      fchmod(cfd, 0666);
+    char cen_in[256], cen_err[256];
+    snprintf(cen_in, sizeof(cen_in), "%s/census_stdin", base);
+    snprintf(cen_err, sizeof(cen_err), "%s/census_stderr", base);
+    int cfd0 = open(cen_in, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    int cfd2 = open(cen_err, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    if (cfd0 >= 0 && cfd2 >= 0) {
+      fchmod(cfd0, 0666);
+      fchmod(cfd2, 0666);
       pid_t cp = fork();
       if (cp == 0) {
-        dup2(cfd, 0);
+        dup2(cfd0, 0);
+        dup2(cfd2, 2);
         int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
-        close(cfd);
+        if (dn >= 0) { dup2(dn, 1); close(dn); }
+        close(cfd0); close(cfd2);
         execl("./build/bin/ayana-census", "ayana-census", (char *)NULL);
         _exit(127);
       }
       int cst = 0;
-      if (cp > 0) waitpid(cp, &cst, 0);
-      struct stat st_after;
-      if (fstat(cfd, &st_after) == 0 && WIFEXITED(cst) && WEXITSTATUS(cst) == 0) {
-        s5_ok = ((st_after.st_mode & 0777) == 0666);
+      int w_ok = (cp > 0 && waitpid_bounded(cp, &cst, 5000) == 0);
+      struct stat st0, st2;
+      if (w_ok && fstat(cfd0, &st0) == 0 && fstat(cfd2, &st2) == 0 &&
+          WIFEXITED(cst) && WEXITSTATUS(cst) == 0) {
+        s5_ok = ((st0.st_mode & 0777) == 0666 && (st2.st_mode & 0777) == 0666 && st2.st_size == 0);
       }
-      close(cfd);
-      unlink(cen_f);
+    }
+    if (cfd0 >= 0) close(cfd0);
+    if (cfd2 >= 0) close(cfd2);
+    unlink(cen_in);
+    unlink(cen_err);
+  }
+  check("s11b-5: ayana-census closes inherited fd 0/1/2 in probe children and preserves 0666 mode on stdin and stderr",
+        s5_ok == 1);
+
+  /* S11b-6: ayana_patch_sync_debug restores patched sites to original `svc #0` on
+   * debug_active 0 -> 1 without marking them permanently unpatchable, and allows
+   * re-patching once debug_active returns to 0 (debug-mode patch lifecycle). */
+  int s6_ok = 0;
+  {
+    void *mem = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem != MAP_FAILED) {
+      uint64_t code_pg = (uint64_t)(uintptr_t)mem;
+      uint64_t stub_pg = code_pg + 4096ULL;
+      uint64_t site_pc = code_pg + 64ULL;
+      uint32_t orig_svc = AYANA_AARCH64_SVC0_INSN;
+      memcpy((void *)(uintptr_t)site_pc, &orig_svc, 4u);
+
+      struct ayana_patch_table pt;
+      ayana_patch_table_init(&pt);
+      int blk_ok = (ayana_patch_add_block(&pt, stub_pg, 4096ULL, stub_pg, 4096ULL) == 0);
+      uint64_t stub_pc = 0ULL;
+      uint32_t stub_insns[AYANA_PATCH_STUB_INSNS];
+      uint32_t bl_word = 0u;
+      int mk_ok = blk_ok && (ayana_patch_alloc_site(&pt, site_pc, &stub_pc, &bl_word, stub_insns) >= 0);
+      if (mk_ok) memcpy((void *)(uintptr_t)site_pc, &bl_word, 4u);
+      uint32_t patched_word = 0u;
+      memcpy(&patched_word, (void *)(uintptr_t)site_pc, 4u);
+
+      uint32_t unpatched_flag = 0u;
+      int allow_dbg = ayana_patch_sync_debug(&pt, 1ULL, &unpatched_flag, 4096ULL, mock_patch_write_cb, NULL);
+      uint32_t flag_during = unpatched_flag;
+      uint32_t restored_word = 0u;
+      memcpy(&restored_word, (void *)(uintptr_t)site_pc, 4u);
+      int still_patchable = !ayana_patch_is_unpatchable(&pt, site_pc);
+
+      int allow_after = ayana_patch_sync_debug(&pt, 0ULL, &unpatched_flag, 4096ULL, mock_patch_write_cb, NULL);
+      uint64_t stub_pc2 = 0ULL;
+      uint32_t bl_word2 = 0u;
+      int repatch_ok = (ayana_patch_alloc_site(&pt, site_pc, &stub_pc2, &bl_word2, stub_insns) >= 0);
+      if (repatch_ok) memcpy((void *)(uintptr_t)site_pc, &bl_word2, 4u);
+
+      uint64_t rtail = ayana_patch_unpatch_and_make_retry_ex(&pt, stub_pc2 + 4ULL, 4096ULL, 0,
+                                                             mock_patch_write_cb, NULL);
+      uint32_t tmp_restored = 0u;
+      memcpy(&tmp_restored, (void *)(uintptr_t)site_pc, 4u);
+      int tmp_still_patchable = !ayana_patch_is_unpatchable(&pt, site_pc);
+
+      munmap(mem, 3 * 4096);
+      s6_ok = (mk_ok && patched_word != orig_svc &&
+               allow_dbg == 0 && flag_during == 1u &&
+               restored_word == orig_svc && still_patchable &&
+               allow_after == 1 && unpatched_flag == 0u &&
+               repatch_ok && rtail != 0ULL &&
+               tmp_restored == orig_svc && tmp_still_patchable);
     }
   }
-  check("s11b-5: ayana-census closes inherited fd 0/1/2 in probe children and preserves stdin 0666 mode",
-        s5_ok == 1);
+  check("s11b-6: ayana_patch_sync_debug restores svc #0 on debug_active 0->1 and temporary unpatch stays re-patchable after DETACH",
+        s6_ok == 1);
+
+  /* S11b-7: Corrupt mapped AYANA_HEADER_ADDR_64 magic fails PTRACE_ATTACH with -EIO and
+   * rolls back the virtual trace entry cleanly (fail-closed header verification). */
+  int s7_ok = 0;
+  {
+    int p7[2] = {-1, -1};
+    if (att_ok && pipe(p7) == 0) {
+      pid_t c7 = fork();
+      if (c7 == 0) {
+        close(p7[0]);
+#ifdef PR_SET_PTRACER
+        (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+        void *bad_hdr = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 4096,
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        uint8_t mapped = 0u;
+        if (bad_hdr == (void *)(uintptr_t)AYANA_HEADER_ADDR_64) {
+          memset(bad_hdr, 0xaa, 4096);
+          mapped = 1u;
+        }
+        ssize_t _w = write(p7[1], &mapped, 1); (void)_w;
+        sleep(30);
+        _exit(0);
+      }
+      close(p7[1]);
+      uint8_t mapped = 0u;
+      (void)read_bounded(p7[0], &mapped, 1, 2000);
+      close(p7[0]);
+      if (c7 > 0 && mapped == 1u) {
+        register_proc(&kc, (uint32_t)c7, 244u, 100u);
+        long ra_bad = ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, 244, 0, 0, 0, 0}, 0);
+        long rd_none = ayana_engine_syscall(&t_tracer, 117, (long[6]){17 /* DETACH */, 244, 0, 0, 0, 0}, 0);
+        kill(c7, SIGKILL); (void)waitpid_bounded(c7, NULL, 2000);
+        s7_ok = (ra_bad == -EIO && rd_none == -ESRCH);
+      } else if (c7 > 0) {
+        kill(c7, SIGKILL); (void)waitpid_bounded(c7, NULL, 2000);
+      }
+    }
+  }
+  check("s11b-7: corrupt AYANA_HEADER_ADDR_64 rejects PTRACE_ATTACH with -EIO and rolls back cleanly",
+        s7_ok == 1);
+
+  /* S11b-8: End-to-end strace flow (PTRACE_TRACEME + execve -> PTRACE_EVENT_EXEC resets
+   * in_trapped_emul and subsequent PTRACE_SYSCALL traces the exec'd binary cleanly to exit!). */
+  int s8_ok = 0;
+  {
+    int p8[2] = {-1, -1}, g8[2] = {-1, -1};
+    if (att_ok && pipe(p8) == 0 && pipe(g8) == 0) {
+      pid_t c8 = fork();
+      if (c8 == 0) {
+        close(p8[0]); close(g8[1]);
+#ifdef PR_SET_PTRACER
+        (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+        char rdy = 'R';
+        ssize_t _w = write(p8[1], &rdy, 1); (void)_w;
+        char go = 0;
+        ssize_t _r = read(g8[0], &go, 1); (void)_r;
+        close(p8[1]); close(g8[0]);
+        raise(SIGSTOP);
+        char *const av[] = { "/bin/true", NULL };
+        char *const ev[] = { NULL };
+        execve("/bin/true", av, ev);
+        execve("/usr/bin/true", av, ev);
+        _exit(127);
+      }
+      close(p8[1]); close(g8[0]);
+      char rdy = 0;
+      (void)read_bounded(p8[0], &rdy, 1, 2000);
+      close(p8[0]);
+      if (c8 > 0) {
+        register_proc(&kc, (uint32_t)c8, 245u, 100u);
+        struct ayana_keeper_conn kc_c8;
+        ayana_keeper_conn_init(&kc_c8);
+        int kc8_ok = (ayana_keeper_conn_connect(&kc_c8, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+        static uint8_t p8_mem[256 * 1024];
+        struct ayana_alloc_pool pool8; struct ayana_arena ar8;
+        ayana_alloc_pool_init(&pool8, p8_mem, sizeof(p8_mem)); ayana_arena_init(&ar8, &pool8);
+        struct ayana_header_page h8; struct ayana_thread t_c8;
+        setup_engine(&t_c8, &pool8, &ar8, &h8, &ops, base, (uint32_t)c8, 245u);
+        t_c8.keeper_conn = &kc_c8;
+        (void)ayana_min_attach_shstate(&t_c8, shfd, 98304u);
+
+        long tm_rc = kc8_ok ? ayana_engine_syscall(&t_c8, 117, (long[6]){0 /* TRACEME */, 0, 0, 0, 0, 0}, 0) : -1;
+        ayana_keeper_conn_close(&kc_c8, translated_gate, 57);
+
+        char go = 'G';
+        ssize_t _wg = write(g8[1], &go, 1); (void)_wg;
+        close(g8[1]);
+
+        int ws0 = 0;
+        long w0 = (tm_rc == 0) ? ayana_engine_syscall(&t_tracer, 260, (long[6]){245, (long)(uintptr_t)&ws0, 0, 0, 0, 0}, 0) : -1;
+        long ro8 = (w0 == 245) ? ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4200, 245, 0, 1 | 0x10 /* TRACESYSGOOD|TRACEEXEC */, 0, 0}, 0) : -1;
+        long r_res = (ro8 == 0) ? ayana_engine_syscall(&t_tracer, 117, (long[6]){24 /* SYSCALL */, 245, 0, 0, 0, 0}, 0) : -1;
+
+        int saw_exec_ev = 0, post_exec_syscalls = 0, exited_clean = 0;
+        for (int iter = 0; r_res == 0 && iter < 400; iter++) {
+          int wst = 0;
+          long wp = ayana_engine_syscall(&t_tracer, 260, (long[6]){245, (long)(uintptr_t)&wst, 0, 0, 0, 0}, 0);
+          if (wp <= 0) break;
+          if (WIFEXITED(wst)) { exited_clean = (WEXITSTATUS(wst) == 0); break; }
+          if (WIFSIGNALED(wst)) break;
+          if (!WIFSTOPPED(wst)) break;
+          int ev = (wst >> 16) & 0xff;
+          int sig = WSTOPSIG(wst);
+          if (ev == 4 /* PTRACE_EVENT_EXEC */) {
+            saw_exec_ev = 1;
+          } else if (saw_exec_ev && sig == (SIGTRAP | 0x80)) {
+            post_exec_syscalls++;
+          }
+          r_res = ayana_engine_syscall(&t_tracer, 117, (long[6]){24, 245, 0, 0, 0, 0}, 0);
+        }
+        if (!exited_clean) {
+          int wst = 0;
+          if (waitpid_bounded(c8, &wst, 2000) == 0 && WIFEXITED(wst) && WEXITSTATUS(wst) == 0) {
+            exited_clean = 1;
+          }
+        }
+        s8_ok = (tm_rc == 0 && w0 == 245 && ro8 == 0 && saw_exec_ev == 1 &&
+                 post_exec_syscalls >= 2 && exited_clean == 1);
+      } else {
+        close(g8[1]);
+      }
+    }
+  }
+  check("s11b-8: strace TRACEME + execve delivers PTRACE_EVENT_EXEC and traces post-exec syscalls cleanly to exit",
+        s8_ok == 1);
 
   if (shfd >= 0) close(shfd);
   ayana_keeper_conn_close(&kc, translated_gate, 57);

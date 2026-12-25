@@ -40,6 +40,8 @@ int main(void) {
       }
       pid_t p = fork();
       if (p == 0) {
+        /* Close fd 0/1/2 so syscall(nr, 0/1/2, ...) never mutates inherited
+         * stdin/stdout/stderr (e.g. fchmod(0, 0) on /dev/null or stderr log). */
         close(0);
         close(1);
         close(2);

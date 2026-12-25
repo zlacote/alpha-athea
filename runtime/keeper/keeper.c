@@ -235,6 +235,7 @@ struct traced_entry {
   uint64_t robust_head;
   uint32_t trace_reasons;
   int      vtraced;
+  int      vseized;
   int      vstopped;
   uint32_t voptions;
   uint32_t vmode;
@@ -311,6 +312,7 @@ struct cleanup_waiter {
 #define VP_INTERRUPT           0x4207L
 #define VP_LISTEN              0x4208L
 #define VP_TEST_SKEW_STARTTIME 0x7f01L
+#define VP_TEST_FAIL_VATTACH   0x7f02L
 
 #define VP_O_TRACESYSGOOD      0x00000001u
 #define VP_O_TRACEFORK         0x00000002u
@@ -375,6 +377,7 @@ struct keeper_ctx {
   int      tdone_pipe[2];
   int      vev_pipe[2];
   int      test_hooks;
+  int      fail_vattach_once;
   struct trace_reg_io treg_io;
   pthread_t tracer_th;
   int      tracer_started;
@@ -663,9 +666,10 @@ static void *tracer_thread_main(void *arg) {
         }
         ack = 0;
       } else if (cmd.kind == TCMD_VATTACH && cmd.pid_real > 0u) {
-        uint64_t popts = (uint64_t)(PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXIT |
-                                    PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-                                    PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC);
+        uint64_t popts = (uint64_t)(PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXIT | PTRACE_O_TRACEEXEC);
+        if ((cmd.arg0 & VP_O_TRACEFORK) != 0ULL)  popts |= (uint64_t)PTRACE_O_TRACEFORK;
+        if ((cmd.arg0 & VP_O_TRACEVFORK) != 0ULL) popts |= (uint64_t)PTRACE_O_TRACEVFORK;
+        if ((cmd.arg0 & VP_O_TRACECLONE) != 0ULL) popts |= (uint64_t)PTRACE_O_TRACECLONE;
         if (slot < 0) {
           ack = -ENOMEM;
         } else {
@@ -688,6 +692,7 @@ static void *tracer_thread_main(void *arg) {
           }
           if (ack == 0) {
             table[slot].vtraced = 1;
+            table[slot].vseized = ((cmd.flags & 2u) != 0u) ? 1 : 0;
             table[slot].voptions = (uint32_t)cmd.arg0;
             table[slot].vmode = TCMD_VMODE_CONT;
             table[slot].in_syscall = 0;
@@ -741,6 +746,11 @@ static void *tracer_thread_main(void *arg) {
       } else if (cmd.kind == TCMD_VSETOPTS && cmd.pid_real > 0u) {
         if (slot >= 0 && table[slot].active && table[slot].pid_real == cmd.pid_real) {
           table[slot].voptions = (uint32_t)cmd.arg0;
+          uint64_t popts = (uint64_t)(PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXIT | PTRACE_O_TRACEEXEC);
+          if ((cmd.arg0 & VP_O_TRACEFORK) != 0ULL)  popts |= (uint64_t)PTRACE_O_TRACEFORK;
+          if ((cmd.arg0 & VP_O_TRACEVFORK) != 0ULL) popts |= (uint64_t)PTRACE_O_TRACEVFORK;
+          if ((cmd.arg0 & VP_O_TRACECLONE) != 0ULL) popts |= (uint64_t)PTRACE_O_TRACECLONE;
+          (void)raw_ptrace(PTRACE_SETOPTIONS, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)popts);
           ack = 0;
         } else {
           ack = -ESRCH;
@@ -1036,11 +1046,32 @@ static void *tracer_thread_main(void *arg) {
           continue;
         }
 
+        if (ev == 4 /* PTRACE_EVENT_EXEC */) {
+          /* execve replaces the entire image (no rt_sigreturn follows!). Clear all
+           * in-flight trapped-syscall state so the new image is traced cleanly. */
+          te->in_trapped_emul = 0;
+          te->in_rt_sigreturn = 0;
+          te->in_syscall = 0;
+          te->awaiting_sigsys = 0;
+          te->synthesized_exit = 0;
+          if ((te->voptions & VP_O_TRACEEXEC) != 0u) {
+            unsigned long emsg = 0UL;
+            (void)raw_ptrace(PTRACE_GETEVENTMSG, wp, NULL, &emsg);
+            te->vstopped = 1;
+            tracer_emit_vstop(k, wp, SIGTRAP, 4u, 0u, (uint64_t)emsg, NULL);
+          } else if (!te->vseized) {
+            /* Legacy PTRACE_TRACEME/PTRACE_ATTACH delivers SIGTRAP on execve. */
+            te->vstopped = 1;
+            tracer_emit_vstop(k, wp, SIGTRAP, 0u, 0u, 0ULL, NULL);
+          } else {
+            tracer_resume_in_mode(wp, te->vmode, 0ULL);
+          }
+          continue;
+        }
         int want_ev = 0;
         if (ev == 1 && (te->voptions & VP_O_TRACEFORK)) want_ev = 1;
         else if (ev == 2 && (te->voptions & VP_O_TRACEVFORK)) want_ev = 1;
         else if (ev == 3 && (te->voptions & VP_O_TRACECLONE)) want_ev = 1;
-        else if (ev == 4 && (te->voptions & VP_O_TRACEEXEC)) want_ev = 1;
         if (want_ev) {
           unsigned long emsg = 0UL;
           (void)raw_ptrace(PTRACE_GETEVENTMSG, wp, NULL, &emsg);
@@ -2020,19 +2051,31 @@ static int keeper_tracer_rpc(struct keeper_ctx *k, uint32_t kind, uint32_t pid_r
   }
 }
 
-static void keeper_set_header_debug_active(pid_t rpid, uint64_t active) {
-  if (rpid <= 1 || rpid == getpid()) return;
+static int keeper_set_header_debug_active(pid_t rpid, uint64_t active) {
+  if (rpid <= 1 || rpid == getpid()) return 0;
   struct ayana_header_page rhdr;
   memset(&rhdr, 0, sizeof(rhdr));
   struct iovec rloc = { &rhdr, sizeof(rhdr) };
   struct iovec rrem = { (void *)(uintptr_t)AYANA_HEADER_ADDR_64, sizeof(rhdr) };
-  if (process_vm_readv(rpid, &rloc, 1, &rrem, 1, 0) != (ssize_t)sizeof(rhdr) ||
+  errno = 0;
+  ssize_t rr = process_vm_readv(rpid, &rloc, 1, &rrem, 1, 0);
+  if (rr < 0) {
+    /* Non-runtime host processes do not map AYANA_HEADER_ADDR_64 -> EFAULT/ESRCH. */
+    if (errno == EFAULT || errno == ESRCH) return 0;
+    return -errno;
+  }
+  if (rr != (ssize_t)sizeof(rhdr) ||
       rhdr.magic != AYANA_HEADER_MAGIC || rhdr.version != AYANA_HEADER_VERSION) {
-    return;
+    return -EIO;
   }
   struct iovec wloc = { &active, sizeof(active) };
   struct iovec wrem = { (void *)(uintptr_t)(AYANA_HEADER_ADDR_64 + offsetof(struct ayana_header_page, debug_active)), sizeof(active) };
-  (void)process_vm_writev(rpid, &wloc, 1, &wrem, 1, 0);
+  errno = 0;
+  ssize_t wr = process_vm_writev(rpid, &wloc, 1, &wrem, 1, 0);
+  if (wr != (ssize_t)sizeof(active)) {
+    return (errno != 0) ? -errno : -EIO;
+  }
+  return 0;
 }
 
 static int vptrace_verify_tracee_alive(const struct vptrace_entry *vp) {
@@ -2240,10 +2283,19 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
     vp->tracee_starttime = st_time;
     vp->state = VPTRACE_STATE_RUNNING;
     vp->stop_delivered = 1u;
-    if (keeper_tracer_rpc(k, TCMD_VATTACH, caller_rpid, 0u, 0ULL, 0ULL) == 0) {
-      vp->real_seized = 1u;
+    int vrc = k->fail_vattach_once ? (k->fail_vattach_once = 0, -EPERM)
+            : keeper_tracer_rpc(k, TCMD_VATTACH, caller_rpid, 0u, 0ULL, 0ULL);
+    if (vrc < 0) {
+      vp->active = 0;
+      return vrc;
     }
-    keeper_set_header_debug_active((pid_t)caller_rpid, 1ULL);
+    vp->real_seized = 1u;
+    int drc = keeper_set_header_debug_active((pid_t)caller_rpid, 1ULL);
+    if (drc < 0) {
+      (void)keeper_tracer_rpc(k, TCMD_VDETACH, caller_rpid, 0u, 0ULL, 0ULL);
+      vp->active = 0;
+      return drc;
+    }
     vptrace_set_proc_traced_flag(k, caller_vpid, 1);
     return 0;
   }
@@ -2274,10 +2326,20 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
     vp->tracee_vpid = tps->pid_virt;
     vp->tracee_rpid = tps->pid_real;
     vp->tracee_starttime = st_time;
-    uint32_t attach_flags = (op == VP_ATTACH) ? 1u : 0u;
+    uint32_t attach_flags = (op == VP_ATTACH) ? 1u : 2u /* seized */;
     uint64_t init_opts = (op == VP_SEIZE) ? data : 0ULL;
-    if (keeper_tracer_rpc(k, TCMD_VATTACH, tps->pid_real, attach_flags, init_opts, 0ULL) == 0) {
-      vp->real_seized = 1u;
+    int vrc = k->fail_vattach_once ? (k->fail_vattach_once = 0, -EPERM)
+            : keeper_tracer_rpc(k, TCMD_VATTACH, tps->pid_real, attach_flags, init_opts, 0ULL);
+    if (vrc < 0) {
+      vp->active = 0;
+      return vrc;
+    }
+    vp->real_seized = 1u;
+    int drc = keeper_set_header_debug_active((pid_t)tps->pid_real, 1ULL);
+    if (drc < 0) {
+      (void)keeper_tracer_rpc(k, TCMD_VDETACH, tps->pid_real, 0u, 0ULL, 0ULL);
+      vp->active = 0;
+      return drc;
     }
     if (op == VP_SEIZE) {
       vp->seized = 1u;
@@ -2293,14 +2355,15 @@ static int vptrace_handle_op(struct keeper_ctx *k, const struct ayana_keeper_req
       int32_t s_sig = SIGSTOP;
       memcpy(vp->siginfo + 0u, &s_sig, 4u);
       vp->has_siginfo = 1;
-      if (vp->real_seized) {
-        vp->real_vstopped = 1u;
-      } else if (vptrace_kill_tracee(vp, SIGSTOP) == 0) {
-        vp->stopped_by_signal = 1u;
-      }
+      vp->real_vstopped = 1u;
     }
-    keeper_set_header_debug_active((pid_t)tps->pid_real, 1ULL);
     vptrace_set_proc_traced_flag(k, tps->pid_virt, 1);
+    return 0;
+  }
+
+  if (op == VP_TEST_FAIL_VATTACH) {
+    if (!k->test_hooks) return -EIO;
+    k->fail_vattach_once = 1;
     return 0;
   }
 
@@ -4596,11 +4659,14 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     }
 
     case AYANA_KOP_PROC_EXEC: {
-      int s = register_or_update_proc(k, req.pid_real, req.pid_virt, 0u, 0u, 0u);
+      int s = register_or_update_proc(k, req.pid_real, req.pid_virt, (uint32_t)req.arg0, 0u, 0u);
       if (s < 0) {
         rep.status = s;
       } else {
         rep.val0 = k->procs[s].pid_virt;
+        if (vptrace_find_by_tracee(k, k->procs[s].pid_virt) != NULL) {
+          (void)keeper_set_header_debug_active((pid_t)req.pid_real, 1ULL);
+        }
         if ((k->procs[s].flags & AYANA_SHPROC_F_NEEDS_CLEANUP) != 0u) {
           k->procs[s].flags &= ~AYANA_SHPROC_F_NEEDS_CLEANUP;
           if (vptrace_find_by_tracee(k, k->procs[s].pid_virt) == NULL) {

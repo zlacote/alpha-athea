@@ -61,6 +61,7 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
 void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
+uint32_t ayana_min_get_ppid_virt(struct ayana_thread *t);
 void ayana_min_set_vfd_active(struct ayana_thread *t);
 void ayana_min_sync_vfd_cond(struct ayana_thread *t);
 void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out);

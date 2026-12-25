@@ -271,6 +271,7 @@ int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
     req.pid_real = slot->thread.pid_real;
     req.tid_real = slot->thread.tid_real;
     req.pid_virt = slot->thread.pid_virt;
+    req.arg0 = (uint64_t)ayana_min_get_ppid_virt(&slot->thread);
     req.arg1 = reserve_tok;
     long rrc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
     if (rrc < 0) {
@@ -634,11 +635,13 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct ayana_vma_i
 }
 
 static __attribute__((noinline))
-uint64_t rt_stub_unpatch_and_make_retry(struct ayana_thread *t, uint64_t stub_ret_pc) {
+uint64_t rt_stub_unpatch_and_make_retry(struct ayana_thread *t, uint64_t stub_ret_pc,
+                                        int mark_permanent) {
   uint64_t ps = t->page_size ? (uint64_t)t->page_size : 4096ULL;
   rt_patch_lock();
-  uint64_t retry_pc = ayana_patch_unpatch_and_make_retry(&g_patch_table, stub_ret_pc,
-                                                         ps, rt_patch_write_cb, NULL);
+  uint64_t retry_pc = ayana_patch_unpatch_and_make_retry_ex(&g_patch_table, stub_ret_pc,
+                                                            ps, mark_permanent,
+                                                            rt_patch_write_cb, NULL);
   rt_patch_unlock();
   return retry_pc;
 }
@@ -1082,6 +1085,8 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     __atomic_store_n(&t->header->parked_threads, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->pageout_req, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->pageout_ack, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->header->debug_active, 0ULL, __ATOMIC_RELEASE);
+    (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }
@@ -1168,9 +1173,12 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
    * site_pc, mark it permanently unpatchable, emit a 5-insn retry tail in the
    * stub block that restores guest x16/x17/x30 + sp (+160 B) and executes direct
    * `b <site_pc>`, and bounce to that tail via ret x17 -> ZERO registers lost. */
-  if (!ayana_patch_can_patch_nr(nr) ||
-      (t->header && __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) != 0ULL)) {
-    uint64_t retry_pc = rt_stub_unpatch_and_make_retry(t, stub_ret_pc);
+  int nr_unpatchable = !ayana_patch_can_patch_nr(nr);
+  int dbg_active = (t->header && __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) != 0ULL) ? 1 : 0;
+  if (nr_unpatchable || dbg_active) {
+    /* Only mark permanently unpatchable for trap-only syscalls; debug-mode
+     * unpatching stays temporary so sites can be re-learned after DETACH. */
+    uint64_t retry_pc = rt_stub_unpatch_and_make_retry(t, stub_ret_pc, nr_unpatchable ? 1 : 0);
     if (retry_pc != 0ULL) {
       slot->saved_ret_pc = retry_pc;
       __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
@@ -1402,17 +1410,19 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   {
     static uint32_t g_debug_unpatched = 0u;
     uint64_t dbg = t->header ? __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) : 0ULL;
-    if (dbg != 0ULL) {
-      if (__atomic_exchange_n(&g_debug_unpatched, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        (void)rt_patch_restore_range(0ULL, ~0ULL);
+    uint64_t ps = g_rt_page_size ? g_rt_page_size : 4096ULL;
+    int allow_learn = 1;
+    if (dbg != 0ULL || __atomic_load_n(&g_debug_unpatched, __ATOMIC_ACQUIRE) != 0u) {
+      rt_patch_lock();
+      allow_learn = ayana_patch_sync_debug(&g_patch_table, dbg, &g_debug_unpatched,
+                                           ps, rt_patch_write_cb, NULL);
+      if (!allow_learn) {
+        g_prepatched_vma_cnt = 0u;
       }
-    } else {
-      if (__atomic_load_n(&g_debug_unpatched, __ATOMIC_ACQUIRE) != 0u) {
-        __atomic_store_n(&g_debug_unpatched, 0u, __ATOMIC_RELEASE);
-      }
-      if (ran_syscall) {
-        rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
-      }
+      rt_patch_unlock();
+    }
+    if (allow_learn && ran_syscall) {
+      rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
     }
   }
 
@@ -1841,9 +1851,9 @@ void ayana_rt_main(uint64_t *orig_sp) {
                     : (as_pid1 ? 1u : t->pid_real);
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
   t->tid_virt = (t->pid_virt == 1u) ? 1u : t->tid_real;
+  (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
   if (t->pid_virt == 1u) {
-    (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
-  ayana_pid_enable_subreaper(ayana_gate, NR_PRCTL);
+    ayana_pid_enable_subreaper(ayana_gate, NR_PRCTL);
   }
 
   ayana_memset(&g_init_scfg, 0, sizeof(g_init_scfg));

@@ -696,6 +696,12 @@ void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid) {
   ayana_pid_record_local_child(&ctx->pid_ns, child_pid);
 }
 
+uint32_t ayana_min_get_ppid_virt(struct ayana_thread *t) {
+  if (!t || !t->engine_ctx) return 0u;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  return ctx->pid_ns.ppid_virt;
+}
+
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt) {
   if (!t || !t->engine_ctx || new_pid_virt == 0u) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
@@ -3903,6 +3909,7 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
         return kr;
       }
       int64_t delay_ns = 1000000LL;
+      uint32_t eagain_cnt = 0u;
       for (;;) {
         long zrc = waitid_zero_empty_siginfo(t, args[2]);
         if (zrc < 0) return zrc;
@@ -3918,7 +3925,14 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
           }
           return 0;
         }
-        if (vr < 0 && vr != -E_INTR && vr != -E_AGAIN) break;
+        if (vr == -E_AGAIN) {
+          if (++eagain_cnt >= 64u) return -E_AGAIN;
+        } else if (vr < 0 && vr != -E_INTR) {
+          if (vr == -E_CHILD) break;
+          return vr;
+        } else {
+          eagain_cnt = 0u;
+        }
         struct ayana_timespec ts;
         ts.tv_sec = 0;
         ts.tv_nsec = delay_ns;
@@ -3974,6 +3988,7 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
         }
         return (kr == -E_CHILD) ? 0 : kr;
       }
+      uint32_t eagain_cnt = 0u;
       for (;;) {
         long kr = t->ops->gate(NR_WAIT4, pid_in, args[1], (long)(wopts | 1), args[3], 0, 0);
         if (kr > 0) {
@@ -3989,7 +4004,14 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
           }
           return vr;
         }
-        if (vr < 0 && vr != -E_INTR && vr != -E_AGAIN) break;
+        if (vr == -E_AGAIN) {
+          if (++eagain_cnt >= 64u) return -E_AGAIN;
+        } else if (vr < 0 && vr != -E_INTR) {
+          if (vr == -E_CHILD) break;
+          return vr;
+        } else {
+          eagain_cnt = 0u;
+        }
         struct ayana_timespec ts;
         ts.tv_sec = 0;
         ts.tv_nsec = 2000000LL; /* 2 ms */

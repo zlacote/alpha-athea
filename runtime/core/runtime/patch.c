@@ -575,11 +575,12 @@ int ayana_patch_restore_range(struct ayana_patch_table *pt,
   return 0;
 }
 
-uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
-                                            uint64_t stub_ret_pc,
-                                            uint64_t page_size,
-                                            ayana_patch_write_fn write_cb,
-                                            void *ctx) {
+uint64_t ayana_patch_unpatch_and_make_retry_ex(struct ayana_patch_table *pt,
+                                               uint64_t stub_ret_pc,
+                                               uint64_t page_size,
+                                               int mark_permanent,
+                                               ayana_patch_write_fn write_cb,
+                                               void *ctx) {
   if (!pt || !write_cb || stub_ret_pc < 4ULL) return 0ULL;
   uint64_t retry_site = 0ULL;
   if (!ayana_patch_stub_to_site(pt, stub_ret_pc - 4ULL, &retry_site, NULL)) {
@@ -589,7 +590,11 @@ uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
   uint32_t svc_word = AYANA_AARCH64_SVC0_INSN;
   uint64_t code_page = retry_site & ~(ps - 1ULL);
   int urc = write_cb(code_page, ps, retry_site - code_page, &svc_word, 4u, ctx);
-  ayana_patch_mark_unpatchable(pt, retry_site);
+  if (mark_permanent) {
+    ayana_patch_mark_unpatchable(pt, retry_site);
+  } else {
+    ayana_patch_untrack_range(pt, retry_site, 4ULL);
+  }
   if (urc != 0) return 0ULL;
 
   uint64_t retry_pc = 0ULL;
@@ -604,6 +609,33 @@ uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
     return 0ULL;
   }
   return retry_pc;
+}
+
+uint64_t ayana_patch_unpatch_and_make_retry(struct ayana_patch_table *pt,
+                                            uint64_t stub_ret_pc,
+                                            uint64_t page_size,
+                                            ayana_patch_write_fn write_cb,
+                                            void *ctx) {
+  return ayana_patch_unpatch_and_make_retry_ex(pt, stub_ret_pc, page_size, 1, write_cb, ctx);
+}
+
+int ayana_patch_sync_debug(struct ayana_patch_table *pt,
+                           uint64_t debug_active,
+                           uint32_t *unpatched_flag,
+                           uint64_t page_size,
+                           ayana_patch_write_fn write_cb,
+                           void *ctx) {
+  if (!pt || !unpatched_flag) return (debug_active == 0ULL) ? 1 : 0;
+  if (debug_active != 0ULL) {
+    if (__atomic_exchange_n(unpatched_flag, 1u, __ATOMIC_ACQ_REL) == 0u) {
+      (void)ayana_patch_restore_range(pt, 0ULL, ~0ULL, page_size, write_cb, ctx);
+    }
+    return 0;
+  }
+  if (__atomic_load_n(unpatched_flag, __ATOMIC_ACQUIRE) != 0u) {
+    __atomic_store_n(unpatched_flag, 0u, __ATOMIC_RELEASE);
+  }
+  return 1;
 }
 
 int ayana_patch_fault_rollback(const struct ayana_patch_table *pt,
