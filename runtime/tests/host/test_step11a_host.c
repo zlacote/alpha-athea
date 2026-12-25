@@ -340,7 +340,8 @@ static void run_step11a_suite(void) {
   struct ayana_thread t_tracer, t_other, t_tracee, t_tr2;
   uint32_t self_rpid = (uint32_t)getpid();
   setup_engine(&t_tracer, &pool1, &ar1, &h1, &ops, base, self_rpid, 100u, 0u, AYANA_CAP_FULL_MASK);
-  setup_engine(&t_other,  &pool2, &ar2, &h2, &ops, base, 3999101u,  101u, 1000u, 0ULL);
+  pid_t child101 = spawn_sleeper_ptraceable();
+  setup_engine(&t_other,  &pool2, &ar2, &h2, &ops, base, (uint32_t)child101, 101u, 1000u, 0ULL);
   setup_engine(&t_tracee, &pool3, &ar3, &h3, &ops, base, (uint32_t)(child > 0 ? child : 3999200), 200u, 0u, 0ULL);
   pid_t child201 = spawn_sleeper_ptraceable();
   setup_engine(&t_tr2,    &pool4, &ar4, &h4, &ops, base, (uint32_t)(child201 > 0 ? child201 : 3999201), 201u, 0u, 0ULL);
@@ -356,7 +357,7 @@ static void run_step11a_suite(void) {
                 ayana_min_attach_shstate(&t_tr2,    shfd, 98304u) == 0);
   int reg_ok = att_ok &&
                register_proc(&kc, self_rpid, 100u, 1u, 0u) &&
-               register_proc(&kc, 3999101u, 101u, 1u, 1000u) &&
+               register_proc(&kc, (uint32_t)child101, 101u, 1u, 1000u) &&
                register_proc(&kc, (uint32_t)child, 200u, 100u, 0u) &&
                register_proc(&kc, (uint32_t)(child201 > 0 ? child201 : 3999201), 201u, 100u, 0u);
 
@@ -664,10 +665,12 @@ static void run_step11a_suite(void) {
         s7_ok == 1);
 
   /* S11a-8: PID-reuse protection (skewed starttime -> PEEKDATA, CONT(SIGUSR1), GETREGSET all
-   * return -ESRCH and child never receives SIGUSR1) + fail-closed ATTACH on nonexistent rpid -> -ESRCH! */
+   * return -ESRCH and child never receives SIGUSR1) + fail-closed ATTACH on a process that is gone -> -ESRCH! */
   int s8_ok = 0;
   {
-    register_proc(&kc, 3999280u, 280u, 100u, 0u);
+    pid_t c_gone = spawn_sleeper_ptraceable();
+    register_proc(&kc, (uint32_t)c_gone, 280u, 100u, 0u);
+    if (c_gone > 0) { kill(c_gone, SIGKILL); waitpid(c_gone, NULL, 0); }
     long r_att_dead = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 280, 0, 0, 0, 0}, 0);
 
     int sp8[2] = {-1, -1}, gp8[2] = {-1, -1};
@@ -1063,6 +1066,7 @@ static void run_step11a_suite(void) {
   ayana_keeper_conn_close(&kc_tracee, translated_gate, 57);
   ayana_keeper_conn_close(&kc_other, translated_gate, 57);
   ayana_keeper_conn_close(&kc, translated_gate, 57);
+  if (child101 > 0) { kill(child101, SIGKILL); waitpid(child101, NULL, 0); }
   if (child201 > 0) { kill(child201, SIGKILL); waitpid(child201, NULL, 0); }
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }
   unlink(sock_p); unlink(lock_p); unlink(state_p); rmdir(base);

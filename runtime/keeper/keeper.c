@@ -3783,6 +3783,13 @@ static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, u
       ev.events = EPOLLIN;
       ev.data.u64 = ep_tag(EP_KIND_PIDFD, (uint32_t)slot);
       epoll_ctl(k->ep_fd, EPOLL_CTL_ADD, ps->pidfd, &ev);
+    } else if (errno == ESRCH) {
+      /* Killed after it had sent the request: nothing would remove its row. */
+      memset(ps, 0, sizeof(*ps));
+      ps->reserver_cfd = -1;
+      ps->pidfd = -1;
+      cgs_unreserve(k->cg, reserve_tok);
+      return -ESRCH;
     }
   } else {
     ps->flags |= AYANA_SHPROC_F_ALIVE;

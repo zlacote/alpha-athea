@@ -971,6 +971,25 @@ static void suite_races(void) {
   check("race: cleanup", has_within(CG "/r/cgroup.events", "populated 0\n", 3000) && rm(CG "/r") == 0);
 }
 
+/* A child sends its registration and is killed; the keeper reads the message
+ * when the process is gone. No row may remain that nothing would ever remove. */
+static void suite_dead_on_arrival(void) {
+  (void)mk(CG "/d");
+  uint64_t tok = 0ULL;
+  pid_t c = spawn_in(K_SLEEP, 0, 360u, CG "/d");
+  (void)kop(AYANA_KOP_PROC_RESERVE, (uint32_t)c, 360u, 0u, 0u, &tok);
+  long during = num(CG "/d/pids.current", NULL);
+  pid_t dead = fork();
+  if (dead == 0) _exit(0);
+  (void)waitpid(dead, NULL, 0);
+  long r = kop(AYANA_KOP_PROC_FORK, (uint32_t)dead, 361u, 360u, tok, NULL);
+  check("dead on arrival: a process that is gone gets no row",
+        r == -ESRCH && during == 2 && num(CG "/d/pids.current", NULL) == 1);
+  finish(c);
+  check("dead on arrival: the cgroup empties",
+        has_within(CG "/d/cgroup.events", "populated 0\n", 1000) && rm(CG "/d") == 0);
+}
+
 static long wakeups(pid_t pid) {
   long sum = 0;
   char p[64], b[4096];
@@ -1266,6 +1285,7 @@ int main(void) {
     RUN(memory);
     RUN(kill);
     RUN(races);
+    RUN(dead_on_arrival);
     RUN(cost);
     RUN(cleanup_trace);
     RUN(half_fork);

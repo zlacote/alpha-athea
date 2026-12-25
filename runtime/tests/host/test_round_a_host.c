@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -492,6 +493,22 @@ static void test_unit5_signals_and_shstate_abi(void) {
   close(v1fd);
 }
 
+/* The keeper only takes processes that exist. */
+static uint32_t stand_in(void) {
+  pid_t p = fork();
+  if (p == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    for (;;) pause();
+  }
+  return (p > 0) ? (uint32_t)p : 0u;
+}
+
+static void end_stand_ins(const uint32_t *pids, uint32_t n) {
+  for (uint32_t i = 0u; i < n; i++) {
+    if (pids[i] != 0u) { kill((pid_t)pids[i], SIGKILL); waitpid((pid_t)pids[i], NULL, 0); }
+  }
+}
+
 static pid_t spawn_keeper(const char *dir, const char *max_procs_arg) {
   char lock_p[256], state_p[256], sock_p[256];
   snprintf(lock_p, sizeof(lock_p), "%s/keeper.lock", dir);
@@ -535,11 +552,13 @@ static void test_unit5_keeper_fork_and_growth(void) {
   int conn_ok = (ayana_keeper_conn_connect(&kc, sock1, (uint32_t)strlen(sock1), raw_host_gate, &knrs) == 0);
   struct ayana_keeper_req req;
   struct ayana_keeper_rep rep;
+  uint32_t real[140];
+  for (uint32_t i = 0; i < 140u; i++) real[i] = stand_in();
   int reg3_ok = conn_ok;
   for (uint32_t i = 0; i < 3u && reg3_ok; i++) {
     memset(&req, 0, sizeof(req)); memset(&rep, 0, sizeof(rep));
     req.op = AYANA_KOP_PROC_FORK;
-    req.pid_real = 50000u + i;
+    req.pid_real = real[i];
     req.pid_virt = 1u + i;
     if (ayana_keeper_conn_rpc(&kc, &req, &rep, raw_host_gate, &knrs) != 0) reg3_ok = 0;
   }
@@ -550,7 +569,7 @@ static void test_unit5_keeper_fork_and_growth(void) {
         reg3_ok && r_full == -ENOMEM);
 
   memset(&req, 0, sizeof(req)); memset(&rep, 0, sizeof(rep));
-  req.op = AYANA_KOP_PROC_EXIT; req.pid_real = 50002u;
+  req.op = AYANA_KOP_PROC_EXIT; req.pid_real = real[2];
   long r_ex = ayana_keeper_conn_rpc(&kc, &req, &rep, raw_host_gate, &knrs);
 
   memset(&req, 0, sizeof(req)); memset(&rep, 0, sizeof(rep));
@@ -578,7 +597,7 @@ static void test_unit5_keeper_fork_and_growth(void) {
   long r_res3 = ayana_keeper_conn_rpc(&kc, &req, &rep, raw_host_gate, &knrs);
   uint64_t tok3 = rep.val0;
   memset(&req, 0, sizeof(req)); memset(&rep, 0, sizeof(rep));
-  req.op = AYANA_KOP_PROC_FORK; req.pid_real = 50009u; req.pid_virt = 9u; req.arg1 = tok3;
+  req.op = AYANA_KOP_PROC_FORK; req.pid_real = real[3]; req.pid_virt = 9u; req.arg1 = tok3;
   long r_commit = ayana_keeper_conn_rpc(&kc, &req, &rep, raw_host_gate, &knrs);
   check("u5: PROC_RESERVE / PROC_RELEASE / EOF-reclaim / PROC_FORK commit lifecycle",
         r_ex == 0 && r_res1 == 0 && tok1 != 0ULL && r_res_busy == -ENOMEM &&
@@ -611,7 +630,7 @@ static void test_unit5_keeper_fork_and_growth(void) {
   for (uint32_t i = 0; i < 140u && reg140; i++) {
     memset(&req, 0, sizeof(req)); memset(&rep, 0, sizeof(rep));
     req.op = AYANA_KOP_PROC_FORK;
-    req.pid_real = 60000u + i;
+    req.pid_real = real[i];
     req.pid_virt = 100u + i;
     if (ayana_keeper_conn_rpc(&kc, &req, &rep, raw_host_gate, &knrs) != 0) reg140 = 0;
   }
@@ -622,7 +641,8 @@ static void test_unit5_keeper_fork_and_growth(void) {
   check("u5: keeper grows procs past 128 -> 256, in-place remap keeps view.base unchanged, proc #140 visible",
         att == 0 && reg140 && remapped == 1 &&
         view.base == base_before && view.mapped_size > sz_before &&
-        got139 == 1 && found139.pid_real == 60139u);
+        got139 == 1 && found139.pid_real == real[139]);
+  end_stand_ins(real, 140u);
 
   ayana_shstate_detach(&view, raw_host_gate, &snrs);
   close(sfd);
