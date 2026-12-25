@@ -134,7 +134,10 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 
 #define CLONE_VM_BIT      0x00000100ULL
 #define CLONE_VFORK_BIT   0x00004000ULL
+#define CLONE_PARENT_BIT  0x00008000ULL
 #define CLONE_THREAD_BIT  0x00010000ULL
+#define CLONE_PARENT_SETTID_BIT 0x00100000ULL
+#define CLONE_CHILD_SETTID_BIT  0x01000000ULL
 #define E_AGAIN           11L
 #define AYANA_FD_CEILING_CAP 65536ULL
 
@@ -1089,6 +1092,37 @@ void rt_fork_child_begin(struct ayana_thread_slot *slot) {
   (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
 }
 
+/* On Linux a child can be named (setpgid, kill of its group) as soon as fork
+ * returns, so its row must exist by then, however late the child itself runs.
+ * `who` describes the child as it began: a fork child is like its parent, a
+ * vfork child may have changed itself before exec. Returns the child's pid as
+ * the program knows it. */
+static __attribute__((noinline))
+long rt_keeper_child_born(struct ayana_thread_slot *slot, struct ayana_thread *who,
+                          uint64_t flags, uint32_t child_rpid, uint64_t reserve_tok) {
+  if (slot->keeper.fd < 0) return (long)child_rpid;
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  struct ayana_keeper_ident ident;
+  ayana_memset(&rep, 0, sizeof(rep));
+  ayana_min_build_proc_req(who, AYANA_KOP_PROC_FORKED, reserve_tok, &req, &ident);
+  if (who == &slot->thread && (flags & CLONE_PARENT_BIT) == 0ULL) req.arg0 = (uint64_t)who->pid_virt;
+  req.pid_real = slot->thread.pid_real;
+  req.tid_real = slot->thread.tid_real;
+  req.pid_virt = slot->thread.pid_virt;
+  req.arg2 = (uint64_t)child_rpid;
+  struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+  long rc = ayana_keeper_conn_rpc_io(&slot->keeper, &req, &ident, (uint32_t)sizeof(ident), &rep,
+                                     NULL, 0u, NULL, NULL, ayana_gate, &mnrs);
+  return (rc < 0 || rep.val0 == 0ULL) ? (long)child_rpid : (long)rep.val0;
+}
+
+/* The kernel wrote the real number for CLONE_{PARENT,CHILD}_SETTID. */
+static void rt_fix_settid(uint64_t flags, uint64_t bit, long where, uint32_t vpid, uint32_t rpid) {
+  if ((flags & bit) == 0ULL || vpid == rpid || where == 0L) return;
+  (void)ayana_uaccess_copy_to_user((void *)(uintptr_t)where, &vpid, sizeof(vpid));
+}
+
 static __attribute__((noinline))
 long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long args[6]) {
   struct ayana_thread *t = &slot->thread;
@@ -1155,6 +1189,11 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
                                      cslot);
     if (r > 0 && is_vfork) {
       ayana_min_record_child(t, (uint32_t)r);
+      if ((flags & CLONE_THREAD_BIT) == 0ULL) {
+        uint32_t rpid = (uint32_t)r;
+        r = rt_keeper_child_born(slot, &cslot->thread, flags, rpid, 0ULL);
+        rt_fix_settid(flags, CLONE_PARENT_SETTID_BIT, args[2], (uint32_t)r, rpid);
+      }
     }
     if (r < 0 || is_vfork) {
       /* On CLONE_VFORK the kernel wakes the parent only after the child has
@@ -1178,13 +1217,17 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
   if (r < 0) {
     if (reserve_tok != 0ULL) rt_keeper_release_proc(slot, reserve_tok);
   } else if (r > 0) {
-    ayana_min_record_child(t, (uint32_t)r);
+    uint32_t rpid = (uint32_t)r;
+    ayana_min_record_child(t, rpid);
+    r = rt_keeper_child_born(slot, t, flags, rpid, reserve_tok);
+    rt_fix_settid(flags, CLONE_PARENT_SETTID_BIT, args[2], (uint32_t)r, rpid);
   } else if (r == 0) {
     rt_fork_child_begin(slot);
     if (g_init_keeper_sock_len > 0u) {
       int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
       if (krc < 0) rt_die("keeper fork registration failed");
     }
+    rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], t->pid_virt, t->pid_real);
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }

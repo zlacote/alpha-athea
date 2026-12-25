@@ -6047,6 +6047,29 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       break;
     }
 
+    case AYANA_KOP_PROC_FORKED: {
+      uint32_t child = (uint32_t)req.arg2;
+      int s = -1;
+      for (uint32_t i = 0; i < k->procs_cap && s < 0; i++) {
+        if (k->procs[i].in_use && k->procs[i].pid_real == child &&
+            (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) != 0u) {
+          s = (int)i; /* the child was faster and knows itself better */
+        }
+      }
+      if (s < 0 && child > 1u && kill((pid_t)child, 0) == 0) {
+        s = register_or_update_proc_ex(k, child, 0u, (uint32_t)req.arg0, 0u, 0u, req.arg1);
+        register_proc_ident(k, s, pay, pay_len);
+      } else if (s < 0) {
+        release_proc_reservation_tok(k, req.arg1);
+        s = -ESRCH;
+      }
+      if (s < 0) rep.status = s;
+      else rep.val0 = k->procs[s].pid_virt;
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
     case AYANA_KOP_PROC_EXEC: {
       int s = register_or_update_proc(k, req.pid_real, req.pid_virt, (uint32_t)req.arg0, 0u, 0u);
       register_proc_ident(k, s, pay, pay_len);

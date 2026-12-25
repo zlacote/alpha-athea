@@ -49,6 +49,10 @@ enum ayana_keeper_op {
    * ppid, arg1 = pgid | sid << 32, arg2 = uid | gid << 32 (all virtual).
    * -EEXIST if another live process has the number. */
   AYANA_KOP_PROC_RESTORE = 28,
+  /* Sent by the parent before its fork or vfork returns: arg0 = the child's ppid,
+   * arg1 = reservation, arg2 = real pid of the child, payload = its identity.
+   * Whoever comes first, parent or child, makes the row; replies with the pid. */
+  AYANA_KOP_PROC_FORKED  = 29,
   AYANA_KOP_PROC_SETCRED = 40,
   /* Emulated cgroup v2. Paths are relative to the root of the hierarchy. */
   AYANA_KOP_CG_OPEN      = 32, /* arg0 = open flags, arg1 = euid | privileged << 32; replies with a vfd */

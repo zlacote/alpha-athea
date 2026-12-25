@@ -145,6 +145,21 @@ static long register_self(struct ayana_thread *t, struct ayana_keeper_conn *kc, 
                                   host_gate, &g_mnrs);
 }
 
+/* What the runtime of the parent does before its fork returns. */
+static long report_child(uint32_t child, uint32_t *out_vpid) {
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  struct ayana_keeper_ident id;
+  memset(&rep, 0, sizeof(rep));
+  ayana_min_build_proc_req(&g_t, AYANA_KOP_PROC_FORKED, 0ULL, &req, &id);
+  req.arg0 = g_t.pid_virt;
+  req.arg2 = child;
+  long r = ayana_keeper_conn_rpc_io(&g_kc, &req, &id, (uint32_t)sizeof(id), &rep, NULL, 0u, NULL,
+                                    NULL, host_gate, &g_mnrs);
+  *out_vpid = (uint32_t)rep.val0;
+  return r;
+}
+
 /* A container process driven over pipes: one command byte in, one long out. */
 struct proc { pid_t pid; int in, out; };
 
@@ -487,6 +502,29 @@ int main(void) {
   }
 
   test_vfork_identity();
+
+  /* A shell puts both ends of a pipeline into one group before either has run. */
+  {
+    struct ayana_sh_proc r1, r2;
+    uint32_t v1 = 0u, v2 = 0u, gone = 0u;
+    struct proc p1 = spawn(), p2 = spawn(), p3 = spawn();
+    check("born: known before it runs", report_child((uint32_t)p1.pid, &v1) == 0 &&
+          report_child((uint32_t)p2.pid, &v2) == 0 && v1 == (uint32_t)p1.pid &&
+          v2 == (uint32_t)p2.pid && row_of(&v, p1.pid, &r1) && r1.ppid_virt == 100u);
+    check("born: group made by the parent", sys1(&g_t, NR_SETPGID_A64, p1.pid, p1.pid, 0) == 0 &&
+          sys1(&g_t, NR_SETPGID_A64, p2.pid, p1.pid, 0) == 0 &&
+          row_of(&v, p2.pid, &r2) && r2.pgid_virt == (uint32_t)p1.pid);
+    check("born: and kept when the child comes", ask(&p2, 'r') == 0 && row_of(&v, p2.pid, &r2) &&
+          r2.pgid_virt == (uint32_t)p1.pid && ask(&p2, 'g') == (long)p1.pid);
+    check("born: a child that was faster knows itself better", ask(&p3, 'r') == 0 &&
+          ask(&p3, 'u') == 0 && report_child((uint32_t)p3.pid, &v2) == 0 &&
+          row_of(&v, p3.pid, &r2) && r2.uid == 1000u && r2.euid == 1001u);
+    pid_t dead = p1.pid;
+    finish(&p1);
+    check("born: nobody left to name", report_child((uint32_t)dead, &gone) == -ESRCH && gone == 0u);
+    finish(&p2);
+    finish(&p3);
+  }
 
   /* A keeper restart keeps every row, not only the first. */
   ayana_keeper_conn_close(&g_kc, host_gate, 57);

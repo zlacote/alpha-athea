@@ -162,6 +162,8 @@ static int child_main(const char *mode, const char *root) {
 
   char p[512];
   for (int i = 0; i < 100; i++) if (i != 1) close(i);
+  /* Whatever started the tests may have left descriptors open; 100 is outpipe's. */
+  (void)syscall(SYS_close_range, strcmp(mode, "outpipe") ? 100u : 101u, ~0u, 0u);
   if (chdir(root) != 0) return 1;
   int f = open("data", O_RDONLY);                    /* 0 */
   if (f != 0 || lseek(f, 7, SEEK_SET) != 7) return 2;
