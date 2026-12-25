@@ -21,6 +21,8 @@ data class SessionView(
     val running: Boolean,
     /** The full-screen program that has the session while it runs; null otherwise. */
     val fullScreen: ProgramScreen? = null,
+    /** That program is at work, not waiting for the user. */
+    val programWorking: Boolean = false,
     /** The shell's working directory with the home folder shown as `~`; null until reported. */
     val directory: String? = null,
     /** False while the chat's history is still being read, when it is first opened. */
@@ -29,7 +31,13 @@ data class SessionView(
     val hasEarlier: Boolean = false,
     /** The history is being read back, for the search to find an older match. */
     val searchingBack: Boolean = false,
-)
+) {
+    /** Something is being done here: a command, or a full-screen program as long as it works. */
+    val atWork: Boolean get() = if (fullScreen != null) programWorking else running
+
+    /** There is a program to take a bare Enter or Backspace. */
+    val takesBareKeys: Boolean get() = running || fullScreen != null
+}
 
 /**
  * A full-screen program and what it shows. Its frames come by themselves, many a second, so that

@@ -29,14 +29,20 @@ class SnapshotSchedule(
     @Volatile private var used = false
 
     /** Asked for, with how long to wait first. */
-    private val asked = Channel<Long>(Channel.CONFLATED)
+    private val asked = Channel<Long>(Channel.UNLIMITED)
 
     init {
         scope.launch(dispatcher) {
             delay(startAfterMs)
             while (isActive) {
-                val wait = withTimeoutOrNull(WORK_PERIOD_MS) { asked.receive() }
-                if (wait != null) delay(wait) else if (!working()) continue
+                var wait = withTimeoutOrNull(WORK_PERIOD_MS) { asked.receive() }
+                if (wait == null && !working()) continue
+                // Asked again meanwhile, it is as soon as the more pressing one wants: the app may
+                // leave the screen in the pause after a command.
+                while (wait != null) {
+                    val sooner = withTimeoutOrNull(wait) { asked.receive() } ?: break
+                    wait = minOf(wait, sooner)
+                }
                 save()
             }
         }

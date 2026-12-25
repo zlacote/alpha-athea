@@ -127,6 +127,9 @@ fun InputBar(
     /** The shell's working directory (`~` for home), shown as the prompt while the field is empty. */
     directory: String? = null,
     running: Boolean = false,
+    /** A program waits below: Enter and Backspace go to it when there is nothing in the field. */
+    bareKeys: Boolean = false,
+    onBareBackspace: () -> Unit = {},
     /**
      * True when the key row sits right below. Then the composer has no glass of its own: it and
      * the key row share one container (see [DockedPanelShape]), drawn by the caller.
@@ -154,6 +157,8 @@ fun InputBar(
             backdrop = composerBackdrop,
             directory = directory,
             running = running,
+            bareKeys = bareKeys,
+            onBareBackspace = onBareBackspace,
             docked = docked,
             caretHidden = caretHidden,
             onSendBounds = onSendBounds,
@@ -182,7 +187,10 @@ fun InputBar(
 private fun Modifier.barPadding(): Modifier =
     this
         .padding(horizontal = Ui.floatingMarginH)
-        .padding(top = 10.dp, bottom = 8.dp)
+        .padding(top = COMPOSER_GAP, bottom = 8.dp)
+
+/** What the composer keeps free above it, with the key row or without. */
+internal val COMPOSER_GAP = 10.dp
 
 /** Rounded on top only: the panel's flat bottom continues straight into the key row below it. */
 internal val DockedPanelShape = RoundedCornerShape(topStart = Ui.panelRadius, topEnd = Ui.panelRadius)
@@ -209,6 +217,8 @@ private fun DraftPanel(
     backdrop: LiquidBackdrop?,
     directory: String?,
     running: Boolean,
+    bareKeys: Boolean,
+    onBareBackspace: () -> Unit,
     docked: Boolean,
     caretHidden: Boolean,
     onSendBounds: (Rect) -> Unit,
@@ -305,6 +315,7 @@ private fun DraftPanel(
                         selectionColours
                     },
                 ) {
+                    BackspaceWhenEmpty(empty = { bareKeys && draft.isEmpty() }, onBackspace = onBareBackspace) { backspace ->
                     BasicTextField(
                         value = TextFieldValue(
                             text = draft,
@@ -354,6 +365,7 @@ private fun DraftPanel(
                             // the glass under them and all the screen it records.
                             .graphicsLayer()
                             .onSizeChanged { fieldWidthPx = it.width }
+                            .then(backspace)
                             .then(LocalComposerFocus.current?.let { Modifier.focusRequester(it) } ?: Modifier),
                         textStyle = fieldStyle,
                         cursorBrush = SolidColor(if (caretHidden) Color.Transparent else caretColor),
@@ -412,6 +424,7 @@ private fun DraftPanel(
                             }
                         },
                     )
+                    }
                 }
                 if (compact) {
                     IconButton(
@@ -444,7 +457,7 @@ private fun DraftPanel(
                         }
                     }
                     SendCircleButton(
-                        enabled = draft.isNotBlank(),
+                        enabled = bareKeys || draft.isNotBlank(),
                         onClick = onSend,
                         onBounds = onSendBounds,
                     )

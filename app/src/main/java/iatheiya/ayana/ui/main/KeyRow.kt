@@ -1,10 +1,17 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import iatheiya.ayana.ui.liquid.sharedGap
 
-import iatheiya.ayana.ui.liquid.gapBlurSource
+import iatheiya.ayana.ui.liquid.GapBlur
 
-import iatheiya.ayana.ui.liquid.rememberGapBlur
 
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
@@ -44,7 +51,6 @@ import iatheiya.ayana.data.KeyKind
 import iatheiya.ayana.ui.common.EqualCellGrid
 import iatheiya.ayana.ui.common.pressWash
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
-import iatheiya.ayana.ui.liquid.backdropGap
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.theme.AccentColor
 import iatheiya.ayana.ui.theme.Ui
@@ -80,6 +86,9 @@ enum class CursorKey(val sequence: String) {
     END("\u001B[F"),
     PAGE_UP("\u001B[5~"),
     PAGE_DOWN("\u001B[6~");
+
+    /** Held, it goes on; Home and End have nowhere further to go. */
+    val repeats: Boolean get() = this != HOME && this != END
 
     companion object {
         /** The cursor key whose bytes are [payload], or null for any other key. */
@@ -197,6 +206,8 @@ fun KeyRow(
     onToggleStickyPrefix: (payload: String, lock: Boolean) -> Unit,
     onConsumeStickyPrefix: () -> Unit,
     modifier: Modifier = Modifier,
+    /** The blur its lines show, made around it. */
+    gaps: GapBlur,
     rows: Int = 1,
     cols: Int = Ui.keyVisibleCount,
     /** False when the row sits inside a container that already draws the glass. */
@@ -207,15 +218,12 @@ fun KeyRow(
     // Fixed bar with thin equal-width cells — not floating chips. The cell
     // width is owned by EqualCellGrid, so KeyRow carries no viewport logic
     // itself. One grid, one scroll state, one place to reason about.
-    // The lines between the keys share one blur, made once under the whole row.
-    val gaps = rememberGapBlur()
     val backdrop = LocalLiquidBackdrop.current
     Surface(
         color = Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier
             .fillMaxWidth()
-            .gapBlurSource(backdrop, gaps)
             .then(
                 if (glass) {
                     Modifier.liquidGlass(LocalLiquidBackdrop.current, RectangleShape, 0.dp, lit = false, flat = true)
@@ -244,7 +252,7 @@ fun KeyRow(
                 val selected = (key.kind == KeyActionKind.TOGGLE_STICKY_CTRL && stickyCtrl) ||
                     (key.kind == KeyActionKind.TOGGLE_STICKY_ALT && stickyAlt) ||
                     (key.sticky && stickyPrefix == key.payload)
-                KeyCell(key = key, selected = selected) {
+                KeyCell(key = key, selected = selected, repeats = !key.sticky && CursorKey.of(key.payload)?.repeats == true) {
                     // A sticky key does not fire itself: it latches its payload as the prefix the
                     // next key will carry (a user-made modifier). Pressing it again unlatches.
                     if (key.sticky) {
@@ -301,12 +309,16 @@ fun KeyRow(
 private fun KeyCell(
     key: TerminalKey,
     selected: Boolean,
+    /** Held down, it is pressed again and again, faster and faster, as on a keyboard. */
+    repeats: Boolean,
     onClick: () -> Unit,
 ) {
     // Two layers, one per state: the armed wash fades with the sticky Ctrl state, the press wash
     // with the finger. No material ripple, so a press never replays on top of the armed state.
     val source = remember { MutableInteractionSource() }
     val haptic = LocalHapticFeedback.current
+    val held = remember { mutableStateOf(false) }
+    if (repeats) RepeatWhileHeld(source, held, onClick)
     val armed by animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = tween(durationMillis = 160),
@@ -323,8 +335,11 @@ private fun KeyCell(
                 interactionSource = source,
                 indication = null,
                 onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onClick()
+                    // Held, it has done its work by the time the finger leaves.
+                    if (!held.value) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onClick()
+                    }
                 },
             )
             .padding(horizontal = Ui.keyPaddingH),
@@ -333,6 +348,33 @@ private fun KeyCell(
         KeyFaceText(key.label, selected)
     }
 }
+
+/** Presses the key on while the finger stays on it. [held] tells that it did, until the next press. */
+@Composable
+private fun RepeatWhileHeld(source: InteractionSource, held: MutableState<Boolean>, press: () -> Unit) {
+    val current by rememberUpdatedState(press)
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(source) {
+        source.interactions.collectLatest { interaction ->
+            if (interaction !is PressInteraction.Press) return@collectLatest
+            held.value = false
+            delay(HOLD_DELAY_MS)
+            held.value = true
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            var pause = REPEAT_FIRST_MS
+            while (true) {
+                current()
+                delay(pause.toLong())
+                pause = (pause * REPEAT_SPEED_UP).coerceAtLeast(REPEAT_LAST_MS)
+            }
+        }
+    }
+}
+
+private const val HOLD_DELAY_MS = 380L
+private const val REPEAT_FIRST_MS = 110f
+private const val REPEAT_LAST_MS = 28f
+private const val REPEAT_SPEED_UP = 0.93f
 
 /**
  * A key's label exactly as the key row draws it. The key editor on the Keys page draws its keys

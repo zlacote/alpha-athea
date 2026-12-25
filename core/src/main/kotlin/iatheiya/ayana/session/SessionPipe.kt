@@ -27,6 +27,11 @@ internal class SessionPipe(
     var frames: MutableStateFlow<ScreenSnapshot>? = null
     var program: ProgramScreen? = null
 
+    /** Whether the program is at work (see [ProgramActivity]), as last shown, and who looks again later. */
+    var activity = ProgramActivity()
+    var programWorking = false
+    var workingLook: Job? = null
+
     /**
      * Where the stretches of the chat's history start in its journal, oldest first: one at the
      * last clear (or the start), then one at every command after it.

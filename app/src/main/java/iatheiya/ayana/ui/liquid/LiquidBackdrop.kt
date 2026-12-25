@@ -15,6 +15,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.toRect
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -43,6 +46,7 @@ import iatheiya.ayana.ui.theme.glassFill
 import iatheiya.ayana.ui.theme.solidChrome
 import iatheiya.ayana.ui.theme.toPath
 import iatheiya.ayana.ui.theme.Ui
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -105,9 +109,18 @@ fun Modifier.backdropLight(backdrop: LiquidBackdrop?): Modifier {
 /** The backdrop that glass surfaces below this point refract. Null means plain glass. */
 val LocalLiquidBackdrop = compositionLocalOf<LiquidBackdrop?> { null }
 
+/**
+ * With [kept] the recording is drawn once in a frame, into a picture of its own, and everything
+ * that samples it takes from that picture. Otherwise each draws all of the content again, with
+ * whatever blurs are in it: under a panel, two buttons and the lines between the keys, the soft
+ * edges of the chat were blurred anew for every one of them. It costs a picture of the screen's
+ * size, so it is for a backdrop that has soft edges in it or under them, or many who sample it.
+ */
 @Composable
-fun rememberLiquidBackdrop(): LiquidBackdrop {
-    val layer = rememberGraphicsLayer()
+fun rememberLiquidBackdrop(kept: Boolean = false): LiquidBackdrop {
+    val layer = rememberGraphicsLayer().apply {
+        compositingStrategy = if (kept) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+    }
     return remember(layer) { LiquidBackdrop(layer) }
 }
 
@@ -224,11 +237,11 @@ fun Modifier.liquidGlass(
 }
 
 /**
- * Draws [layer], moved by [offset], and where this surface runs past the recorded content (a
+ * Draws [backdrop], moved by [offset], and where this surface, [area] large, runs past it (a
  * panel spilling over the screen's edge) fills the rest with the content mirrored at that edge.
  * Left empty, the blur mixed the empty pixels in, and the glass faded out toward that edge.
  */
-private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Offset) {
+private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Offset, area: Size = size) {
     val layer = backdrop.layer
     // Mirrored only past an edge of the content that lies at the screen's edge. One inside the
     // screen is a page sliding away (a back gesture): past it lies the page coming out from under,
@@ -248,17 +261,17 @@ private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Off
     fun content() = translate(left, top) { drawLayer(layer) }
     content()
     if (layer.size.width <= 0 || layer.size.height <= 0) return
-    if (bottomAtEdge && bottom < size.height) {
-        clipRect(top = bottom) { scale(1f, -1f, pivot = Offset(0f, bottom)) { content() } }
+    if (bottomAtEdge && bottom < area.height) {
+        clipRect(0f, bottom, area.width, area.height) { scale(1f, -1f, pivot = Offset(0f, bottom)) { content() } }
     }
     if (topAtEdge && top > 0f) {
-        clipRect(bottom = top) { scale(1f, -1f, pivot = Offset(0f, top)) { content() } }
+        clipRect(0f, 0f, area.width, top) { scale(1f, -1f, pivot = Offset(0f, top)) { content() } }
     }
     if (leftAtEdge && left > 0f) {
-        clipRect(right = left) { scale(-1f, 1f, pivot = Offset(left, 0f)) { content() } }
+        clipRect(0f, 0f, left, area.height) { scale(-1f, 1f, pivot = Offset(left, 0f)) { content() } }
     }
-    if (rightAtEdge && right < size.width) {
-        clipRect(left = right) { scale(-1f, 1f, pivot = Offset(right, 0f)) { content() } }
+    if (rightAtEdge && right < area.width) {
+        clipRect(right, 0f, area.width, area.height) { scale(-1f, 1f, pivot = Offset(right, 0f)) { content() } }
     }
     // The lights over the content, only those that reach this surface: a surface they do not reach
     // does not draw them, so their changes do not touch it.
@@ -267,105 +280,142 @@ private fun DrawScope.drawBackdropMirrored(backdrop: LiquidBackdrop, offset: Off
         val from = light.rootOrigin - here
         val lit = light.layer.size
         if (lit.width <= 0 || lit.height <= 0) continue
-        if (from.x >= size.width || from.y >= size.height || from.x + lit.width <= 0f || from.y + lit.height <= 0f) continue
+        if (from.x >= area.width || from.y >= area.height || from.x + lit.width <= 0f || from.y + lit.height <= 0f) continue
         translate(from.x, from.y) { drawLayer(light.layer) }
     }
 }
 
 /**
- * A gap inside a glass surface, such as the line between the composer and the key row or between
- * two keys. It is not cut out to the page (text behind would show through it, sharp) and not
- * left as glass: it shows the backdrop under a much stronger blur, without the glass fill. So the
- * surface reads as parts of one panel, while nothing behind it is legible.
- *
- * With glass off, or where the blur cannot be drawn (before Android 12), the gap is a plain cutout
- * in the page colour, like the dividers in the settings cards.
+ * A strongly blurred copy of a part of a backdrop. A strong blur leaves nothing finer than a few
+ * pixels, so it is made on a picture four times smaller each way, for a sixteenth of the work, and
+ * stretched back as it is drawn. The picture is halved twice: each point is the plain mean of the
+ * sixteen under it, so text sliding by does not make the blur flicker.
  */
-@Composable
-fun Modifier.backdropGap(backdrop: LiquidBackdrop?, blur: Dp = GAP_BLUR): Modifier {
-    val layer = rememberGraphicsLayer()
-    val placement = remember { GlassPlacement() }
-    val cutout = MaterialTheme.colorScheme.background
-    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-        return drawBehind { drawRect(cutout) }
+private class SoftCopy(private val half: GraphicsLayer, private val small: GraphicsLayer, private val done: GraphicsLayer) {
+    private var radius = Float.NaN
+    private var margin = 0
+
+    init {
+        half.compositingStrategy = CompositingStrategy.Offscreen
+        // The blur once in a frame, however many show parts of it.
+        done.compositingStrategy = CompositingStrategy.Offscreen
     }
-    return this
-        .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
-        .drawBehind {
-            val radius = blur.toPx()
-            if (layer.renderEffect == null) layer.renderEffect = steadyBlur(radius).asComposeRenderEffect()
-            // Recorded with a margin of the blur radius on every side, so the blur at the gap's
-            // edges is made of the real neighbouring backdrop, not of clamped edge pixels.
-            val margin = radius * 2
-            val offset = placement.rootOrigin - backdrop.rootOrigin
-            val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
-            layer.record(this, layoutDirection, pixels) {
-                drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
-            }
-            clipRect { translate(-margin, -margin) { drawLayer(layer) } }
+
+    /**
+     * Records [backdrop] from [offset] on, [area] large, blurred by [blurPx]. A margin around it
+     * makes the blur at its edges of what really lies next to them. [over] is drawn on the small
+     * picture before it is blurred, in the coordinates of [area].
+     */
+    fun record(scope: DrawScope, backdrop: LiquidBackdrop, offset: Offset, area: Size, blurPx: Float, over: DrawScope.(Rect) -> Unit = {}) {
+        if (radius != blurPx) {
+            radius = blurPx
+            small.renderEffect = steadyBlur(blurPx, SHRINK).asComposeRenderEffect()
         }
+        val margin = ceil(blurPx * 2 / SHRINK).toInt() * SHRINK
+        this.margin = margin
+        val width = ceil((area.width + margin * 2) / SHRINK).toInt()
+        val height = ceil((area.height + margin * 2) / SHRINK).toInt()
+        val whole = Size(width * SHRINK.toFloat(), height * SHRINK.toFloat())
+        half.record(scope, scope.layoutDirection, IntSize(width * 2, height * 2)) {
+            scale(2f / SHRINK, pivot = Offset.Zero) {
+                drawBackdropMirrored(backdrop, offset - Offset(margin.toFloat(), margin.toFloat()), whole)
+            }
+        }
+        small.record(scope, scope.layoutDirection, IntSize(width, height)) {
+            scale(0.5f, pivot = Offset.Zero) { drawLayer(half) }
+            scale(1f / SHRINK, pivot = Offset.Zero) {
+                translate(margin.toFloat(), margin.toFloat()) {
+                    over(Rect(Offset(-margin.toFloat(), -margin.toFloat()), whole))
+                }
+            }
+        }
+        done.record(scope, scope.layoutDirection, IntSize(width, height)) { drawLayer(small) }
+    }
+
+    /** Draws what lies [at] in the recorded area, over all of [scope]. */
+    fun draw(scope: DrawScope, at: Offset = Offset.Zero) = with(scope) {
+        clipRect {
+            translate(-at.x - margin, -at.y - margin) {
+                scale(SHRINK.toFloat(), pivot = Offset.Zero) { drawLayer(done) }
+            }
+        }
+    }
+
+    private companion object {
+        const val SHRINK = 4
+    }
 }
+
+@Composable
+private fun rememberSoftCopy(): SoftCopy {
+    val half = rememberGraphicsLayer()
+    val small = rememberGraphicsLayer()
+    val done = rememberGraphicsLayer()
+    return remember(half, small, done) { SoftCopy(half, small, done) }
+}
+
+/**
+ * The gaps inside a glass panel, such as the line between the composer and the key row and those
+ * between the keys. They are not cut out to the page (text behind would show through, sharp) and
+ * not left as glass: they show the backdrop under a much stronger blur, without the glass fill. So
+ * the surface reads as parts of one panel, while nothing behind it is legible. The backdrop is
+ * blurred once for all of them ([gapBlurSource] around them), and each gap shows its own part
+ * ([sharedGap]).
+ *
+ * With glass off, or where the blur cannot be drawn (before Android 12), a gap is a plain cutout
+ * in the page colour ([plainGap]), like the dividers in the settings cards.
+ */
+class GapBlur private constructor(private val copy: SoftCopy) {
+    internal var rootOrigin: Offset by mutableStateOf(Offset.Zero)
+
+    internal fun record(scope: DrawScope, backdrop: LiquidBackdrop) =
+        copy.record(scope, backdrop, rootOrigin - backdrop.rootOrigin, scope.size, with(scope) { GAP_BLUR.toPx() })
+
+    internal fun draw(scope: DrawScope, rootOrigin: Offset) = copy.draw(scope, rootOrigin - this.rootOrigin)
+
+    companion object {
+        @Composable
+        internal fun remembered(): GapBlur {
+            val copy = rememberSoftCopy()
+            return remember(copy) { GapBlur(copy) }
+        }
+    }
+}
+
+@Composable
+fun rememberGapBlur(): GapBlur = GapBlur.remembered()
 
 private val GAP_BLUR = 24.dp
 
 /** How near the screen's edge, in pixels, an edge of the recorded content counts as at it. */
 private const val EDGE_SLOP = 1f
 
-/**
- * One blur for many gaps, such as the lines between the keys: the backdrop under a whole panel
- * blurred once ([gapBlurSource] on the panel), and each gap showing its own part of it
- * ([sharedGap]). A blur of its own for every gap, each frame the chat behind moved, was the most of
- * what the composer cost; the picture is the same, the blur at each point being made of the same
- * surroundings.
- */
-class GapBlur internal constructor(internal val layer: GraphicsLayer) {
-    internal var rootOrigin: Offset by mutableStateOf(Offset.Zero)
-    internal var margin by mutableStateOf(0f)
-}
+private fun gapsBlur(backdrop: LiquidBackdrop?): Boolean =
+    GlassTuning.enabled && backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-@Composable
-fun rememberGapBlur(): GapBlur {
-    val layer = rememberGraphicsLayer()
-    return remember(layer) { GapBlur(layer) }
-}
-
-/** Blurs [backdrop] under this panel into [gaps], for the gaps inside it to show. Draws nothing itself. */
-fun Modifier.gapBlurSource(backdrop: LiquidBackdrop?, gaps: GapBlur, blur: Dp = GAP_BLUR): Modifier {
-    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
+/** Blurs [backdrop] under this element into [gaps], for the gaps inside it to show. Draws nothing itself. */
+fun Modifier.gapBlurSource(backdrop: LiquidBackdrop?, gaps: GapBlur): Modifier {
+    if (backdrop == null || !gapsBlur(backdrop)) return this
     return this
         .onGloballyPositioned { gaps.rootOrigin = it.positionInRoot() }
-        .drawBehind {
-            val radius = blur.toPx()
-            if (gaps.layer.renderEffect == null) gaps.layer.renderEffect = steadyBlur(radius).asComposeRenderEffect()
-            // With a margin of the blur radius on every side, as for a single gap.
-            val margin = radius * 2
-            val offset = gaps.rootOrigin - backdrop.rootOrigin
-            val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
-            gaps.layer.record(this, layoutDirection, pixels) {
-                drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
-            }
-            if (gaps.margin != margin) gaps.margin = margin
-        }
+        .drawBehind { gaps.record(this, backdrop) }
 }
 
-/**
- * A gap ([backdropGap]) showing its part of the blur its panel made once for all its gaps
- * ([gapBlurSource]). Where there is no blur to show, it is the same plain cutout.
- */
+/** A gap showing its part of [gaps]; where there is no blur to show, a [plainGap]. */
 @Composable
 fun Modifier.sharedGap(backdrop: LiquidBackdrop?, gaps: GapBlur): Modifier {
     val placement = remember { GlassPlacement() }
-    val cutout = MaterialTheme.colorScheme.background
-    if (!GlassTuning.enabled || backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-        return drawBehind { drawRect(cutout) }
-    }
+    if (!gapsBlur(backdrop)) return plainGap()
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
-        .drawBehind {
-            val at = placement.rootOrigin - gaps.rootOrigin
-            val margin = gaps.margin
-            clipRect { translate(-at.x - margin, -at.y - margin) { drawLayer(gaps.layer) } }
-        }
+        .drawBehind { gaps.draw(this, placement.rootOrigin) }
+}
+
+/** A gap that is a cutout in the page colour. */
+@Composable
+fun Modifier.plainGap(): Modifier {
+    val cutout = MaterialTheme.colorScheme.background
+    return drawBehind { drawRect(cutout) }
 }
 
 /** Which edge of the screen a soft edge leans against. */
@@ -390,7 +440,7 @@ fun Modifier.edgeDim(edge: Edge, reach: () -> Float = { 1f }, peak: Float = Ui.e
         val length = size.height * reach().coerceIn(0f, 1f)
         if (length < 1f || size.width <= 0f) return@onDrawBehind
         val start = if (edge == Edge.Top) 0f else size.height - length
-        drawIntoCanvas { shade.draw(it.nativeCanvas, 0f, size.width, start, length, size.height) }
+        drawIntoCanvas { shade.draw(it.nativeCanvas, size.toRect(), start, length) }
     }
 }
 
@@ -407,33 +457,23 @@ fun Modifier.edgeBlur(
     reach: () -> Float = { 1f },
     blur: Dp = Ui.edgeBlur,
 ): Modifier {
-    val blurred = rememberGraphicsLayer()
+    val copy = rememberSoftCopy()
     val placement = remember { GlassPlacement() }
     if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return this
     return this
         .onGloballyPositioned { placement.rootOrigin = it.positionInRoot() }
         .drawWithCache {
-            val radius = blur.toPx()
-            val margin = radius * 2
-            val pixels = IntSize((size.width + margin * 2).roundToInt(), (size.height + margin * 2).roundToInt())
             val mask = EdgeShade(edge, 1f, fullFrom = 1f, smoother = true, cut = true)
-            if (blurred.renderEffect == null) blurred.renderEffect = steadyBlur(radius).asComposeRenderEffect()
-            // Its own buffer, so the mask cuts only the picture under it.
-            blurred.compositingStrategy = CompositingStrategy.Offscreen
             onDrawBehind {
                 val length = size.height * BLUR_REACH * reach().coerceIn(0f, 1f)
                 if (size.width <= 0f || length < 1f) return@onDrawBehind
-                val offset = placement.rootOrigin - backdrop.rootOrigin
-                // The mask lies over the recorded backdrop, in the margin's frame: whole past the
-                // edge, fading away from it, nothing beyond. One layer, masked and then blurred.
-                val start = margin + if (edge == Edge.Top) 0f else size.height - length
-                blurred.record(this, layoutDirection, pixels) {
-                    drawBackdropMirrored(backdrop, offset - Offset(margin, margin))
-                    drawIntoCanvas {
-                        mask.draw(it.nativeCanvas, 0f, pixels.width.toFloat(), start, length, pixels.height.toFloat())
-                    }
+                // The mask lies over the recorded backdrop: whole past the edge, fading away from
+                // it, nothing beyond. First masked, then blurred.
+                val start = if (edge == Edge.Top) 0f else size.height - length
+                copy.record(this, backdrop, placement.rootOrigin - backdrop.rootOrigin, size, blur.toPx()) { whole ->
+                    drawIntoCanvas { mask.draw(it.nativeCanvas, whole, start, length) }
                 }
-                clipRect { translate(-margin, -margin) { drawLayer(blurred) } }
+                copy.draw(this)
             }
         }
 }
@@ -470,17 +510,17 @@ private class EdgeShade(edge: Edge, peak: Float, fullFrom: Float, smoother: Bool
     }
 
     /**
-     * Draws it [length] long from [start], down the canvas; as a cut, over the whole of it to
-     * [bottom], so that nothing past the gradient is kept.
+     * Draws it [length] long from [start], down the canvas; as a cut, over all of [whole], so that
+     * nothing past the gradient is kept.
      */
-    fun draw(canvas: android.graphics.Canvas, left: Float, right: Float, start: Float, length: Float, bottom: Float) {
+    fun draw(canvas: android.graphics.Canvas, whole: Rect, start: Float, length: Float) {
         matrix.setScale(1f, length)
         matrix.postTranslate(0f, start)
         shader.setLocalMatrix(matrix)
         if (paint.blendMode == android.graphics.BlendMode.DST_IN) {
-            canvas.drawRect(left, 0f, right, bottom, paint)
+            canvas.drawRect(whole.left, whole.top, whole.right, whole.bottom, paint)
         } else {
-            canvas.drawRect(left, start, right, start + length, paint)
+            canvas.drawRect(whole.left, start, whole.right, start + length, paint)
         }
     }
 }

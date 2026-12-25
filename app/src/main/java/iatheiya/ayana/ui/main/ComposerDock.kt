@@ -55,7 +55,9 @@ import iatheiya.ayana.ui.MainViewModel
 import iatheiya.ayana.ui.UiState
 import iatheiya.ayana.ui.liquid.LiquidBackdrop
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
-import iatheiya.ayana.ui.liquid.backdropGap
+import iatheiya.ayana.ui.liquid.gapBlurSource
+import iatheiya.ayana.ui.liquid.rememberGapBlur
+import iatheiya.ayana.ui.liquid.sharedGap
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.theme.Ui
 
@@ -96,7 +98,7 @@ internal fun BottomBar(
     // its ends is on screen.
     val container = if (docked) {
         Modifier
-            .padding(top = 10.dp)
+            .padding(top = COMPOSER_GAP)
             .bleedPastEdges(DOCK_BLEED)
             .liquidGlass(composerBackdrop, DockedPanelShape, Ui.panelRadius, bottomCornerRadius = 0.dp)
             .padding(start = DOCK_BLEED, end = DOCK_BLEED, bottom = DOCK_BLEED)
@@ -128,46 +130,53 @@ internal fun BottomBar(
             composerBackdrop = composerBackdrop,
             directory = current?.directory,
             running = current?.running == true,
+            bareKeys = current?.takesBareKeys == true,
+            onBareBackspace = { viewModel.sendDirectText(BACKSPACE) },
             docked = keyRowShown,
             caretHidden = caretHidden,
             onSendBounds = onSendBounds,
             onPanelBounds = onPanelBounds,
         )
         if (keyRowShown) {
-            // The line between the composer and the keys, like the dividers in the settings cards,
-            // made of strong blur rather than a cut, so nothing behind it can be read.
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(DOCK_GAP)
-                    .backdropGap(composerBackdrop),
-            )
-            val keys = remember(state.workspace.customKeys) {
-                effectiveKeyRow(state.workspace.customKeys).map { it.toTerminalKey() }
+            // This line and those between the keys share one blur, made once under all of them.
+            val gaps = rememberGapBlur()
+            Column(Modifier.gapBlurSource(composerBackdrop, gaps)) {
+                // The line between the composer and the keys, like the dividers in the settings cards,
+                // made of strong blur rather than a cut, so nothing behind it can be read.
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(DOCK_GAP)
+                        .sharedGap(composerBackdrop, gaps),
+                )
+                val keys = remember(state.workspace.customKeys) {
+                    effectiveKeyRow(state.workspace.customKeys).map { it.toTerminalKey() }
+                }
+                KeyRow(
+                    keys = keys,
+                    gaps = gaps,
+                    stickyCtrl = state.stickyCtrl,
+                    stickyAlt = state.stickyAlt,
+                    stickyPrefix = state.stickyPrefix,
+                    suggestionActive = suggestion != null,
+                    onInsert = viewModel::insertIntoDraft,
+                    onSendBytes = viewModel::sendDirectText,
+                    onCursor = viewModel::pressCursorKey,
+                    onAcceptSuggestion = viewModel::acceptSuggestion,
+                    onToggleStickyCtrl = viewModel::toggleStickyCtrl,
+                    onConsumeStickyCtrl = viewModel::consumeStickyCtrl,
+                    onToggleStickyAlt = viewModel::toggleStickyAlt,
+                    onConsumeStickyAlt = viewModel::consumeStickyAlt,
+                    onToggleStickyPrefix = viewModel::toggleStickyPrefix,
+                    onConsumeStickyPrefix = viewModel::consumeStickyPrefix,
+                    // The navigation bar's room is part of the row, so its separators reach the edge.
+                    // While the keyboard is up it covers the bar, and the screen already moved up.
+                    bottomTail = navigationBarTail(),
+                    rows = state.workspace.settings.keyRows,
+                    cols = state.workspace.settings.keyCols,
+                    glass = false,
+                )
             }
-            KeyRow(
-                keys = keys,
-                stickyCtrl = state.stickyCtrl,
-                stickyAlt = state.stickyAlt,
-                stickyPrefix = state.stickyPrefix,
-                suggestionActive = suggestion != null,
-                onInsert = viewModel::insertIntoDraft,
-                onSendBytes = viewModel::sendDirectText,
-                onCursor = viewModel::pressCursorKey,
-                onAcceptSuggestion = viewModel::acceptSuggestion,
-                onToggleStickyCtrl = viewModel::toggleStickyCtrl,
-                onConsumeStickyCtrl = viewModel::consumeStickyCtrl,
-                onToggleStickyAlt = viewModel::toggleStickyAlt,
-                onConsumeStickyAlt = viewModel::consumeStickyAlt,
-                onToggleStickyPrefix = viewModel::toggleStickyPrefix,
-                onConsumeStickyPrefix = viewModel::consumeStickyPrefix,
-                // The navigation bar's room is part of the row, so its separators reach the edge.
-                // While the keyboard is up it covers the bar, and the screen already moved up.
-                bottomTail = navigationBarTail(),
-                rows = state.workspace.settings.keyRows,
-                cols = state.workspace.settings.keyCols,
-                glass = false,
-            )
         }
     }
 }

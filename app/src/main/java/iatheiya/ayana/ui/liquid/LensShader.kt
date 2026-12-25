@@ -121,11 +121,28 @@ private const val DEGREES_TO_RADIANS = 0.017453292f
  * by as much, so the two together blur exactly as much as asked.
  */
 @RequiresApi(Build.VERSION_CODES.S)
-internal fun steadyBlur(radiusPx: Float): RenderEffect {
+internal fun steadyBlur(radiusPx: Float): RenderEffect = steadyBlurOf(radiusToSigma(radiusPx))
+
+/**
+ * The same blur for a picture already shrunk by [shrunk] each way and stretched back afterwards,
+ * which spreads it a little by itself.
+ */
+@RequiresApi(Build.VERSION_CODES.S)
+internal fun steadyBlur(radiusPx: Float, shrunk: Int): RenderEffect {
     val sigma = radiusToSigma(radiusPx)
+    // The mean over the points put together, and the stretching between two of them.
+    val own = (shrunk * shrunk - 1) / 12f + shrunk * shrunk / 6f
+    return steadyBlurOf(sqrt(max(sigma * sigma - own, 0f)) / shrunk)
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private fun steadyBlurOf(sigma: Float): RenderEffect {
     var shrink = 1f
     while (sigma / shrink > FULL_SIZE_SIGMA) shrink *= 2f
-    if (shrink == 1f) return RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+    if (shrink == 1f) {
+        val radius = sigmaToRadius(sigma)
+        return RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+    }
     val preSigma = min(PRE_SIGMA_PER_SHRINK * shrink, FULL_SIZE_SIGMA - 0.5f)
     val mainSigma = sqrt(max(sigma * sigma - preSigma * preSigma, MIN_SIGMA * MIN_SIGMA))
     val pre = sigmaToRadius(preSigma)
@@ -215,6 +232,10 @@ half4 main(float2 xy) {
     }
     float minHalf = min(halfSize.x, halfSize.y);
     float bezelWidth = min(bezel, minHalf);
+    // Inside the bezel the glass is flat and unlit: nothing below would change the backdrop.
+    if (-sdf >= max(bezelWidth, highlightWidth)) {
+        return backdrop;
+    }
     float2 slope = glassSlope(p, halfSize, r, max(bezelWidth * 0.25, 1.0));
     // The direction alone, for the light; the bend and the fringe follow the slope itself.
     float2 n = normalize(slope + float2(1e-6));

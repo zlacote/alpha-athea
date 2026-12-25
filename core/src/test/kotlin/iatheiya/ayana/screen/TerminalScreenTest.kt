@@ -419,4 +419,57 @@ class TerminalScreenTest {
             assertTrue(shown.lines.none { it.code(0) == ScreenRow.TAIL })
         }
     }
+
+    private fun ByteArray?.shown() = this?.toString(Charsets.ISO_8859_1)
+
+    @Test
+    fun `each form of the mouse has its own bytes`() {
+        val screen = TerminalScreen(rows = 30, cols = 300)
+        assertNull(screen.press(0, 0))
+        screen.write("\u001B[?1049h")
+        assertNull(screen.press(0, 0))
+        screen.write("\u001B[?1000h")
+        assertEquals("\u001B[M !!\u001B[M#!!", screen.press(0, 0).shown())
+        // The oldest form has no way to name a cell this far.
+        assertNull(screen.press(1, 250))
+        screen.write("\u001B[?1006h")
+        assertEquals("\u001B[<0;251;2M\u001B[<0;251;2m", screen.press(1, 250).shown())
+        screen.write("\u001B[?1006l\u001B[?1015h")
+        assertEquals("\u001B[32;251;2M\u001B[35;251;2M", screen.press(1, 250).shown())
+        screen.write("\u001B[?1015l\u001B[?1000l\u001B[?9h")
+        assertEquals("\u001B[M !!", screen.press(0, 0).shown())
+        // Beside the grid counts as its edge.
+        screen.write("\u001B[?1006h\u001B[?1003h")
+        assertEquals("\u001B[<0;300;30M\u001B[<0;300;30m", screen.press(99, 999).shown())
+    }
+
+    @Test
+    fun `dragging turns the wheel, or presses the arrows without a mouse`() {
+        val screen = TerminalScreen(rows = 10, cols = 20)
+        assertNull(screen.scroll(0, 0, 3))
+        screen.write("\u001B[?1049h")
+        assertEquals("\u001B[A\u001B[A", screen.scroll(0, 0, -2).shown())
+        screen.write("\u001B[?1h")
+        assertEquals("\u001BOB", screen.scroll(0, 0, 1).shown())
+        screen.write("\u001B[?1007l")
+        assertNull(screen.scroll(0, 0, 1))
+        screen.write("\u001B[?1000h\u001B[?1006h")
+        assertNull(screen.scroll(0, 0, 2))
+        assertEquals("\u001B[<65;1;1M", screen.scroll(0, 0, 2).shown())
+        // Turned round, what was left over is forgotten.
+        assertNull(screen.scroll(0, 0, -2))
+        assertEquals("\u001B[<64;1;1M", screen.scroll(0, 0, -1).shown())
+    }
+
+    @Test
+    fun `the mouse is asked about, handed on and forgotten`() {
+        val screen = TerminalScreen(rows = 3, cols = 9)
+        screen.write("\u001B[?1000h\u001B[?1006h\u001B[?1049h\u001B[?1000\$p\u001B[?1002\$p\u001B[?1016\$p")
+        assertEquals("\u001B[?1000;1\$y\u001B[?1002;2\$y\u001B[?1016;0\$y", screen.takeReplies().shown())
+        val other = TerminalScreen(rows = 3, cols = 9)
+        other.write(screen.programModes()!!)
+        assertEquals(screen.press(1, 1).shown(), other.press(1, 1).shown())
+        screen.reset()
+        assertNull(screen.press(1, 1))
+    }
 }

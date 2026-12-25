@@ -10,7 +10,7 @@ import java.io.ByteArrayOutputStream
  * It is a small terminal of the xterm kind, which is what the shell says it is (TERM is
  * xterm-256color): the parts of xterm that such programs rely on are here, and the questions they
  * ask are answered (see [takeReplies]). What it does not know it swallows whole, so that no piece
- * of a sequence is ever shown as text. Anything about the mouse is left out.
+ * of a sequence is ever shown as text. A finger is the program's mouse: see [press] and [scroll].
  */
 class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { System.nanoTime() / 1_000_000 }) {
 
@@ -66,6 +66,20 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     var bracketedPaste = false
         private set
 
+    /** Which movements of the mouse the program wants to hear of (its mode's number); 0 for none. */
+    private var mouse = 0
+
+    /** The form it wants them in, by its mode's number; 0 for the oldest one. */
+    private var mouseForm = 0
+
+    /** Without a mouse, turning its wheel presses the arrows: a pager can be read by dragging it. */
+    private var wheelIsArrows = true
+
+    /** The program says itself that it is at work (as a progress bar in the taskbar would show). */
+    @Volatile
+    var reportsWork = false
+        private set
+
     /**
      * The shell's own mark for a command that ended, found while a program had the screen: the
      * program is gone without having given the screen back (it was killed, say). The one who feeds
@@ -110,6 +124,62 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     fun keyBytes(sequence: String): String {
         val cursorKey = sequence.length == 3 && sequence.startsWith("\u001B[") && sequence[2] in CURSOR_KEYS
         return if (applicationCursorKeys && cursorKey) "\u001BO" + sequence[2] else sequence
+    }
+
+    /** The bytes of a click with the left button on a cell; null when the program does not want them. */
+    @Synchronized
+    fun press(row: Int, col: Int): ByteArray? {
+        if (!altActive || mouse == 0) return null
+        val down = mouseEvent(BUTTON_LEFT, row, col, released = false) ?: return null
+        if (mouse == 9) return down
+        return down + (mouseEvent(BUTTON_LEFT, row, col, released = true) ?: return null)
+    }
+
+    /**
+     * The bytes that move the text of the program by [lines], towards its end if positive, with a
+     * finger on a cell: turns of the mouse wheel, or the arrows in a program without a mouse.
+     */
+    @Synchronized
+    fun scroll(row: Int, col: Int, lines: Int): ByteArray? {
+        if (!altActive || lines == 0) return null
+        val back = lines < 0
+        val one: ByteArray
+        val times: Int
+        if (mouse == 0) {
+            if (!wheelIsArrows) return null
+            one = keyBytes(if (back) "\u001B[A" else "\u001B[B").toByteArray()
+            times = kotlin.math.abs(lines)
+        } else {
+            // What is left of a turn counts for the next one the same way.
+            if (back != wheelRest < 0) wheelRest = 0
+            wheelRest += lines
+            times = kotlin.math.abs(wheelRest / LINES_A_TURN)
+            wheelRest %= LINES_A_TURN
+            one = mouseEvent(if (back) WHEEL_UP else WHEEL_DOWN, row, col, released = false).takeIf { mouse > 9 } ?: return null
+        }
+        if (times == 0) return null
+        val out = ByteArrayOutputStream()
+        repeat(times.coerceAtMost(rowCount)) { out.write(one) }
+        return out.toByteArray()
+    }
+
+    /** Lines the finger has moved that make no whole turn of the wheel yet. */
+    private var wheelRest = 0
+
+    private fun mouseEvent(button: Int, row: Int, col: Int, released: Boolean): ByteArray? {
+        val x = col.coerceIn(0, colCount - 1) + 1
+        val y = row.coerceIn(0, rowCount - 1) + 1
+        // Only the newer forms can say which button was let go.
+        val code = if (released && mouseForm != 1006) BUTTON_NONE else button
+        return when (mouseForm) {
+            1006 -> "\u001B[<$code;$x;$y${if (released) 'm' else 'M'}".toByteArray()
+            1015 -> "\u001B[${code + 32};$x;${y}M".toByteArray()
+            1005 -> ("\u001B[M" + (code + 32).toChar() + (x + 32).toChar() + (y + 32).toChar()).toByteArray()
+            // One byte for each number: there is no way to name a cell further away.
+            else -> if (x > 223 || y > 223) null else {
+                byteArrayOf(0x1B, '['.code.toByte(), 'M'.code.toByte(), (code + 32).toByte(), (x + 32).toByte(), (y + 32).toByte())
+            }
+        }
     }
 
     @get:Synchronized
@@ -161,6 +231,10 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         return current()
     }
 
+    /** [snapshot] while a program has the screen, else null. */
+    @Synchronized
+    fun programSnapshot(): ScreenSnapshot? = if (altActive) snapshot() else null
+
     /** True while the last frame is shown instead of the one being drawn: there is more to come. */
     @get:Synchronized
     val holdsFrame: Boolean get() = heldFrame != null
@@ -197,6 +271,10 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         cursorShape = CursorShape.BLOCK
         applicationCursorKeys = false
         bracketedPaste = false
+        mouse = 0
+        mouseForm = 0
+        wheelIsArrows = true
+        reportsWork = false
         scrollTop = 0
         scrollBottom = rowCount - 1
         savedCursor = Cursor()
@@ -504,8 +582,14 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     @Synchronized
     fun programModes(): String? {
         if (!altActive) return null
-        val on = listOfNotNull(1.takeIf { applicationCursorKeys }, 2004.takeIf { bracketedPaste }, 1049)
-        val off = listOfNotNull(7.takeIf { !autowrap }, 25.takeIf { !cursorVisible })
+        val on = listOfNotNull(
+            1.takeIf { applicationCursorKeys },
+            2004.takeIf { bracketedPaste },
+            mouse.takeIf { it != 0 },
+            mouseForm.takeIf { it != 0 },
+            1049,
+        )
+        val off = listOfNotNull(7.takeIf { !autowrap }, 25.takeIf { !cursorVisible }, 1007.takeIf { !wheelIsArrows })
         return on.joinToString("") { "\u001B[?${it}h" } + off.joinToString("") { "\u001B[?${it}l" }
     }
 
@@ -514,6 +598,9 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         1 -> applicationCursorKeys
         6 -> originMode
         7 -> autowrap
+        9, 1000, 1002, 1003 -> mouse == mode
+        1005, 1006, 1015 -> mouseForm == mode
+        1007 -> wheelIsArrows
         25 -> cursorVisible
         47, 1047, 1049 -> altActive
         2004 -> bracketedPaste
@@ -532,6 +619,9 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
                 autowrap = on
                 if (!on) wrapPending = false
             }
+            9, 1000, 1002, 1003 -> mouse = if (on) mode else 0
+            1005, 1006, 1015 -> mouseForm = if (on) mode else 0
+            1007 -> wheelIsArrows = on
             25 -> cursorVisible = on
             47, 1047, 1049 -> if (on) enterAltScreen() else leaveAltScreen()
             1048 -> if (on) saveCursor() else restoreCursor()
@@ -576,6 +666,8 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
                     reply("\u001B]$which;${colorName(if (which == 11) BACKGROUND else FOREGROUND)}$end")
                 }
             }
+            // Progress: the state (0 for none), then how far.
+            "9" -> if (parts.getOrNull(1) == "4") reportsWork = parts.getOrNull(2).orEmpty().ifEmpty { "0" } != "0"
             "133" -> if (altActive && parts.getOrNull(1) == "D") {
                 leaveAltScreen()
                 reset()
@@ -810,6 +902,7 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         mainGrid = null
         savedCursor = Cursor()
         altActive = false
+        reportsWork = false
         heldFrame = null
         scrollTop = 0
         scrollBottom = rowCount - 1
@@ -924,6 +1017,14 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         const val MAX_STRING = 1024
         const val MAX_REPLIES = 4096
         const val MAX_MARKS = 16
+
+        const val BUTTON_LEFT = 0
+        const val BUTTON_NONE = 3
+        const val WHEEL_UP = 64
+        const val WHEEL_DOWN = 65
+
+        /** Programs move the text by about this much for one turn of the wheel. */
+        const val LINES_A_TURN = 3
 
         /** The longest a frame is held back: a program that stops halfway must not freeze the screen. */
         const val HOLD_MS = 500L

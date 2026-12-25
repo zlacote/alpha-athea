@@ -125,7 +125,7 @@ fun MainScreen(viewModel: MainViewModel) {
 
 @Composable
 internal fun MainScreenContent(viewModel: MainViewModel, state: UiState) {
-    val composerBackdrop = rememberLiquidBackdrop()
+    val composerBackdrop = rememberLiquidBackdrop(kept = GlassTuning.enabled)
     val contextMenu = remember { ContextMenuState() }
     val flight = remember { MessageFlight() }
     val composerFocus = remember { FocusRequester() }
@@ -155,7 +155,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     // The bottom bar as drawn, which the + panel's glass bends along with the chat behind it.
     val barBackdrop = rememberLiquidBackdrop()
     // The chat as it is, before its soft edges: what they blur.
-    val contentBackdrop = rememberLiquidBackdrop()
+    val contentBackdrop = rememberLiquidBackdrop(kept = true)
     // The transcript is scrolled up from its end: the composer offers a jump back down.
     var jumpAvailable by remember { mutableStateOf(false) }
     // Where the send circle is, and where this screen's box is, both in window coordinates.
@@ -233,7 +233,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     // it runs on every frame, so with nothing to beat for it does not run at all.
     val anyRunning = state.workspace.sessions.any { it.running }
     val drawerOut by remember(drawerState) { derivedStateOf { drawerState.isVisible } }
-    val beatShown = anyRunning && (drawerOut || (state.workspace.settings.glowEnabled && current?.running == true))
+    val beatShown = anyRunning && (drawerOut || (state.workspace.settings.glowEnabled && current?.atWork == true))
     val beat = if (beatShown) rememberCommandPulse(state.workspace.settings.glowPeriodMs) else null
     CompositionLocalProvider(LocalCommandPulse provides beat) {
     AyanaDrawer(
@@ -348,8 +348,11 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 pinchZoomEnabled = state.workspace.settings.pinchZoomEnabled,
                                 onFontSizeChange = viewModel::setProgramFontSize,
                                 contentTopPadding = statusBarTop + Ui.topBarContentTop,
-                                contentBottomPadding = overlayBottom,
+                                // The composer brings a gap of its own above it.
+                                contentBottomPadding = (bottomBarHeight - COMPOSER_GAP + Ui.spaceXs).coerceAtLeast(0.dp),
                                 onAreaResized = viewModel::onTranscriptAreaResized,
+                                onTap = viewModel::tapProgram,
+                                onScroll = viewModel::scrollProgram,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else CompositionLocalProvider(LocalCursorSpot provides cursorSpot) { key(current.id) {
@@ -435,7 +438,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                     // under the top buttons. Not recorded with the chat: only the glass it lies
                     // under draws it (see backdropLight).
                     RunningGlow(
-                        running = current.running,
+                        running = current.atWork,
                         settings = state.workspace.settings,
                         backdrop = composerBackdrop,
                         modifier = Modifier.align(Alignment.TopCenter),

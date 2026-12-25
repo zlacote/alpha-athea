@@ -38,6 +38,7 @@ class WorkspaceTest {
     private fun TestScope.workspace(
         storage: AyanaStorage = AyanaStorage(tmp.root),
         markless: Boolean = false,
+        snapshots: SessionSnapshots? = null,
     ): Workspace =
         Workspace(
             storage = storage,
@@ -45,6 +46,8 @@ class WorkspaceTest {
             engines = { FakeEngine(reportsCommandEnds = !markless).also { started += it } },
             defaultSessionName = { "Session $it" },
             dispatcher = StandardTestDispatcher(testScheduler),
+            snapshots = snapshots,
+            clock = { testScheduler.currentTime },
         ).also { runCurrent() }
 
     @Test
@@ -807,5 +810,93 @@ class WorkspaceTest {
         assertEquals(listOf("\u001B"), started.single().written)
         advanceTimeBy(100)
         assertEquals(listOf("\u001B", "/"), started.single().written)
+    }
+
+    @Test
+    fun `a tap and a drag reach a program that uses the mouse`() = runTest {
+        val ws = workspace()
+        started.single().printOutput("\u001B[?1049h")
+        runCurrent()
+        ws.tapProgram(2, 4)
+        assertTrue(started.single().written.isEmpty())
+        ws.scrollProgram(2, 4, 2)
+        assertEquals(listOf("\u001B[B\u001B[B"), started.single().written)
+
+        started.single().written.clear()
+        started.single().printOutput("\u001B[?1002h\u001B[?1006h")
+        runCurrent()
+        ws.tapProgram(2, 4)
+        ws.scrollProgram(2, 4, -6)
+        assertEquals(
+            listOf("\u001B[<0;5;3M\u001B[<0;5;3m", "\u001B[<64;5;3M\u001B[<64;5;3M"),
+            started.single().written,
+        )
+    }
+
+    @Test
+    fun `a bare Enter goes to what runs, and only to that`() = runTest {
+        val ws = workspace()
+        assertFalse(ws.sendDraft())
+        ws.updateDraft("read x")
+        ws.sendDraft()
+        started.single().written.clear()
+        advanceTimeBy(1_000)
+        assertTrue(ws.state.value.sessions.single().takesBareKeys)
+        assertTrue(ws.sendDraft())
+        assertEquals(listOf("\r"), started.single().written)
+        assertEquals(1, ws.state.value.sessions.single().blocks.count { it.block is CommandBlock })
+    }
+
+    @Test
+    fun `a full-screen program is at work while it draws by itself`() = runTest {
+        val ws = workspace()
+        fun session() = ws.state.value.sessions.single()
+        ws.updateDraft("agent")
+        ws.sendDraft()
+        started.single().printOutput("\u001B[?1049hready")
+        advanceTimeBy(1_000)
+        assertTrue(session().running)
+        assertFalse(session().atWork)
+
+        for (step in 0 until 20) {
+            started.single().printOutput("\r" + "-/|\\"[step % 4])
+            advanceTimeBy(100)
+        }
+        assertTrue(session().atWork)
+        advanceTimeBy(2_000)
+        assertFalse(session().atWork)
+
+        // Its own word for it.
+        started.single().printOutput("\u001B]9;4;3\u0007")
+        advanceTimeBy(100)
+        assertTrue(session().atWork)
+        started.single().printOutput("\u001B]9;4;0\u0007")
+        advanceTimeBy(100)
+        assertFalse(session().atWork)
+        started.single().printOutput("\u001B[?1049l")
+        advanceTimeBy(200)
+        assertTrue(session().atWork)
+    }
+
+    @Test
+    fun `leaving the screen saves at once, though a command has just ended`() = runTest {
+        val saves = mutableListOf<Long>()
+        val ws = workspace(
+            snapshots = object : SessionSnapshots {
+                override fun savedSessions(): Set<Long> = emptySet()
+                override fun save(ifUsed: Boolean): SessionSnapshots.Result {
+                    saves += testScheduler.currentTime
+                    return SessionSnapshots.Result.Same
+                }
+            },
+        )
+        val schedule = SnapshotSchedule({ saves += testScheduler.currentTime; SessionSnapshots.Result.Same }, backgroundScope, StandardTestDispatcher(testScheduler), { false }, 0L)
+        runCurrent()
+        val at = testScheduler.currentTime
+        schedule.left()
+        schedule.ended(60_000L)
+        advanceTimeBy(1)
+        assertEquals(listOf(at), saves)
+        assertNotNull(ws)
     }
 }

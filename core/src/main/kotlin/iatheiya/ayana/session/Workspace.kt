@@ -68,6 +68,8 @@ class Workspace(
     private val virtualHome: String? = null,
     private val sessionEngines: SessionEngineFactory? = null,
     snapshots: SessionSnapshots? = null,
+    /** Milliseconds that only go forward. */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
 
     private val _state = MutableStateFlow(WorkspaceState())
@@ -559,6 +561,8 @@ class Workspace(
         val screen = pipe.router?.screen ?: return
         val frames = MutableStateFlow(screen.snapshot())
         pipe.frames = frames
+        pipe.activity = ProgramActivity()
+        pipe.programWorking = false
         pipe.program = ProgramScreen(frames)
         // Looking through the running programs takes a moment, and output must not wait for it.
         scope.launch(dispatcher) {
@@ -581,10 +585,38 @@ class Workspace(
     /** Publishes what a full-screen program shows now. */
     private fun showFrame(id: Long) {
         val (screen, frames) = synchronized(lock) { pipes[id]?.router?.screen to pipes[id]?.frames }
-        if (screen == null || frames == null || !screen.altActive) return
-        frames.value = screen.snapshot()
+        val next = screen?.programSnapshot() ?: return
+        val before = (frames ?: return).value
+        frames.value = next
+        synchronized(lock) {
+            val pipe = pipes[id] ?: return
+            if (next.lines != before.lines) pipe.activity.drawn(clock())
+            showWorkingLocked(id, pipe)
+        }
         // Held back while the program draws: looked at again, should it never say that it is done.
         if (screen.holdsFrame) dirtyScreens.add(id)
+    }
+
+    /** Shows whether the program is at work, now and, when that will change with time alone, then too. */
+    private fun showWorkingLocked(id: Long, pipe: SessionPipe) {
+        val again = pipe.activity.look(clock())
+        val working = pipe.activity.working || pipe.router?.screen?.reportsWork == true
+        if (working != pipe.programWorking) {
+            pipe.programWorking = working
+            refreshSession(id)
+        }
+        if (again == null || pipe.workingLook?.isActive == true) return
+        pipe.workingLook = scope.launch(dispatcher) {
+            var next: Long? = again
+            while (next != null) {
+                delay((next - clock()).coerceAtLeast(1L))
+                next = synchronized(lock) { pipe.activity.look(clock()) }
+            }
+            synchronized(lock) {
+                pipe.workingLook = null
+                if (pipes[id] === pipe) showWorkingLocked(id, pipe)
+            }
+        }
     }
 
     /**
@@ -741,7 +773,13 @@ class Workspace(
         synchronized(lock) {
             if (pipes[id]?.router?.screen?.altActive == true) return sendToFullScreen(id)
             val draft = metas[id]?.draft.orEmpty().trimCommand()
-            if (draft.isBlank()) return false
+            if (draft.isBlank()) {
+                // What runs may wait for a bare Enter; the shell itself has no use for one.
+                if (pipes[id]?.commandShown != true) return false
+                schedule?.used()
+                backends[id]?.write(byteArrayOf('\r'.code.toByte()))
+                return true
+            }
             // The draft is cleared before the command goes in, so the screen gets both in one
             // update: the words leave the composer in the very frame the message appears.
             metas[id]?.let { metas[id] = it.copy(draft = "") }
@@ -764,6 +802,7 @@ class Workspace(
     private fun sendToFullScreen(id: Long): Boolean {
         val backend = backends[id] ?: return false
         schedule?.used()
+        pipes[id]?.activity?.touched(clock())
         val typed = metas[id]?.draft.orEmpty().replace("\r\n", "\n").replace('\n', '\r')
         val paste = '\r' in typed && pipes[id]?.router?.screen?.bracketedPaste == true
         val text = if (paste) PASTE_START + typed.replace(PASTE_END, "") + PASTE_END else typed
@@ -846,10 +885,29 @@ class Workspace(
         val id = _state.value.currentSessionId ?: return
         val (backend, screen) = synchronized(lock) {
             ensureEngineLocked(id)
+            pipes[id]?.activity?.touched(clock())
             backends[id] to pipes[id]?.router?.screen
         }
         schedule?.used()
         backend?.write((screen?.keyBytes(payload) ?: payload).toByteArray(Charsets.UTF_8))
+    }
+
+    /** A tap on a cell of the full-screen program: a click with the left button, if it uses the mouse. */
+    fun tapProgram(row: Int, col: Int) = toProgram { it.press(row, col) }
+
+    /** The finger moved the text by [lines] at a cell, towards its end if positive. */
+    fun scrollProgram(row: Int, col: Int, lines: Int) = toProgram { it.scroll(row, col, lines) }
+
+    private fun toProgram(event: (TerminalScreen) -> ByteArray?) {
+        val id = _state.value.currentSessionId ?: return
+        val (backend, bytes) = synchronized(lock) {
+            val pipe = pipes[id] ?: return
+            val bytes = pipe.router?.screen?.let(event) ?: return
+            pipe.activity.touched(clock())
+            backends[id] to bytes
+        }
+        schedule?.used()
+        backend?.write(bytes)
     }
 
     /** Opens the search of the full-screen program itself. */
@@ -1316,6 +1374,7 @@ class Workspace(
             blocks = snapshot.blocks,
             running = snapshot.running || pipe.commandShown,
             fullScreen = pipe.program?.takeIf { pipe.router?.screen?.altActive == true },
+            programWorking = pipe.programWorking,
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
             loaded = pipe.loaded,
             hasEarlier = pipe.loaded && pipe.hidden > 0,

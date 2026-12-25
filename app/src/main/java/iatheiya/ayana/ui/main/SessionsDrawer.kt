@@ -8,6 +8,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Rect
+import iatheiya.ayana.ui.liquid.GlassTuning
 import iatheiya.ayana.ui.common.ContextMenuLayer
 import iatheiya.ayana.ui.common.ContextMenuRequest
 import iatheiya.ayana.ui.common.ContextMenuState
@@ -107,7 +108,7 @@ fun SessionsDrawerContent(
     // The bottom pill is glass over the drawer: it bends and blurs the drawer exactly as it shows
     // on screen (its own frosted glass, its shade, the sessions scrolling by). So the drawer, all
     // of it, is recorded into its own backdrop, and the pill lies over it, outside it.
-    val drawerBackdrop = rememberLiquidBackdrop()
+    val drawerBackdrop = rememberLiquidBackdrop(kept = GlassTuning.enabled)
     // A held session's menu is the same glass as every other menu: drawn in the drawer itself, over
     // the drawer as it is seen, not in a grey popup window that cannot see what is under it.
     val sessionMenu = remember { ContextMenuState() }
@@ -133,7 +134,7 @@ fun SessionsDrawerContent(
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
     // The list as it is: what the soft edges blur.
-    val listBackdrop = rememberLiquidBackdrop()
+    val listBackdrop = rememberLiquidBackdrop(kept = true)
     val titleBottom = statusTop + DRAWER_TITLE_HEIGHT
     Box(
         modifier

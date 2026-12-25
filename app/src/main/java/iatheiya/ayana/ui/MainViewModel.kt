@@ -441,6 +441,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun tapProgram(row: Int, col: Int) = workspace.tapProgram(row, col)
+
+    fun scrollProgram(row: Int, col: Int, lines: Int) = workspace.scrollProgram(row, col, lines)
+
     /**
      * The cursor keys. A program that reads every key gets their bytes. Otherwise they walk the
      * sent commands (up and down) and move the caret in the composer (left and right).

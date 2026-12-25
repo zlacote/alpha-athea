@@ -188,7 +188,7 @@ fun FavoritesScreen(
         },
     ) {
       // Under the bar, as under the composer in the chat: what scrolls there dims and blurs away.
-      val listBackdrop = rememberLiquidBackdrop()
+      val listBackdrop = rememberLiquidBackdrop(kept = true)
       Box(Modifier.fillMaxSize()) {
         LazyColumn(
             Modifier.fillMaxSize().liquidBackdrop(listBackdrop, MaterialTheme.colorScheme.background),

@@ -53,7 +53,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import iatheiya.ayana.R
 import iatheiya.ayana.data.CustomKey
-import iatheiya.ayana.ui.liquid.backdropGap
+import iatheiya.ayana.ui.liquid.plainGap
 import iatheiya.ayana.ui.theme.Ui
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
@@ -168,13 +168,13 @@ fun KeyGridEditor(
                         Modifier
                             .width(sep)
                             .height(cellH * rowCount + sep * (rowCount - 1))
-                            .backdropGap(null),
+                            .plainGap(),
                     )
                 }
                 Column(Modifier.width(cellW)) {
                     for (rowIndex in 0 until rowCount) {
                         if (rowIndex > 0) {
-                            Box(Modifier.width(cellW).height(sep).backdropGap(null))
+                            Box(Modifier.width(cellW).height(sep).plainGap())
                         }
                         val index = columnIndex * rowCount + rowIndex
                         val key = columnKeys.getOrNull(rowIndex)

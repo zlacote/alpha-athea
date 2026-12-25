@@ -1,10 +1,15 @@
 package iatheiya.ayana.ui.main
 
 import android.graphics.Typeface
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.splineBasedDecay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +40,9 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -49,10 +57,14 @@ import iatheiya.ayana.data.MAX_PROGRAM_FONT_SP
 import iatheiya.ayana.data.MIN_PROGRAM_FONT_SP
 import iatheiya.ayana.session.ProgramScreen
 import iatheiya.ayana.ui.theme.codeStyle
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
 
 /**
  * The screen of a full-screen program (vim, top, less), drawn in place of the transcript. The
@@ -73,6 +85,10 @@ fun FullScreenView(
     contentTopPadding: Dp,
     contentBottomPadding: Dp,
     onAreaResized: (rows: Int, cols: Int) -> Unit,
+    /** A finger tapped a cell. */
+    onTap: (row: Int, col: Int) -> Unit,
+    /** A finger on a cell moved the text by so many lines, towards its end if positive. */
+    onScroll: (row: Int, col: Int, lines: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -150,6 +166,67 @@ fun FullScreenView(
         }
     }
 
+    val tap = rememberUpdatedState(onTap)
+    val scroll = rememberUpdatedState(onScroll)
+    val touch = Modifier.pointerInput(program.frames) {
+        coroutineScope {
+            var glide: Job? = null
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val stopped = glide?.isActive == true
+                glide?.cancel()
+                val cells = currentPainter.value ?: return@awaitEachGesture
+                val left = ((size.width - frame.value.cols * cells.cellWidth) / 2).coerceAtLeast(0)
+                val shown = frame.value
+                if (shown.cols == 0 || shown.lines.isEmpty()) return@awaitEachGesture
+                // Beside the grid, which seldom fills the room exactly, counts as the cell next to it.
+                val row = (down.position.y / cells.cellHeight).toInt().coerceIn(0, shown.lines.size - 1)
+                val col = ((down.position.x - left) / cells.cellWidth).toInt().coerceIn(0, shown.cols - 1)
+
+                var rest = 0f
+                fun moved(by: Float) {
+                    rest -= by
+                    val lines = (rest / cells.cellHeight).toInt()
+                    if (lines != 0) scroll.value(row, col, lines)
+                    rest -= lines * cells.cellHeight
+                }
+
+                val speed = VelocityTracker()
+                speed.addPointerInputChange(down)
+                val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
+                    change.consume()
+                    moved(over)
+                }
+                if (drag == null) {
+                    // Lifted where it came down, and not at once taken for something else. A touch
+                    // that only stops the text gliding is no tap.
+                    val last = currentEvent.changes.firstOrNull { it.id == down.id }
+                    val lifted = last != null && !last.pressed && !last.isConsumed && currentEvent.changes.size == 1
+                    if (lifted && !stopped && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
+                        last.consume()
+                        tap.value(row, col)
+                    }
+                    return@awaitEachGesture
+                }
+                val whole = verticalDrag(drag.id) { change ->
+                    speed.addPointerInputChange(change)
+                    moved(change.positionChange().y)
+                    change.consume()
+                }
+                val velocity = speed.calculateVelocity().y
+                if (whole && abs(velocity) > viewConfiguration.touchSlop * GLIDE_FROM) {
+                    glide = launch {
+                        var at = 0f
+                        AnimationState(0f, velocity).animateDecay(splineBasedDecay(density)) {
+                            moved(value - at)
+                            at = value
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // How large the drawing is, apart from the frames: most of them leave it as it was.
     val gridSize = remember(program.frames, painter) {
         derivedStateOf {
@@ -168,7 +245,8 @@ fun FullScreenView(
                 // Taken with the insets it was laid out with, so the two always belong together.
                 openHeight = it.height + maxOf(ime.getBottom(density), bars.getBottom(density))
             }
-            .clipToBounds(),
+            .clipToBounds()
+            .then(touch),
     ) {
         if (painter == null) return@Box
         Spacer(
@@ -222,6 +300,9 @@ private fun rememberLook(): ProgramLook {
 
 /** As many columns fit unless the user chose a size: opencode and the like need about that many. */
 private const val FITTING_COLUMNS = 64
+
+/** A finger leaving faster than this many slops a second lets the text glide on. */
+private const val GLIDE_FROM = 20
 
 /** How long the area must stay as it is before the program hears of it. */
 private const val AREA_SETTLE_MS = 80L
