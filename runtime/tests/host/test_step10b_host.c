@@ -88,13 +88,7 @@ static long host_nr_from_a64(long a64_nr) {
 #endif
 }
 
-static char g_no_stat[64]; /* a /proc/<pid>/stat that cannot be opened */
-
 static long translated_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-  if (g_no_stat[0] != '\0' && nr == 56 && a1 != 0L &&
-      strcmp((const char *)(uintptr_t)a1, g_no_stat) == 0) {
-    return -EACCES;
-  }
   long r = syscall(host_nr_from_a64(nr), a0, a1, a2, a3, a4, a5);
   return (r == -1) ? -errno : r;
 }
@@ -1845,18 +1839,14 @@ static void test_s10h_1_to_2_recovery_preserve_and_unknown_state(void) {
     struct ayana_keeper_req rq; struct ayana_keeper_rep rp;
     memset(&rq, 0, sizeof(rq));
     rq.op = AYANA_KOP_PROC_FORK;
-    pid_t brief = fork();
-    if (brief == 0) { for (;;) pause(); }
-    rq.pid_real = (uint32_t)brief; rq.tid_real = (uint32_t)brief; rq.pid_virt = 701u;
+    /* Not a number a process can have: the keeper cannot tell that it is gone. */
+    rq.pid_real = 0xc0000001u; rq.tid_real = 0xc0000001u; rq.pid_virt = 701u;
     (void)ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &knrs);
-    snprintf(g_no_stat, sizeof(g_no_stat), "/proc/%d/stat", (int)brief);
     char st_u[1024], stat_u[512];
     long rs = vfd_read_path(&t, "/proc/701/status", st_u, sizeof(st_u));
     long rstat = vfd_read_path(&t, "/proc/701/stat", stat_u, sizeof(stat_u));
     unk_ok = (rs > 0 && strstr(st_u, "State:\t? (unknown)\n") != NULL &&
               rstat > 0 && strstr(stat_u, ") ? ") != NULL);
-    g_no_stat[0] = '\0';
-    if (brief > 0) { kill(brief, SIGKILL); waitpid(brief, NULL, 0); }
   }
   check("s10h-2: unreadable /proc/<pid>/stat reports State: ? (unknown) and ) ? instead of R",
         unk_ok == 1);
