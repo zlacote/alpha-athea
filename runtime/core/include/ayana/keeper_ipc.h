@@ -45,6 +45,10 @@ enum ayana_keeper_op {
   AYANA_KOP_PTRACE_OP    = 25,
   AYANA_KOP_PTRACE_WAIT  = 26,
   AYANA_KOP_PTRACE_EVENT = 27,
+  /* A process comes back from a snapshot under its old virtual pid. arg0 =
+   * ppid, arg1 = pgid | sid << 32, arg2 = uid | gid << 32 (all virtual).
+   * -EEXIST if another live process has the number. */
+  AYANA_KOP_PROC_RESTORE = 28,
   AYANA_KOP_PROC_SETCRED = 40,
   /* Emulated cgroup v2. Paths are relative to the root of the hierarchy. */
   AYANA_KOP_CG_OPEN      = 32, /* arg0 = open flags, arg1 = euid | privileged << 32; replies with a vfd */

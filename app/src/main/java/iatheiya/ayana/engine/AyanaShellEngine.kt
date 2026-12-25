@@ -180,6 +180,10 @@ internal class AyanaShellEngine(
             args.add(spec.stateFile.absolutePath)
             args.add("--keeper")
             args.add(spec.keeperSock)
+            if (spec.restoreSnapshot) {
+                args.add("--restore")
+                args.add("latest")
+            }
         }
         if (spec.censusCsv.isNotEmpty()) {
             args.add("--census")

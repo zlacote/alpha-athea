@@ -36,6 +36,7 @@
 #define AYANA_TOK_F_HAS_KEEPER       (1u << 3) /* keeper_sock_path is valid */
 #define AYANA_TOK_F_SET_SECURE       (1u << 4) /* set AT_SECURE=1 in child auxv */
 #define AYANA_TOK_F_HAS_ROOT         (1u << 5) /* root_real & AYANA_RFD_ROOT active */
+#define AYANA_TOK_F_SNAPSHOTS        (1u << 8) /* container uses snapshots (section 9) */
 
 struct ayana_token_vfd {
   int32_t  fd;
@@ -104,6 +105,8 @@ struct ayana_state_token {
 
   uint32_t vfd_count;
   struct ayana_token_vfd vfds[AYANA_TOKEN_MAX_VFDS];
+  uint64_t cold_word;  /* header cold_word: exec does not end the duty to record */
+  uint64_t cold_block; /* AYANA_COLD_BLK_OVER_EXEC part of the header's word */
 };
 
 struct ayana_token_syscalls {

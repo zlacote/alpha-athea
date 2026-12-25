@@ -3,8 +3,10 @@
 Status: design complete; Milestones 1-3 (freestanding arm64 runtime, keeper,
 Android app bridge, live learned patching, and Step 8c persistent code cache)
 plus Rounds A-C hardening are implemented and verified in CI and on device
-(minSdk 31, Android 12+); Milestone 4 layers (Steps 9-13) remain on the
-roadmap. This document supersedes the v1 "Full Execution
+(minSdk 31, Android 12+). Of Milestone 4, snapshots with cold restore (Step
+10), virtual ptrace (Step 11) and cgroup v2 (part of Step 12) are implemented
+and tested in CI on a real arm64 Linux kernel in an emulator (12a), not yet on
+the device; Step 9, the rest of Step 12 and Step 13 remain on the roadmap. This document supersedes the v1 "Full Execution
 Model". It is the single source of truth for how Ayana runs Linux programs.
 The reasons behind every decision, and the alternatives that were
 considered and rejected, are in `decisions.md`; read it before proposing a
@@ -468,6 +470,13 @@ time and are shared through the shared state file.
   rest of each period with the same invisible ptrace freeze as snapshots
   (9), `cpu.weight` through priorities, `cgroup.freeze` and `cgroup.kill`
   directly.
+  As built: the directories live in a hidden shadow tree under `/.ayana`
+  that is mounted at `/sys/fs/cgroup`; the control files are virtual
+  descriptors served by the keeper. The state is a table of the shared state
+  file and survives a takeover. Processes are held with `PTRACE_SEIZE` and
+  `PTRACE_INTERRUPT`; every process has a set of reasons (freeze, CPU quota,
+  snapshot) and runs when the set is empty. A debugger never sees a stop
+  caused by a hold.
 
 ### 3.5 Network namespace
 - The first namespace shares the app's network (as Docker's host network):
@@ -1061,6 +1070,12 @@ Linux would show:
   applies to `mprotect`, not to the debugger's write) is checked by device
   probe M. On detach the patched mappings are restored.
 The cost exists only while a process is being debugged.
+
+A debugger is shown a stop only where the program's state is one that plain
+Linux could show: a stop inside the runtime is postponed to its exit, and the
+first stop of a followed child waits until the child is itself. Processes
+created by a traced one are followed (fork, vfork, clone); new threads of a
+traced process are not yet.
 
 ### 4.8 Patched syscall sites (the accelerator)
 On arm64 every instruction is 4 bytes and a syscall is one fixed
@@ -1940,6 +1955,22 @@ debugger.
   releases it, after a final snapshot, when the container is quiet. A
   setting chooses automatic (default), always or never.
 
+**As built (format 2).** A full snapshot carries an additional process
+section: registers, mappings, descriptors, pipes with their unread data,
+signal state, credentials and the terminal. It is written only in a container
+where snapshots were enabled (`ayanactl snapshot enable`, for sessions started
+afterwards). A process is saved only at a well-defined place: in its own code,
+or in front of a call that can be made again; one caught elsewhere is let run
+to such a place first. A process is resumed only if nothing was changed on the
+disk by it since and its files are the same. Such a change is recorded before
+it happens, in a file `changed_<generation>_<pid>` next to the snapshot, and
+`current` names the only generation that may be resumed. If the snapshot
+cannot be proven current the requested program is started instead, with the
+reason. Not built yet: automatic snapshots, waits that continue with their
+remaining time, sockets, `epoll`, shared writable memory, processes with
+several threads, more than the tree of one terminal, restore after an app
+update or a reboot, and cgroup membership.
+
 --------------------------------------------------------------------------
 ## 10. Remaining seams
 
@@ -2167,6 +2198,10 @@ git clone --depth 1 (1.2 s) all exited with rc=0.
 - Conformance: the same command list runs on a real Linux (CI) and in Ayana;
   outputs are compared, every difference is a model gap or a seam listed in
   10.
+- `runtime/tests/vm/run.sh` starts a real arm64 Linux kernel in an emulator,
+  runs programs natively and in a container under an app-like uid, and compares
+  what they see (`strace`, `ptrace` clients, shells, python). Scenarios marked
+  `# outside` drive keeper and container themselves (cgroups, snapshots).
 - The device test app (`android/`, `probe/`) stays: every new kernel
   assumption gets a probe before code depends on it.
 
@@ -2230,9 +2265,10 @@ has (dispatch entries, the keeper, the shared state).
 
 **Milestone 4: the layers.**
 9. 32-bit (arm) build.
-10. Snapshots and restore (9).
-11. Virtual ptrace (4.7).
-12. cgroup v2, the network helper for nested namespaces, overlay, image
+10. Snapshots and restore (9). Memory snapshots and the cold restore of one
+    terminal's process tree are built.
+11. Virtual ptrace (4.7). Built, except for following new threads.
+12. cgroup v2 (built, 3.4), the network helper for nested namespaces, overlay, image
     and FUSE owners; systemd as init.
 13. Display, GPU forwarding and Mesa, audio, desktop integration.
 

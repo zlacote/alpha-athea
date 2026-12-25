@@ -789,7 +789,12 @@ static void suite_cpu(void) {
   check("weight: a program keeps its own nice value on top", setpriority(PRIO_PROCESS, (id_t)c, 7) == 0 &&
         wr(CG "/c/cpu.weight", "10") == 0 && getpriority(PRIO_PROCESS, (id_t)c) == 12);
   check("weight: raising above 100 is EOPNOTSUPP", wr(CG "/c/cpu.weight", "200") == -EOPNOTSUPP && is(CG "/c/cpu.weight", "10\n"));
-  check("weight: leaving the cgroup removes the effect", wr(CG "/cgroup.procs", "240") == 0 && getpriority(PRIO_PROCESS, (id_t)c) == 2);
+  /* Raising a priority again needs the right to do so; an Android app has it. */
+  struct rlimit rl = { 0, 0 };
+  (void)getrlimit(RLIMIT_NICE, &rl);
+  int may_raise = geteuid() == 0 || rl.rlim_cur >= 18u;
+  check("weight: leaving the cgroup removes the effect", wr(CG "/cgroup.procs", "240") == 0 &&
+        getpriority(PRIO_PROCESS, (id_t)c) == (may_raise ? 2 : 12));
   finish(c);
   check("cpu: cleanup", has_within(CG "/c/cgroup.events", "populated 0\n", 1000) && rm(CG "/c") == 0);
 }

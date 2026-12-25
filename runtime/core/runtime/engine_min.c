@@ -36,6 +36,7 @@
 #include "ayana/engine_min.h"
 #include "ayana/uaccess.h"
 #include "ayana/snapshot.h"
+#include "ayana/cold.h"
 #include "ayana/fd_policy.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/mount.h"
@@ -697,6 +698,8 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
   if (t) {
     t->robust_list_head = 0ULL;
     t->robust_list_len = 0ULL;
+    /* cold_word stays: what a child changes on the disk, its parent caused. */
+    if (t->header) t->header->cold_block &= AYANA_COLD_BLK_OVER_FORK;
   }
   if (!t || !t->engine_ctx) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
@@ -1126,8 +1129,285 @@ static long handle_seccomp_syscall(struct ayana_thread *t, struct ayana_min_ctx 
   return -E_INVAL;
 }
 
+/* -------------------------------------------------------------------------
+ * Cold snapshots (execution-model section 9): what the runtime publishes for
+ * the keeper, and the record of disk changes made after a snapshot.
+ * ------------------------------------------------------------------------- */
+static int cold_is_on(const struct ayana_thread *t) {
+  if (!t || !t->header || t->header->cold_src == 0ULL) return 0;
+  return ((const struct ayana_cold_src *)(uintptr_t)t->header->cold_src)->enabled != 0u;
+}
+
+void ayana_min_cold_publish(struct ayana_thread *t, struct ayana_cold_src *src) {
+  if (!t || !t->engine_ctx || !t->header || !src) return;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  src->creds = (uint64_t)(uintptr_t)&ctx->creds;          src->creds_size = sizeof(ctx->creds);
+  src->sig_table = (uint64_t)(uintptr_t)&ctx->sig_table;  src->sig_table_size = sizeof(ctx->sig_table);
+  src->brk = (uint64_t)(uintptr_t)&ctx->brk;              src->brk_size = sizeof(ctx->brk);
+  src->uts = (uint64_t)(uintptr_t)&ctx->uts;              src->uts_size = sizeof(ctx->uts);
+  src->time_ns = (uint64_t)(uintptr_t)&ctx->time_ns;      src->time_ns_size = sizeof(ctx->time_ns);
+  src->pid_ns = (uint64_t)(uintptr_t)&ctx->pid_ns;        src->pid_ns_size = sizeof(ctx->pid_ns);
+  src->mount = (uint64_t)(uintptr_t)&ctx->mount;          src->mount_size = sizeof(ctx->mount);
+  src->fd_policy = (uint64_t)(uintptr_t)&ctx->fd_policy;  src->fd_policy_size = sizeof(ctx->fd_policy);
+  src->patch_table = (uint64_t)(uintptr_t)ctx->patch_table;
+  src->patch_table_size = sizeof(struct ayana_patch_table);
+  src->vexec_path = (uint64_t)(uintptr_t)ctx->vexec_path;
+  src->nnp_addr = (uint64_t)(uintptr_t)&ctx->virt_no_new_privs;
+  src->dumpable_addr = (uint64_t)(uintptr_t)&ctx->virt_dumpable;
+  src->generation_addr = (uint64_t)(uintptr_t)&ctx->generation;
+  src->keyrings_addr = (uint64_t)(uintptr_t)&ctx->keyrings;
+  src->fanotify_addr = (uint64_t)(uintptr_t)&ctx->fanotify;
+  src->size = sizeof(*src);
+  src->magic = AYANA_COLD_SRC_MAGIC;
+  __atomic_store_n(&t->header->cold_src, (uint64_t)(uintptr_t)src, __ATOMIC_RELEASE);
+}
+
+/* prctl in a container with snapshots: the CPU shows no pointer authentication
+ * there, and attributes the keeper cannot read back from outside are noted.
+ * Returns non-zero if the request must fail with -EINVAL. */
+static int cold_prctl(struct ayana_thread *t, int opt, long arg) {
+  if (!cold_is_on(t)) return 0;
+  switch (opt) {
+    case 54: case 60: case 61: /* PR_PAC_RESET_KEYS, PR_PAC_{SET,GET}_ENABLED_KEYS */
+      return 1;
+    case 1:                     /* PR_SET_PDEATHSIG */
+    case 36:                    /* PR_SET_CHILD_SUBREAPER */
+      if (arg == 0L) return 0;
+      break;
+    case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 11: case 13:
+    case 15: case 16: case 19: case 21: case 23: case 25: case 27: case 30:
+    case 34: case 37: case 38: case 39: case 40: case 42: case 46: case 51:
+    case 52: case 56:           /* getters, and state the snapshot carries */
+    case 0x53564d41:            /* PR_SET_VMA: only names mappings */
+    case 0x59616d61:            /* PR_SET_PTRACER */
+      return 0;
+    default: break;
+  }
+  __atomic_fetch_or(&t->header->cold_block, AYANA_COLD_BLK_PRCTL, __ATOMIC_RELEASE);
+  return 0;
+}
+
+/* The few calls the kernel normally gets directly (AYANA_COLD_RAW_TRAPS). */
+void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]) {
+  uint64_t set = 0ULL, clear = 0ULL;
+  if (!cold_is_on(t)) return;
+  if (nr == 0L) {
+    set = AYANA_COLD_BLK_AIO;
+  } else if (nr == 283L) {
+    if (args[0] != 0L) set = AYANA_COLD_BLK_MEMBAR; /* anything but QUERY */
+  } else if (nr == 92L) {
+    if ((uint32_t)args[0] != 0xffffffffu) set = AYANA_COLD_BLK_PERSONA;
+  } else if (nr == 107L) {
+    set = AYANA_COLD_BLK_TIMER;
+  } else if (nr == 103L && args[0] >= 0L && args[0] <= 2L && args[1] != 0L) {
+    int64_t it[4];
+    if (t->ops->copy_from_user(it, (const void *)(uintptr_t)args[1], sizeof(it)) != 0) return;
+    uint64_t bit = AYANA_COLD_BLK_ITIMER << (uint32_t)args[0];
+    if (it[2] != 0 || it[3] != 0) set = bit;
+    else clear = bit;
+  }
+  if (set != 0ULL) __atomic_fetch_or(&t->header->cold_block, set, __ATOMIC_RELEASE);
+  if (clear != 0ULL) __atomic_fetch_and(&t->header->cold_block, ~clear, __ATOMIC_RELEASE);
+}
+
+static char *cold_put_dec(char *p, uint32_t v) {
+  char d[12];
+  int n = 0;
+  do { d[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u);
+  while (n > 0) *p++ = d[--n];
+  return p;
+}
+
+static char *cold_put_str(char *p, const char *s) {
+  while (*s) *p++ = *s++;
+  return p;
+}
+
+/* When the app is killed its process, which holds the terminal, goes first and
+ * the container a moment later. In between a shell hears of the hangup and would
+ * write its history, and with that spoil its own snapshot. So the first change
+ * after a snapshot waits a little if the terminal is gone: either the kill comes
+ * and nothing was changed, or only the terminal was closed and life goes on. */
+#define COLD_HANGUP_WAIT_MS 3000ULL
+static __attribute__((noinline)) void cold_wait_if_hung_up(struct ayana_thread *t) {
+  uint8_t tio[64];
+  int hung = 0;
+  for (long fd = 0; fd < 3 && !hung; fd++) {
+    /* Only a terminal that was hung up answers EIO; no terminal is ENOTTY. */
+    hung = t->ops->gate(NR_IOCTL, fd, 0x5401L /* TCGETS */, (long)(uintptr_t)tio, 0, 0, 0) == -5L;
+  }
+  if (!hung) return;
+  int64_t ts[2] = { 0, 0 };
+  (void)t->ops->gate(NR_CLOCK_GETTIME, 1L, (long)(uintptr_t)ts, 0, 0, 0, 0);
+  uint64_t end = (uint64_t)ts[0] * 1000ULL + (uint64_t)ts[1] / 1000000ULL + COLD_HANGUP_WAIT_MS;
+  for (uint32_t i = 0u; i < 1000u; i++) { /* signals cut the sleep short */
+    (void)t->ops->gate(NR_CLOCK_GETTIME, 1L, (long)(uintptr_t)ts, 0, 0, 0, 0);
+    if ((uint64_t)ts[0] * 1000ULL + (uint64_t)ts[1] / 1000000ULL >= end) return;
+    int64_t nap[2] = { 0, 50000000 };
+    (void)t->ops->gate(NR_NANOSLEEP, (long)(uintptr_t)nap, 0, 0, 0, 0, 0);
+  }
+}
+
+/* Record on the disk that the process named by header->cold_word changed files
+ * after that snapshot, so that it is never resumed from it. The record is made
+ * before the change; if it cannot be made, the name of the snapshot to resume
+ * from is removed: that needs no room, and it is on the disk before a process
+ * runs on. The process's own memory would not do: it is gone when the app is
+ * killed. */
+static __attribute__((noinline))
+void cold_mark_changed(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
+  if (__atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE) != 0ULL) cold_wait_if_hung_up(t);
+  for (int round = 0; round < 4; round++) {
+    uint64_t w = __atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE);
+    if (w == 0ULL) return;
+    char name[80];
+    char *p = cold_put_str(name, ".ayana/snapshots/" AYANA_COLD_CHANGED_PREFIX);
+    p = cold_put_dec(p, (uint32_t)(w >> 32));
+    *p++ = '_';
+    p = cold_put_dec(p, (uint32_t)w);
+    *p = '\0';
+    long fd = t->ops->gate(NR_OPENAT, (long)ctx->mount.root_fd, (long)(uintptr_t)name,
+                           1L | O_CREAT_VAL | 0200L /* O_EXCL */ | O_NOFOLLOW_VAL | O_CLOEXEC_VAL,
+                           0600L, 0, 0);
+    if (fd >= 0) {
+      t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+    } else if (fd != -17L /* EEXIST */) {
+      p = cold_put_str(name, ".ayana/snapshots/" AYANA_COLD_CURRENT_NAME);
+      *p = '\0';
+      (void)t->ops->gate(NR_UNLINKAT, (long)ctx->mount.root_fd, (long)(uintptr_t)name, 0, 0, 0, 0);
+    }
+    uint64_t was = w;
+    if (__atomic_compare_exchange_n(&t->header->cold_word, &was, 0ULL, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      return;
+    }
+    /* A newer snapshot was taken meanwhile: record it for that one too. */
+  }
+}
+
+/* Opening for reading, and the devices and control files below, leave the disk
+ * as it is. Not /proc/self/fd or /dev/fd: they reopen files. */
+static __attribute__((noinline))
+int cold_open_is_harmless(struct ayana_thread *t, long nr, const long args[6]) {
+  static const char *const ok[] = {
+    "/dev/null", "/dev/tty", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+    "/dev/ptmx", "/dev/pts/", "/proc/ayana/", "/proc/sys/",
+  };
+  uint64_t fl = (uint64_t)args[2];
+  if (nr == NR_OPENAT2 &&
+      t->ops->copy_from_user(&fl, (const void *)(uintptr_t)args[2], sizeof(fl)) != 0) {
+    return 0;
+  }
+  if ((fl & (3ULL | (uint64_t)O_CREAT_VAL | 01000ULL /* O_TRUNC */ | 020000000ULL)) == 0ULL) return 1;
+  char pfx[64];
+  long n = t->ops->copy_str_from_user(pfx, (const char *)(uintptr_t)args[1], sizeof(pfx));
+  if (n < 0) return n == -E_FAULT; /* the open fails the same way */
+  for (long i = 0; i + 1 < n; i++) {
+    if (pfx[i] == '.' && pfx[i + 1] == '.') return 0;
+  }
+  for (uint32_t i = 0u; i < sizeof(ok) / sizeof(ok[0]); i++) {
+    size_t k = ayana_strlen(ok[i]);
+    if (ayana_strncmp(pfx, ok[i], k) == 0 && (ok[i][k - 1u] == '/' || pfx[k] == '\0')) return 1;
+  }
+  return 0;
+}
+
+static __attribute__((noinline))
+void cold_note_disk(struct ayana_thread *t, struct ayana_min_ctx *ctx, long nr, const long args[6]) {
+  if (!ctx) return;
+  if ((nr == NR_OPENAT || nr == NR_OPENAT2) && cold_open_is_harmless(t, nr, args)) return;
+  cold_mark_changed(t, ctx);
+}
+
+/* The first process of a session ends by itself: its snapshot is history. */
+void ayana_min_cold_note_root_end(struct ayana_thread *t) {
+  if (!t || !t->engine_ctx || !t->header || t->is_vfork_child) return;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  if (t->pid_virt != 1u && ctx->pid_ns.ppid_virt != 0u) return;
+  if ((uint32_t)__atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE) != t->pid_virt) return;
+  cold_mark_changed(t, ctx);
+}
+
+/* Restore: put the saved per-process runtime state in place of the state this
+ * process got at its start. Runs before the program's memory is laid out. */
+long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *p,
+                          const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,
+                          const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,
+                          const char *chroot_prefix, uint32_t chroot_len) {
+  if (!t || !t->engine_ctx || !t->sig_state) return -E_INVAL;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  if (exe_len >= sizeof(ctx->vexec_path) || chroot_len >= sizeof(ctx->mount.chroot_prefix)) {
+    return -E_INVAL;
+  }
+  ayana_memcpy(ctx->vexec_path, exe, exe_len);
+  ctx->vexec_path[exe_len] = '\0';
+  ayana_memcpy(ctx->mount.chroot_prefix, chroot_prefix, chroot_len);
+  ctx->mount.chroot_prefix[chroot_len] = '\0';
+
+  ctx->creds.ruid = cr->ruid; ctx->creds.euid = cr->euid;
+  ctx->creds.suid = cr->suid; ctx->creds.fsuid = cr->fsuid;
+  ctx->creds.rgid = cr->rgid; ctx->creds.egid = cr->egid;
+  ctx->creds.sgid = cr->sgid; ctx->creds.fsgid = cr->fsgid;
+  ctx->creds.ngroups = (cr->ngroups <= AYANA_MAX_GROUPS) ? cr->ngroups : AYANA_MAX_GROUPS;
+  for (uint32_t i = 0u; i < ctx->creds.ngroups; i++) ctx->creds.groups[i] = cr->groups[i];
+  ctx->creds.keep_caps = cr->keep_caps;
+  ctx->creds.cap_eff = cr->cap_eff; ctx->creds.cap_prm = cr->cap_prm;
+  ctx->creds.cap_inh = cr->cap_inh; ctx->creds.cap_bnd = cr->cap_bnd;
+  ctx->creds.cap_amb = cr->cap_amb;
+
+  ctx->brk.base = p->brk_base;
+  ctx->brk.cur = p->brk_cur;
+  ctx->brk.mapped_end = p->brk_mapped_end;
+  ayana_memcpy(ctx->uts.nodename, p->nodename, sizeof(ctx->uts.nodename));
+  ayana_memcpy(ctx->uts.domainname, p->domainname, sizeof(ctx->uts.domainname));
+  ctx->uts.nodename[sizeof(ctx->uts.nodename) - 1u] = '\0';
+  ctx->uts.domainname[sizeof(ctx->uts.domainname) - 1u] = '\0';
+  ctx->time_ns.monotonic_off_ns = p->time_mono_off_ns;
+  ctx->time_ns.boottime_off_ns = p->time_boot_off_ns;
+  ctx->time_ns.realtime_off_ns = p->time_real_off_ns;
+  sync_time_cond_flag(t, ctx);
+  ctx->virt_no_new_privs = p->no_new_privs ? 1u : 0u;
+  ctx->virt_dumpable = p->dumpable ? 1u : 0u;
+  ctx->generation = p->generation;
+  if (p->nofile_max < ctx->fd_policy.virt_max) ctx->fd_policy.virt_max = p->nofile_max;
+  ctx->fd_policy.virt_cur = (p->nofile_cur < ctx->fd_policy.virt_max) ? p->nofile_cur
+                                                                      : ctx->fd_policy.virt_max;
+
+  ayana_min_update_pid_virt(t, p->vpid);
+  ctx->pid_ns.ppid_virt = p->seen_ppid;
+  ctx->pid_ns.pgid_virt = p->pgid_virt;
+  ctx->pid_ns.sid_virt = p->sid_virt;
+  if ((t->cond_flags & AYANA_COND_PID_TRANS) == 0u) {
+    uint32_t old_c = t->cond_flags;
+    t->cond_flags = old_c | AYANA_COND_PID_TRANS;
+    update_dispatch_protected(t, ctx, old_c, t->cond_flags);
+  }
+
+  /* Dispositions: through the same path a program's own call takes. */
+  for (int s = 1; s <= (int)AYANA_NSIG; s++) {
+    if (s == AYANA_SIGKILL || s == AYANA_SIGSTOP) continue;
+    long r = ayana_sig_rt_sigaction(t, &ctx->sig_table, s, &sg->act[s - 1], NULL, 8ULL,
+                                    ctx->sig_trampoline_addr, NR_RT_SIGACTION);
+    if (r < 0) return r;
+  }
+  struct ayana_thread_sig_state *ts = (struct ayana_thread_sig_state *)t->sig_state;
+  ts->virt_mask = th->sig_mask & ~AYANA_SIG_UNCATCHABLE_MASK;
+  ts->virt_altstack.ss_sp = th->alt_sp;
+  ts->virt_altstack.ss_size = th->alt_size;
+  ts->virt_altstack.ss_flags = (int32_t)th->alt_flags;
+  ts->has_saved_mask = 0u;
+  t->robust_list_head = th->robust_head;
+  t->robust_list_len = th->robust_len;
+  sync_public_state(t, ctx);
+  struct ayana_keeper_ident id;
+  fill_ident(t, ctx, &id);
+  keeper_sync_proc(t, AYANA_KOP_PROC_SETCRED, 0ULL, 0ULL, &id);
+  return 0;
+}
+
 static long handle_prctl(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   int opt = (int)args[0];
+  if (cold_prctl(t, opt, args[1]) != 0) return -E_INVAL;
   if (opt == PR_SET_NO_NEW_PRIVS_OP) {
     if (args[1] != 1L || args[2] != 0L || args[3] != 0L || args[4] != 0L) return -E_INVAL;
     if (t->is_vfork_child) {
@@ -1970,6 +2250,12 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (interp_fd >= 0) sc->tok.flags |= AYANA_TOK_F_HAS_INTERP;
   if (ctx->shstate_fd >= 0) sc->tok.flags |= AYANA_TOK_F_HAS_STATE;
   if (set_secure) sc->tok.flags |= AYANA_TOK_F_SET_SECURE;
+  if (cold_is_on(t)) {
+    sc->tok.flags |= AYANA_TOK_F_SNAPSHOTS;
+    sc->tok.cold_word = __atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE);
+    sc->tok.cold_block = t->header->cold_block &
+                         (t->is_vfork_child ? AYANA_COLD_BLK_OVER_FORK : AYANA_COLD_BLK_OVER_EXEC);
+  }
   if (ctx->mount.active_ns) {
     sc->tok.flags |= AYANA_TOK_F_HAS_ROOT;
     ayana_memcpy(sc->tok.root_real, ctx->mount.root_real, AYANA_TOKEN_PATH_MAX);
@@ -6541,6 +6827,10 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   }
 
   if (d && (d->flags & AYANA_SCF_ENOSYS)) return -E_NOSYS;
+  if (d && (d->flags & AYANA_SCF_DISK_MOD) && t->header &&
+      __atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE) != 0ULL) {
+    cold_note_disk(t, ctx, nr, args);
+  }
   if (nr == NR_SET_ROBUST) {
     /* Linux 64-bit sizeof(struct robust_list_head) == 24 bytes. */
     if ((uint64_t)args[1] != 24ULL) return -E_INVAL;

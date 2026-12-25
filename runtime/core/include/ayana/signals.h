@@ -310,4 +310,10 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
                               uint64_t return_stub_addr,
                               long nr_rt_sigaction);
 
+/* A signal frame (AYANA_AARCH64_RT_SIGFRAME_SIZE bytes) from which rt_sigreturn
+ * loads a complete set of registers: gpr = x0..x30, sp, pc, pstate; fp = v0..v31,
+ * fpsr, fpcr. The runtime's own signals stay open whatever the mask says. */
+void ayana_sig_frame_from_regs(void *frame, const uint64_t gpr[34], const uint8_t fp[528],
+                               uint64_t alt_sp, uint64_t alt_size, uint64_t virt_mask);
+
 #endif /* AYANA_SIGNALS_H */

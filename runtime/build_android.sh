@@ -31,7 +31,7 @@ mkdir -p "$OUT" runtime/build/gen runtime/build/obj-arm64
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
 
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch snapshot engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch snapshot cold cold_restore engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $TGT $CORE_FS -c "runtime/core/runtime/${mod}.c" -o "runtime/build/obj-arm64/${mod}.o"
@@ -40,8 +40,9 @@ done
 "$CC" $TGT $CORE_FS -c runtime/core/runtime/main.c -o runtime/build/obj-arm64/main.o
 "$CC" $TGT -c runtime/core/runtime/start_aarch64.S -o runtime/build/obj-arm64/start_aarch64.o
 
+# The linker itself defines __executable_start and _end.
 for obj in $CORE_OBJS runtime/build/obj-arm64/main.o; do
-  undef=$("$NM" -u "$obj" | awk '$2 !~ /^ayana_/ && $2 != "memcpy" && $2 != "memmove" && $2 != "memset"')
+  undef=$("$NM" -u "$obj" | awk '$2 !~ /^(ayana_.*|mem(cpy|move|set)|__executable_start|_end)$/')
   if [ -n "$undef" ]; then
     echo "ERROR: external symbols in $obj:"
     echo "$undef"
@@ -74,9 +75,10 @@ fi
 "$CC" $TGT -std=c11 -O2 $HOSTED -pthread -Wall -Wextra -Werror $PAGE \
   -Iruntime/core/include -Iruntime/keeper \
   -o "$OUT/libayanakeeper.so" \
-  runtime/keeper/keeper.c runtime/keeper/keeper_main.c \
+  runtime/keeper/keeper.c runtime/keeper/cold_save.c runtime/keeper/keeper_main.c \
   runtime/keeper/cgroup.c runtime/keeper/cgroup_srv.c runtime/keeper/hold.c \
-  runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/snapshot.o runtime/build/obj-arm64/util.o
+  runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/snapshot.o runtime/build/obj-arm64/cold.o \
+  runtime/build/obj-arm64/patch.o runtime/build/obj-arm64/util.o
 
 # 3. Per-device platform seccomp census helper.
 "$CC" $TGT -std=c11 -O2 $HOSTED -Wall -Wextra -Werror $PAGE \

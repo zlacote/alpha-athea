@@ -16,11 +16,13 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "ayana/abi.h"
 #include "ayana/alloc.h"
 #include "ayana/patch.h"
+#include "ayana/signals.h"
 #include "ayana/stacks.h"
 
 #if !defined(__aarch64__)
@@ -280,6 +282,157 @@ static void on_exit_fault(int sig, siginfo_t *si, void *uc_v) {
   uc->uc_mcontext.pc = uc->uc_mcontext.regs[30]; /* on to the end of the stub */
 }
 
+/* ---- Cold restore: every register out of a prepared signal frame ------------- */
+
+extern void ayana_cold_enter(uint64_t frame_sp, uint64_t tls);
+extern void run_cold_probe(uint64_t frame_sp, uint64_t tls);
+extern void ayana_cold_land(void);
+extern void ayana_cold_switch_stack(uint64_t sp, void (*fn)(void *), void *arg);
+
+static volatile uint64_t g_cold_sp __attribute__((used)) = 0ULL;
+
+struct cold_seen {
+  uint64_t x[31];
+  uint64_t nzcv;
+  uint64_t tls;
+  uint64_t fpcr;
+  uint8_t  v[32][16];
+};
+_Static_assert(offsetof(struct cold_seen, nzcv) == 248, "nzcv");
+_Static_assert(offsetof(struct cold_seen, v) == 272, "v");
+
+__asm__(
+    ".text\n"
+    ".balign 16\n"
+    ".globl run_cold_probe\n"
+    ".type run_cold_probe, %function\n"
+    "run_cold_probe:\n"
+    "  sub sp, sp, #192\n"
+    "  stp x29, x30, [sp, #0]\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  stp x21, x22, [sp, #32]\n"
+    "  stp x23, x24, [sp, #48]\n"
+    "  stp x25, x26, [sp, #64]\n"
+    "  stp x27, x28, [sp, #80]\n"
+    "  mrs x9, tpidr_el0\n"
+    "  mrs x10, fpcr\n"
+    "  stp x9, x10, [sp, #96]\n"
+    "  stp d8, d9, [sp, #112]\n"
+    "  stp d10, d11, [sp, #128]\n"
+    "  stp d12, d13, [sp, #144]\n"
+    "  stp d14, d15, [sp, #160]\n"
+    "  mov x9, sp\n"
+    "  adrp x10, g_cold_sp\n"
+    "  str x9, [x10, :lo12:g_cold_sp]\n"
+    "  b ayana_cold_enter\n"
+    /* The restored pc. sp is the save area, so no register is lost. */
+    ".globl ayana_cold_land\n"
+    "ayana_cold_land:\n"
+    "  stp x0, x1, [sp, #0]\n"
+    "  stp x2, x3, [sp, #16]\n"
+    "  stp x4, x5, [sp, #32]\n"
+    "  stp x6, x7, [sp, #48]\n"
+    "  stp x8, x9, [sp, #64]\n"
+    "  stp x10, x11, [sp, #80]\n"
+    "  stp x12, x13, [sp, #96]\n"
+    "  stp x14, x15, [sp, #112]\n"
+    "  stp x16, x17, [sp, #128]\n"
+    "  stp x18, x19, [sp, #144]\n"
+    "  stp x20, x21, [sp, #160]\n"
+    "  stp x22, x23, [sp, #176]\n"
+    "  stp x24, x25, [sp, #192]\n"
+    "  stp x26, x27, [sp, #208]\n"
+    "  stp x28, x29, [sp, #224]\n"
+    "  str x30, [sp, #240]\n"
+    "  mrs x0, nzcv\n"
+    "  mrs x1, tpidr_el0\n"
+    "  mrs x2, fpcr\n"
+    "  stp x0, x1, [sp, #248]\n"
+    "  str x2, [sp, #264]\n"
+    "  add x3, sp, #272\n"
+    "  stp q0, q1, [x3], #32\n"
+    "  stp q2, q3, [x3], #32\n"
+    "  stp q4, q5, [x3], #32\n"
+    "  stp q6, q7, [x3], #32\n"
+    "  stp q8, q9, [x3], #32\n"
+    "  stp q10, q11, [x3], #32\n"
+    "  stp q12, q13, [x3], #32\n"
+    "  stp q14, q15, [x3], #32\n"
+    "  stp q16, q17, [x3], #32\n"
+    "  stp q18, q19, [x3], #32\n"
+    "  stp q20, q21, [x3], #32\n"
+    "  stp q22, q23, [x3], #32\n"
+    "  stp q24, q25, [x3], #32\n"
+    "  stp q26, q27, [x3], #32\n"
+    "  stp q28, q29, [x3], #32\n"
+    "  stp q30, q31, [x3], #32\n"
+    "  adrp x10, g_cold_sp\n"
+    "  ldr x9, [x10, :lo12:g_cold_sp]\n"
+    "  mov sp, x9\n"
+    "  ldp x9, x10, [sp, #96]\n"
+    "  msr tpidr_el0, x9\n"
+    "  msr fpcr, x10\n"
+    "  ldp d8, d9, [sp, #112]\n"
+    "  ldp d10, d11, [sp, #128]\n"
+    "  ldp d12, d13, [sp, #144]\n"
+    "  ldp d14, d15, [sp, #160]\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x21, x22, [sp, #32]\n"
+    "  ldp x23, x24, [sp, #48]\n"
+    "  ldp x25, x26, [sp, #64]\n"
+    "  ldp x27, x28, [sp, #80]\n"
+    "  ldp x29, x30, [sp, #0]\n"
+    "  add sp, sp, #192\n"
+    "  ret\n");
+
+static struct cold_seen g_cold_seen __attribute__((aligned(16)));
+static uint8_t g_cold_frame[AYANA_AARCH64_RT_SIGFRAME_SIZE] __attribute__((aligned(16)));
+static uint8_t g_cold_stack[16384] __attribute__((aligned(16)));
+
+static void cold_on_new_stack(void *arg) {
+  uint64_t here = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+  int ok = arg == (void *)g_cold_stack && here > (uint64_t)(uintptr_t)g_cold_stack &&
+           here <= (uint64_t)(uintptr_t)g_cold_stack + sizeof(g_cold_stack);
+  _exit(ok ? 0 : 1);
+}
+
+static void test_cold_enter(void) {
+  uint64_t g[34];
+  uint8_t fp[528];
+  sigset_t was, now;
+  for (uint32_t i = 0; i < 31u; i++) g[i] = 0xc01d000000000000ULL + i * 0x0101010101ULL;
+  g[31] = (uint64_t)(uintptr_t)&g_cold_seen;
+  g[32] = (uint64_t)(uintptr_t)ayana_cold_land;
+  g[33] = 0xa0000000ULL; /* N and C */
+  for (uint32_t i = 0; i < 512u; i++) fp[i] = (uint8_t)(i * 13u + 7u);
+  uint32_t status[2] = { 0u, 0x01000000u /* fpcr.FZ */ };
+  memcpy(fp + 512, status, sizeof(status));
+  uint64_t mask = (1ULL << (SIGUSR1 - 1)) | (1ULL << (SIGSYS - 1)) | (1ULL << (SIGKILL - 1));
+  memset(&g_cold_seen, 0, sizeof(g_cold_seen));
+  sigprocmask(SIG_SETMASK, NULL, &was);
+  ayana_sig_frame_from_regs(g_cold_frame, g, fp, 0u, 0u, mask);
+  uint32_t ss_off = 2u; /* SS_DISABLE: this test has no alternate stack */
+  memcpy(g_cold_frame + 128 + AYANA_AARCH64_UC_STACK_OFF + 8, &ss_off, sizeof(ss_off));
+  run_cold_probe((uint64_t)(uintptr_t)g_cold_frame, 0x7715aa00ULL);
+  sigprocmask(SIG_SETMASK, &was, &now);
+  check("qemu: cold enter loads x0..x30", memcmp(g_cold_seen.x, g, sizeof(g_cold_seen.x)) == 0);
+  check("qemu: cold enter loads the flags", g_cold_seen.nzcv == 0xa0000000ULL);
+  check("qemu: cold enter loads the thread pointer", g_cold_seen.tls == 0x7715aa00ULL);
+  check("qemu: cold enter loads v0..v31 and fpcr",
+        memcmp(g_cold_seen.v, fp, 512) == 0 && g_cold_seen.fpcr == 0x01000000ULL);
+  check("qemu: cold enter sets the program's mask but keeps SIGSYS open",
+        sigismember(&now, SIGUSR1) == 1 && sigismember(&now, SIGSYS) == 0);
+  fflush(NULL);
+  pid_t c = fork();
+  if (c == 0) {
+    ayana_cold_switch_stack((uint64_t)(uintptr_t)g_cold_stack + sizeof(g_cold_stack),
+                            cold_on_new_stack, g_cold_stack);
+  }
+  int st = -1;
+  waitpid(c, &st, 0);
+  check("qemu: the restore runs on the stack it is given", st == 0);
+}
+
 int main(void) {
   /* 1. Map fixed AYANA_HEADER_ADDR_64 (0x7f00800000) and dispatch table. */
   void *hdr_mem = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 65536u,
@@ -445,6 +598,8 @@ int main(void) {
   long bad_sp_r = call_stub_with_bad_sp(AYANA_HEADER_ADDR_64 + 0x10000ULL);
   check("qemu: .Lstub_bad_sp rejects runtime-window sp with -EFAULT without calling C",
         bad_sp_r == -EFAULT && g_disp_calls == 0);
+
+  test_cold_enter();
 
   munmap(g_code_region, 131072u);
   munmap(sp_raw, AYANA_SLOT_STRIDE * 3u);

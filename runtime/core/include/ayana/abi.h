@@ -122,6 +122,11 @@ struct ayana_header_page {
   uint64_t pageout_req;        /* offset 0x98: single-writer keeper pageout seq */
   uint64_t pageout_ack;        /* offset 0xa0: single-writer runtime pageout ack */
   uint64_t debug_active;       /* offset 0xa8: single-writer keeper debugger flag (0/1) */
+  uint64_t cold_src;           /* offset 0xb0: struct ayana_cold_src of the runtime (cold.h) */
+  uint64_t cold_block;         /* offset 0xb8: AYANA_COLD_BLK_* bits (runtime) */
+  uint64_t cold_word;          /* offset 0xc0: snapshot gen << 32 | owner vpid; the runtime
+                                * clears it after recording the first disk change */
+  uint64_t cold_reserved;      /* offset 0xc8 */
 };
 
 /* Frequently-changing per-process state readable from outside via
@@ -169,6 +174,10 @@ _Static_assert(offsetof(struct ayana_header_page, parked_threads) == 0x90, "park
 _Static_assert(offsetof(struct ayana_header_page, pageout_req) == 0x98, "pageout_req offset");
 _Static_assert(offsetof(struct ayana_header_page, pageout_ack) == 0xa0, "pageout_ack offset");
 _Static_assert(offsetof(struct ayana_header_page, debug_active) == 0xa8, "debug_active offset");
+_Static_assert(offsetof(struct ayana_header_page, cold_src) == 0xb0, "cold_src offset");
+_Static_assert(offsetof(struct ayana_header_page, cold_block) == 0xb8, "cold_block offset");
+_Static_assert(offsetof(struct ayana_header_page, cold_word) == 0xc0, "cold_word offset");
+_Static_assert(offsetof(struct ayana_header_page, cold_reserved) == 0xc8, "cold_reserved offset");
 #endif
 
 /* Linux audit architecture constants (fixed values across headers). */

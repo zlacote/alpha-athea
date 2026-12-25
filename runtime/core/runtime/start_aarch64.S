@@ -52,6 +52,8 @@ ayana_gate:
   mov x3, x4
   mov x4, x5
   mov x5, x6
+.globl ayana_gate_svc
+ayana_gate_svc:           /* a thread waiting in the kernel has pc here or after it */
   svc #0
   ret
 
@@ -108,6 +110,8 @@ ayana_wait_gate:
 ayana_wait_gate_begin:
   ldr w10, [x9]
   tbnz w10, #1, ayana_wait_gate_kicked   /* AYANA_WAIT_KICKED */
+.globl ayana_wait_gate_svc
+ayana_wait_gate_svc:      /* as ayana_gate_svc, for calls a signal can cancel */
   svc #0
 ayana_wait_gate_end:
   ret
@@ -284,6 +288,38 @@ ayana_jump_to_program:
   br x17
 
 /*
+ * Cold restore (section 9): leave the launcher's own stack, which is about to
+ * be unmapped, for the runtime stack of the slot; fn(arg) does not return.
+ * void ayana_cold_switch_stack(uint64_t sp, void (*fn)(void *), void *arg)
+ */
+.balign 16
+.globl ayana_cold_switch_stack
+.type ayana_cold_switch_stack, %function
+ayana_cold_switch_stack:
+  hint #34                /* bti c */
+  mov sp, x0
+  mov x16, x1
+  mov x0, x2
+  mov x29, xzr
+  mov x30, xzr
+  blr x16
+  brk #0
+
+/*
+ * Last step of a cold restore: thread pointer, then rt_sigreturn from the
+ * prepared frame, which loads every other register at once.
+ * void ayana_cold_enter(uint64_t frame_sp, uint64_t tls)
+ */
+.balign 16
+.globl ayana_cold_enter
+.type ayana_cold_enter, %function
+ayana_cold_enter:
+  hint #34                /* bti c */
+  msr tpidr_el0, x1
+  mov sp, x0
+  b ayana_sigreturn_gate
+
+/*
  * Child entry trampoline for threads and vfork children (4.8, B6, B21).
  */
 .balign 16
@@ -415,14 +451,16 @@ ayana_stub_c_trampoline:
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
-  sub  x17, sp, #0xc0
+  sub  x17, sp, #0xf0
   ubfx x17, x17, #30, #26
   sub  x17, x17, #0x1fc
   cbz  x17, .Lstub_bad_sp
 
   /* Core runtime is built with -mgeneral-regs-only, so q0..q31/FPCR/FPSR are
-   * never touched by C code and need no save/restore (192 B frame vs 704 B). */
-  sub sp, sp, #0xc0
+   * never touched by C code and need no save/restore (240 B frame vs 752 B).
+   * x19..x28 are all in the frame, although C code preserves them, because a
+   * snapshot reads the program's registers from here (cold.h, section 9). */
+  sub sp, sp, #0xf0
   stp x0,  x1,  [sp, #0x00]
   stp x2,  x3,  [sp, #0x10]
   stp x4,  x5,  [sp, #0x20]
@@ -436,6 +474,9 @@ ayana_stub_c_trampoline:
   stp x29, x30, [sp, #0x90]
   stp x19, x20, [sp, #0xa0]
   stp x21, x22, [sp, #0xb0]
+  stp x23, x24, [sp, #0xc0]
+  stp x25, x26, [sp, #0xd0]
+  stp x27, x28, [sp, #0xe0]
 
   mov x19, sp
   mov x20, x16
@@ -497,7 +538,7 @@ ayana_stub_c_trampoline:
   mov  x2, x19                  /* args6_ptr (&saved x0..x5) */
   ldr  x3, [x19, #0x98]         /* saved x30 (stub_ret_pc) */
   mov  x4, x20                  /* entry kind */
-  add  x5, x19, #0x160          /* orig_user_sp (frame 0xc0 + stub 160 B) */
+  add  x5, x19, #0x190          /* orig_user_sp (frame 0xf0 + stub 160 B) */
   bl   ayana_stub_dispatch_c
 
   /* If a shared syscall() site invoked a trap-only syscall (clone/exit/etc.),
@@ -525,7 +566,7 @@ ayana_stub_c_trampoline:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
-  add sp, sp, #0xc0
+  add sp, sp, #0xf0
 
   /* Everything but x16/x17/x30 (the stub restores those) is the program's again.
    * If a signal is waiting, fault: ayana_sigfault_c delivers it like any trap
@@ -547,7 +588,7 @@ ayana_stub_exit_fault:
   ldr  x16, [x16]
 
 .Lstub_retry_site:
-  /* Unwind trampoline frame (0xc0), restore ALL saved regs (including x0),
+  /* Unwind trampoline frame (0xf0), restore ALL saved regs (including x0),
    * and jump via BTI-safe `ret x17` to the 5-insn retry tail in the stub block.
    * The retry tail restores original guest x16, x17, x30 from the 160 B stub
    * frame, releases sp (+160), and executes direct `b <site_pc>` -> ZERO regs lost. */
@@ -567,7 +608,7 @@ ayana_stub_exit_fault:
   ldp x4,  x5,  [sp, #0x20]
   ldp x2,  x3,  [sp, #0x10]
   ldp x0,  x1,  [sp, #0x00]
-  add sp, sp, #0xc0
+  add sp, sp, #0xf0
   ret x17
 
 .Lstub_bad_sp:

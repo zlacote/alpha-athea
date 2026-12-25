@@ -12,10 +12,12 @@
 #include <stdint.h>
 
 #define AYANA_SNAP_MAGIC          0x4e535941u /* "AYSN" */
-#define AYANA_SNAP_VERSION        1u
+#define AYANA_SNAP_VERSION        2u
+#define AYANA_SNAP_VERSION_MIN    1u /* still listed and verified, never cold-restored */
 
 #define AYANA_SNAP_F_INCREMENTAL  (1u << 0)
 #define AYANA_SNAP_F_CONSISTENT   (1u << 1)
+#define AYANA_SNAP_F_COLD         (1u << 2) /* cold section and trailer follow (cold.h) */
 
 #define AYANA_PAGE_ZERO           0u
 #define AYANA_PAGE_SAME_AS_PARENT 1u

@@ -554,6 +554,10 @@ never get control (found in an outside review). CPU throttling uses the
 same invisible freeze as snapshots. *Rejected:* enforcement by the runtime
 inside the process; throttling with SIGSTOP/SIGCONT - visible (EINTR, job
 control state).
+Built so: directories are real ones in a hidden shadow tree, so that paths,
+descriptors, `inotify` and permissions of directories need no emulation; only
+the control files are virtual descriptors. *Rejected:* a fully virtual
+directory tree - every path call would need a second implementation.
 
 **C19. The container's fixed mount points are permission tripwires; mounts
 made at run time are handled by resolution in the namespaces that hold
@@ -1427,6 +1431,14 @@ opens Ayana.
 
 **G11. (Superseded.)** Publishing patched glibc sources was needed only
 for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
+
+**E16. A cold restore may always refuse [9].** A snapshot that cannot be proven
+current is never resumed: a process that forgets what it wrote is worse than
+one that starts again. So the record of a disk change is a file made before the
+change (memory is gone when Android kills the app), and if it cannot be made,
+the pointer to the snapshot is removed instead. When the terminal hangs up the
+first change waits up to 3 s: Android kills the app's process first, and a
+shell that saves its history in between would spoil its own snapshot.
 
 **B28. Signal disposition calls inside a vfork child [4.4, 4.5].** A vfork
 child shares the parent address space (and therefore the runtime signal

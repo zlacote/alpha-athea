@@ -115,6 +115,8 @@ internal class RootfsInstaller(private val context: Context) {
                 "  printf '  snapshot save [full|inc]  Save a container snapshot (default: full)\\n'\n" +
                 "  printf '  snapshot list             List saved container snapshots\\n'\n" +
                 "  printf '  snapshot verify <gen>     Verify header, RLE, and 64-bit page hashes\\n'\n" +
+                "  printf '  snapshot plan <gen>       Show which processes a restore would resume, and why not\\n'\n" +
+                "  printf '  snapshot enable|disable   Let new sessions be resumed after the app was killed\\n'\n" +
                 "  printf '  snapshot delete <gen|all> Delete a saved snapshot generation or all\\n'\n" +
                 "  printf '  pageout                   Ring doorbell pageout across container processes\\n'\n" +
                 "  printf '  boundary stop [pid]       Arm stop boundary on container process(es) (skips caller chain)\\n'\n" +

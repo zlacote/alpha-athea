@@ -8,7 +8,8 @@
 int ayana_snap_validate_header(const struct ayana_snap_header *h) {
   if (!h) return -22;
   if (h->magic != AYANA_SNAP_MAGIC) return -22;
-  if (h->version != AYANA_SNAP_VERSION) return -22;
+  if (h->version < AYANA_SNAP_VERSION_MIN || h->version > AYANA_SNAP_VERSION) return -22;
+  if (h->version < 2u && (h->flags & AYANA_SNAP_F_COLD) != 0u) return -22;
   if (h->page_size < 4096u || h->page_size > 65536u ||
       (h->page_size & (h->page_size - 1u)) != 0u) {
     return -22;

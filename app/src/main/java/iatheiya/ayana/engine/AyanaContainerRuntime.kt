@@ -23,6 +23,8 @@ internal data class ContainerLaunchSpec(
     val hostname: String,
     val bridgePort: Int,
     val bridgeToken: String,
+    /** Offer the last container snapshot to this session instead of a fresh shell. */
+    val restoreSnapshot: Boolean,
 )
 
 /**
@@ -56,6 +58,7 @@ internal class AyanaContainerRuntime(private val context: Context) {
     @Volatile private var keeperProcess: java.lang.Process? = null
     @Volatile private var keeperDnsEndpoints: AndroidDnsProxy.Endpoints? = null
     @Volatile private var cachedCensus: String? = null
+    private var restoreOffered = false
     @Volatile private var setupLogged: Boolean = false
 
     @Synchronized
@@ -98,7 +101,20 @@ internal class AyanaContainerRuntime(private val context: Context) {
             hostname = DEFAULT_HOSTNAME,
             bridgePort = bridgeEndpoint.port,
             bridgeToken = bridgeEndpoint.token,
+            restoreSnapshot = takeRestoreOffer(),
         )
+    }
+
+    /**
+     * True once per app process, for its first session: only then can the saved
+     * processes be gone. The runtime itself decides whether the snapshot can be
+     * resumed and starts the requested shell when it cannot.
+     */
+    private fun takeRestoreOffer(): Boolean {
+        if (restoreOffered) return false
+        restoreOffered = true
+        return keeperProcess != null &&
+            File(installer.rootfsDir, ".ayana/snapshots/current").isFile
     }
 
     fun attachmentsDir(): File = installer.attachmentsDir.apply { mkdirs() }

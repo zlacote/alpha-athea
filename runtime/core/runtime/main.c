@@ -20,6 +20,8 @@
 #include "ayana/mount.h"
 #include "ayana/ns_pid.h"
 #include "ayana/patch.h"
+#include "ayana/cold.h"
+#include "ayana/cold_restore.h"
 #include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/fd_policy.h"
@@ -50,6 +52,9 @@ void *memset(void *d, int c, size_t n) { return ayana_memset(d, c, n); }
 
 extern char ayana_gate_start[];
 extern char ayana_gate_end[];
+extern char ayana_gate_svc[];
+extern char ayana_wait_gate_svc[];
+extern char __executable_start[], _end[]; /* from the linker */
 extern long ayana_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 extern void ayana_sigsys_entry(int sig, siginfo_t *si, void *uctx);
 extern void ayana_sigfault_entry(int sig, siginfo_t *si, void *uctx);
@@ -65,6 +70,8 @@ extern void ayana_stub_doorbell_entry(void);
 extern void ayana_dcache_clean_pou(const void *start, uint64_t len);
 extern void ayana_icache_inv_pou(const void *start, uint64_t len);
 extern void __attribute__((noreturn)) ayana_jump_to_program(void *sp, void *entry);
+extern void __attribute__((noreturn)) ayana_cold_switch_stack(uint64_t sp, void (*fn)(void *), void *arg);
+extern void __attribute__((noreturn)) ayana_cold_enter(uint64_t frame_sp, uint64_t tls);
 extern long ayana_clone_thread_gate(uint64_t flags, void *child_boot_sp, void *ptid,
                                     void *tls, void *ctid, struct ayana_thread_slot *child_slot);
 extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
@@ -166,6 +173,8 @@ static struct ayana_min_setup_cfg g_init_scfg;
 static struct ayana_filter_config g_init_fcfg;
 static struct ayana_state_token g_init_tok;
 static struct ayana_patch_table g_patch_table;
+static struct ayana_cold_src g_cold_src;
+static struct ayana_syscall_mask g_trap_mask;
 static uint32_t g_patch_page_lock = 0u;
 static uint32_t g_cache_io_lock = 0u;
 static uint32_t g_patch_enabled = 1u;
@@ -237,6 +246,28 @@ int rt_cgroup_admit_clone(struct ayana_thread_slot *slot, int is_thread) {
   long rc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
   /* Only a refusal counts: without a keeper there is no limit to enforce. */
   return (rc == -E_AGAIN) ? -E_AGAIN : 0;
+}
+
+/* Snapshots: say where the program's registers lie before in_runtime is set,
+ * so that the keeper, which looks at in_runtime first, never sees an old frame. */
+static inline struct ayana_cold_capture *rt_capture_enter(struct ayana_thread_slot *slot,
+                                                          uint32_t from, uint64_t frame, long nr) {
+  struct ayana_cold_capture *cap = ayana_cold_capture_of(slot);
+  cap->from = from;
+  cap->frame = frame;
+  cap->nr = nr;
+  cap->in_signal = 0u;
+  __atomic_store_n(&cap->phase, AYANA_COLD_PH_ENTERED, __ATOMIC_RELEASE);
+  return cap;
+}
+
+static inline void rt_capture_performing(struct ayana_cold_capture *cap) {
+  __atomic_store_n(&cap->phase, AYANA_COLD_PH_PERFORMING, __ATOMIC_RELEASE);
+}
+
+static inline void rt_capture_done(struct ayana_cold_capture *cap, long ret) {
+  cap->ret = ret;
+  __atomic_store_n(&cap->phase, AYANA_COLD_PH_DONE, __ATOMIC_RELEASE);
 }
 
 static __attribute__((noinline))
@@ -893,7 +924,7 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
 
 /* Runtime trampoline for all program-installed signal handlers (4.4). */
 __attribute__((used))
-void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
+static void rt_sig_trampoline(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
   struct ayana_thread *t = &slot->thread;
   if (sig == AYANA_SIGCHLD &&
@@ -939,6 +970,13 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
   if (dr < 0) rt_die_signal(sig);
 }
 
+/* While this runs a signal is in nobody's queue: no snapshot of the thread. */
+void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
+  struct ayana_cold_capture *cap = ayana_cold_capture_of(slot);
+  __atomic_store_n(&cap->in_signal, 1u, __ATOMIC_RELEASE);
+  rt_sig_trampoline(sig, si, uctx_v, slot);
+  __atomic_store_n(&cap->in_signal, 0u, __ATOMIC_RELEASE);
+}
 
 /*
  * First C code executed by a newly cloned thread or vfork child on its own
@@ -1008,6 +1046,47 @@ static uint64_t *rt_setup_dispatch_ro_alias(uint64_t *ro_addr, uint64_t *rw_addr
     return NULL;
   }
   return rw_addr;
+}
+
+/* A forked child makes the runtime state it inherited its own, before the keeper
+ * knows it: the keeper may set debug_active for a followed child at once. */
+static __attribute__((noinline))
+void rt_fork_child_begin(struct ayana_thread_slot *slot) {
+  struct ayana_thread *t = &slot->thread;
+  ayana_stacks_post_fork(&ayana_g_stack_pool, slot);
+  ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
+  slot->keeper_rfd = -1;
+  ayana_rfd_pool_post_fork(&g_rfd_pool, -1);
+  t->keeper_conn = NULL;
+  t->pid_real = (uint32_t)t->ops->gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
+  t->pid_virt = t->pid_real;
+  t->tid_real = (uint32_t)t->ops->gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
+  t->tid_virt = t->tid_real;
+  t->is_vfork_child = 0u;
+  ayana_min_post_fork(t, t->tid_real);
+  ayana_patch_table_post_fork(&g_patch_table);
+  ayana_alloc_pool_post_fork(&g_alloc_pool);
+  ayana_patch_spin_post_fork(&g_patch_page_lock);
+  ayana_patch_spin_post_fork(&g_cache_io_lock);
+  if (t->dispatch_table) {
+    uint64_t ps = t->page_size ? (uint64_t)t->page_size : 4096ULL;
+    uint64_t *child_rw = rt_setup_dispatch_ro_alias(
+        t->dispatch_table, (uint64_t *)(uintptr_t)AYANA_DISPATCH_RW_ADDR_64,
+        ps, t->dispatch_table);
+    ayana_min_set_disp_rw(t, child_rw);
+  }
+  slot->sig.deferred_head = 0u;
+  slot->sig.deferred_tail = 0u;
+  slot->sig.deferred_count = 0u;
+  slot->sig.has_saved_mask = 0u;
+  __atomic_store_n(&t->header->pending_exit_work, 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->header->stop_state, 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->header->parked_threads, 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->header->pageout_req, 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->header->pageout_ack, 0ULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&t->header->debug_active, 0ULL, __ATOMIC_RELEASE);
+  /* Whoever waits for this child to attach to it may be next. */
+  (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
 }
 
 static __attribute__((noinline))
@@ -1101,40 +1180,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
   } else if (r > 0) {
     ayana_min_record_child(t, (uint32_t)r);
   } else if (r == 0) {
-    ayana_stacks_post_fork(&ayana_g_stack_pool, slot);
-    ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
-    slot->keeper_rfd = -1;
-    ayana_rfd_pool_post_fork(&g_rfd_pool, -1);
-    t->keeper_conn = NULL;
-    t->pid_real = (uint32_t)t->ops->gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
-    t->pid_virt = t->pid_real;
-    t->tid_real = (uint32_t)t->ops->gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
-    t->tid_virt = t->tid_real;
-    ayana_min_post_fork(t, t->tid_real);
-    ayana_patch_table_post_fork(&g_patch_table);
-    ayana_alloc_pool_post_fork(&g_alloc_pool);
-    ayana_patch_spin_post_fork(&g_patch_page_lock);
-    ayana_patch_spin_post_fork(&g_cache_io_lock);
-    if (t->dispatch_table) {
-      uint64_t ps = t->page_size ? (uint64_t)t->page_size : 4096ULL;
-      uint64_t *child_rw = rt_setup_dispatch_ro_alias(
-          t->dispatch_table, (uint64_t *)(uintptr_t)AYANA_DISPATCH_RW_ADDR_64,
-          ps, t->dispatch_table);
-      ayana_min_set_disp_rw(t, child_rw);
-    }
-    /* Before registration: the keeper may set debug_active for a followed child. */
-    slot->sig.deferred_head = 0u;
-    slot->sig.deferred_tail = 0u;
-    slot->sig.deferred_count = 0u;
-    slot->sig.has_saved_mask = 0u;
-    __atomic_store_n(&t->header->pending_exit_work, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->header->stop_state, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->header->parked_threads, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->header->pageout_req, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->header->pageout_ack, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->header->debug_active, 0ULL, __ATOMIC_RELEASE);
-    /* Also before: whoever waits for this child to attach to it may be next. */
-    (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
+    rt_fork_child_begin(slot);
     if (g_init_keeper_sock_len > 0u) {
       int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
       if (krc < 0) rt_die("keeper fork registration failed");
@@ -1229,6 +1275,8 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
   if (!slot) return -38L;
   struct ayana_thread *t = &slot->thread;
 
+  struct ayana_cold_capture *cap =
+      rt_capture_enter(slot, AYANA_COLD_FROM_STUB, (uint64_t)(uintptr_t)args6, nr);
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = orig_user_sp;
   slot->stub_arg0 = (uint64_t)args6[0];
@@ -1282,6 +1330,8 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     }
   }
 
+  rt_capture_performing(cap);
+  if (g_cold_src.enabled != 0u) ayana_min_cold_note(t, nr, args);
   long ret = 0;
   int ran = 1;
   if (target == t->header->prog_seccomp_entry) {
@@ -1331,6 +1381,7 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
       ret = ayana_engine_syscall(t, nr, args, (unsigned long)stub_ret_pc);
     }
   }
+  rt_capture_done(cap, ret);
 
   if (t->header &&
       (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
@@ -1349,6 +1400,7 @@ void rt_finish_trap(struct ayana_thread_slot *slot, ucontext_t *uc, long nr, lon
   if (ret == -(long)AYANA_E_RESTART) {
     uc->uc_mcontext.regs[0] = (uint64_t)arg0;
     uc->uc_mcontext.pc = (uint64_t)site;
+    rt_capture_done(ayana_cold_capture_of(slot), arg0);
   }
   if (t->header &&
       (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
@@ -1396,6 +1448,8 @@ void rt_stub_exit(struct ayana_thread_slot *slot, ucontext_t *uc) {
   uint64_t tail = (uint64_t)uc->uc_mcontext.regs[30]; /* ldp, ldr, add, b <site + 4> */
   uint32_t b = 0u;
   uint64_t saved[3]; /* x16, x17, x30 */
+  rt_capture_done(rt_capture_enter(slot, AYANA_COLD_FROM_TRAP, (uint64_t)(uintptr_t)uc, nr),
+                  (long)uc->uc_mcontext.regs[0]);
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   if (ayana_uaccess_copy_from_user(&b, (const void *)(uintptr_t)(tail + 12ULL), sizeof(b)) != 0 ||
       (b >> 26) != 0x05u ||
@@ -1444,6 +1498,8 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     rt_die_signal(AYANA_SIGSYS);
   }
 
+  struct ayana_cold_capture *cap =
+      rt_capture_enter(slot, AYANA_COLD_FROM_TRAP, (uint64_t)(uintptr_t)uc, nr);
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = (uint64_t)uc->uc_mcontext.sp;
   __atomic_store_n(&t->trap_regs, (uint64_t)(uintptr_t)&uc->uc_mcontext.regs[0], __ATOMIC_RELEASE);
@@ -1459,6 +1515,8 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
                  ? disp_tbl[nr]
                  : t->header->gate_entry;
   }
+  rt_capture_performing(cap);
+  if (g_cold_src.enabled != 0u) ayana_min_cold_note(t, nr, args);
   long ret = 0;
   int ran_syscall = 1;
 
@@ -1516,6 +1574,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
 
   if (ran_syscall) {
     if (nr == NR_EXIT_GROUP) {
+      ayana_min_cold_note_root_end(t);
       ayana_min_exit_robust_list(t);
       rt_log_patch_stats_if_enabled();
     }
@@ -1559,6 +1618,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
       rt_try_learn_and_patch_site(slot, nr, (uint64_t)site);
     }
   }
+  rt_capture_done(cap, ret);
 
   rt_finish_trap(slot, uc, nr, ret, args[0], site);
 }
@@ -1611,7 +1671,12 @@ static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayan
   ayana_memset(&g_init_fcfg, 0, sizeof(g_init_fcfg));
   g_init_fcfg.gate64_lo = (uint64_t)(uintptr_t)ayana_gate_start;
   g_init_fcfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
-  g_init_fcfg.platform_blocked64 = &g_platform_blocked;
+  g_trap_mask = g_platform_blocked;
+  if (g_cold_src.enabled != 0u) {
+    static const uint32_t extra[] = AYANA_COLD_RAW_TRAPS;
+    for (uint32_t i = 0u; i < sizeof(extra) / sizeof(extra[0]); i++) ayana_mask_set(&g_trap_mask, extra[i]);
+  }
+  g_init_fcfg.platform_blocked64 = &g_trap_mask;
 
   int flen = ayana_filter_build(&g_init_fcfg, g_filter_buf, 4096u);
   if (flen <= 0) rt_die("BPF filter build failed");
@@ -1679,6 +1744,242 @@ long rt_open_initial_elf(int from_token, uint64_t reserved_floor,
   return fd;
 }
 
+/* Snapshots are switched per container by a file only the keeper writes. */
+static uint32_t rt_snapshots_enabled(int32_t root_fd) {
+  if (root_fd < 0) return 0u;
+  long fd = ayana_gate(NR_OPENAT, root_fd,
+                       (long)(uintptr_t)".ayana/snapshots/" AYANA_COLD_ENABLED_NAME,
+                       O_PATH_VAL | O_NOFOLLOW_VAL | O_CLOEXEC_VAL, 0, 0, 0);
+  if (fd < 0) return 0u;
+  ayana_gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+  return 1u;
+}
+
+/* Return addresses signed with this exec's random keys would kill the process
+ * after a restore, so in a container with snapshots the keys are switched off
+ * before the program starts and the CPU shows none (section 9). Returns 1 only
+ * when the kernel confirms it. */
+static uint32_t rt_pointer_auth_off(uint64_t *auxv) {
+  int has_pac = 0;
+  for (uint64_t *a = auxv; a[0] != AT_NULL_TAG; a += 2) {
+    if (a[0] != 16ULL /* AT_HWCAP */) continue;
+    has_pac = (a[1] & (3ULL << 30)) != 0ULL; /* PACA, PACG */
+    a[1] &= ~(3ULL << 30);
+  }
+  if (!has_pac) return 1u;
+  if (ayana_gate(NR_PRCTL, 60L /* PR_PAC_SET_ENABLED_KEYS */, 0xfL, 0, 0, 0, 0) != 0L) return 0u;
+  return ayana_gate(NR_PRCTL, 61L /* PR_PAC_GET_ENABLED_KEYS */, 0, 0, 0, 0, 0) == 0L ? 1u : 0u;
+}
+
+/* -------------------------------------------------------------------------
+ * Cold restore (execution-model section 9): `--restore <gen|latest>`.
+ * ------------------------------------------------------------------------- */
+static struct ayana_cold_env g_cold_env;
+static uint64_t g_cold_start_mask;
+static char   **g_cold_argv;  /* the same command without --restore, */
+static char   **g_cold_envp;  /* copied into the window */
+static char    *g_cold_cwd;
+
+static long rt_cold_fork(struct ayana_cold_env *e, uint64_t exit_signal) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  long r = ayana_gate(NR_CLONE, (long)exit_signal, 0, 0, 0, 0, 0);
+  if (r > 0) {
+    ayana_min_record_child(&slot->thread, (uint32_t)r);
+  } else if (r == 0) {
+    rt_fork_child_begin(slot);
+  }
+  return r;
+}
+
+static long rt_cold_enlist(struct ayana_cold_env *e, const struct ayana_cold_proc *p) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  struct ayana_keeper_syscalls knrs = { NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE };
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  if (slot->keeper.fd < 0) {
+    long c = rt_connect_and_register_keeper(slot, 0u, 0ULL);
+    if (c < 0) return c;
+  }
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_PROC_RESTORE;
+  req.pid_real = slot->thread.pid_real;
+  req.tid_real = slot->thread.tid_real;
+  req.pid_virt = p->vpid;
+  req.arg0 = p->ppid_virt;
+  req.arg1 = (uint64_t)p->row_pgid | ((uint64_t)p->row_sid << 32);
+  req.arg2 = (uint64_t)p->row_uid | ((uint64_t)p->row_gid << 32);
+  return ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+}
+
+static long rt_cold_apply(struct ayana_cold_env *e, const struct ayana_cold_proc *p,
+                          const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,
+                          const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,
+                          const char *chr, uint32_t chr_len) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  return ayana_min_cold_apply(&slot->thread, p, cr, sg, th, exe, exe_len, chr, chr_len);
+}
+
+static long rt_cold_attach_state(struct ayana_cold_env *e) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  int fd = (int)(e->reserved_floor + AYANA_RFD_STATE);
+  if (ayana_gate(NR_FCNTL, fd, 1 /* F_GETFD */, 0, 0, 0, 0) < 0) return 0; /* started without one */
+  return ayana_min_attach_shstate(&slot->thread, fd, e->page_size);
+}
+
+static void rt_cold_sync_code(uint64_t addr, uint64_t len) {
+  ayana_dcache_clean_pou((const void *)(uintptr_t)addr, len);
+  ayana_icache_inv_pou((const void *)(uintptr_t)addr, len);
+}
+
+/* The last step: the frame lies above the stack we run on, then everything
+ * that served the restore is given back. */
+static void rt_cold_go(struct ayana_cold_env *e, const uint64_t *gpr, const uint8_t *fp,
+                       uint64_t tls, uint64_t sig_mask) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  uint64_t at = (slot->rt_stack_top - AYANA_AARCH64_PROG_FRAME_SIZE) & ~15ULL;
+  ayana_sig_frame_from_regs((void *)(uintptr_t)at, gpr, fp, slot->alt_stack_base,
+                            slot->alt_stack_size, sig_mask);
+  /* It is still the state of that snapshot until it changes something. */
+  slot->thread.header->cold_word =
+      ((uint64_t)e->gen << 32) | (uint64_t)e->plan.procs[e->self].p->vpid;
+  uint64_t base = (uint64_t)(uintptr_t)e->scratch, len = e->scratch_len;
+  long r = ayana_gate(NR_MMAP, (long)base, (long)len, PROT_READ_V | PROT_WRITE_V,
+                      MAP_PRIVATE_V | MAP_ANONYMOUS_V | MAP_FIXED_V | 0x4000L /* NORESERVE */, -1, 0);
+  if (r != (long)base) rt_die("cold restore: window not restored");
+  __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+  ayana_cold_enter(at, tls);
+}
+
+static const struct ayana_cold_hooks g_cold_hooks = {
+    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_go,
+};
+
+/* Copy what a plain start needs, because its original goes with the old stack. */
+static __attribute__((noinline))
+int rt_cold_keep_command(struct ayana_cold_env *e, int argc, char **argv, char **envp) {
+  uint64_t bytes = 0ULL, n = 0ULL;
+  for (int i = 0; i < argc; i++, n++) bytes += ayana_strlen(argv[i]) + 1u;
+  uint64_t envn = 0ULL;
+  for (; envp[envn]; envn++) bytes += ayana_strlen(envp[envn]) + 1u;
+  uint64_t need = bytes + (n + envn + 2ULL) * sizeof(char *) + 4096ULL + 64ULL;
+  uint64_t at = (e->scratch_used + 63ULL) & ~63ULL;
+  if (at > e->scratch_len || need > e->scratch_len - at) return -1;
+  e->scratch_used = at + need;
+  g_cold_argv = (char **)(void *)(e->scratch + at);
+  g_cold_envp = g_cold_argv + n + 1ULL;
+  char *p = (char *)(g_cold_envp + envn + 1ULL);
+  uint64_t k = 0ULL;
+  int options = 1;
+  for (int i = 0; i < argc; i++) {
+    if (options && i > 0 && ayana_strcmp(argv[i], "--") == 0) options = 0;
+    if (options && i > 0 && (ayana_strcmp(argv[i], "--restore") == 0 ||
+                             ayana_strcmp(argv[i], "--restore-root") == 0)) {
+      i++;
+      continue;
+    }
+    size_t l = ayana_strlen(argv[i]) + 1u;
+    ayana_memcpy(p, argv[i], l);
+    g_cold_argv[k++] = p;
+    p += l;
+  }
+  g_cold_argv[k] = NULL;
+  for (k = 0ULL; k < envn; k++) {
+    size_t l = ayana_strlen(envp[k]) + 1u;
+    ayana_memcpy(p, envp[k], l);
+    g_cold_envp[k] = p;
+    p += l;
+  }
+  g_cold_envp[k] = NULL;
+  g_cold_cwd = p;
+  if (ayana_gate(NR_GETCWD, (long)(uintptr_t)p, 4096, 0, 0, 0, 0) <= 0) p[0] = '\0';
+  return 0;
+}
+
+/* Runs on the runtime stack of the first process. When the tree cannot be
+ * rebuilt after all, the ordinary command is started in its place. */
+static __attribute__((noreturn)) void rt_cold_main(void *arg) {
+  struct ayana_cold_env *e = (struct ayana_cold_env *)arg;
+  uint32_t pg = (uint32_t)ayana_gate(155 /* getpgid */, 0, 0, 0, 0, 0, 0);
+  (void)ayana_cold_run(e);
+  if (e->tty_fd >= 0) ayana_gate(29 /* ioctl */, e->tty_fd, 0x5410, (long)(uintptr_t)&pg, 0, 0, 0);
+  ayana_cold_report(e, e->sys_err == -17L /* EEXIST, only from the keeper */ ? AYANA_COLD_REF_BUSY
+                                                                              : AYANA_COLD_REF_SYSTEM);
+  struct ayana_ksigaction dfl;
+  ayana_memset(&dfl, 0, sizeof(dfl));
+  for (int s = 1; s <= 64; s++) ayana_gate(NR_RT_SIGACTION, s, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
+  if (e->old_umask != ~0u) ayana_gate(166 /* umask */, (long)e->old_umask, 0, 0, 0, 0, 0);
+  if (g_cold_cwd[0] == '/') ayana_gate(NR_CHDIR, (long)(uintptr_t)g_cold_cwd, 0, 0, 0, 0, 0);
+  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&g_cold_start_mask, 0, 8, 0, 0);
+  ayana_gate(221 /* execve */, (long)(uintptr_t)g_init_self_path, (long)(uintptr_t)g_cold_argv,
+             (long)(uintptr_t)g_cold_envp, 0, 0, 0);
+  rt_die("cold restore failed and the command could not be started");
+  for (;;) ayana_gate(NR_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+}
+
+/* The runtime's own code, from its program headers: the segments around it may
+ * be separated by pages that are not mapped. */
+static __attribute__((noinline)) void rt_code_range(uint64_t *lo, uint64_t *hi) {
+  const uint8_t *img = (const uint8_t *)__executable_start;
+  uint64_t phoff;
+  uint16_t phnum;
+  ayana_memcpy(&phoff, img + 32, sizeof(phoff));
+  ayana_memcpy(&phnum, img + 56, sizeof(phnum));
+  *lo = 0ULL;
+  *hi = 0ULL;
+  for (uint32_t i = 0u; i < phnum; i++) {
+    const uint8_t *ph = img + phoff + (uint64_t)i * 56ULL;
+    uint32_t type, flags;
+    uint64_t va, sz;
+    ayana_memcpy(&type, ph, 4u);
+    ayana_memcpy(&flags, ph + 4, 4u);
+    ayana_memcpy(&va, ph + 16, 8u);
+    ayana_memcpy(&sz, ph + 32, 8u);
+    if (type != 1u /* PT_LOAD */ || (flags & 1u /* PF_X */) == 0u) continue;
+    *lo = va;
+    *hi = va + sz;
+    return;
+  }
+}
+
+/* Returns 1 if this start becomes a restore, 0 for an ordinary start. */
+static __attribute__((noinline))
+int rt_cold_prepare(const char *sel, uint32_t root_vpid, int32_t root_fd, uint64_t reserved_floor,
+                    uint64_t page_size, int argc, char **argv, char **envp) {
+  struct ayana_cold_env *e = &g_cold_env;
+  ayana_memset(e, 0, sizeof(*e));
+  e->gate = ayana_gate;
+  e->hooks = &g_cold_hooks;
+  e->mt = &g_init_mt;
+  e->root_fd = root_fd;
+  e->page_size = (uint32_t)page_size;
+  e->reserved_floor = reserved_floor;
+  e->enabled = g_cold_src.enabled;
+  e->keys_off = g_cold_src.keys_off;
+  rt_code_range(&e->text_start, &e->text_end);
+  e->image_end = ayana_align_up((uint64_t)(uintptr_t)_end, page_size);
+  e->root_vpid = root_vpid;
+  e->scratch = (uint8_t *)(uintptr_t)(AYANA_WINDOW_END_64 - AYANA_COLD_SCRATCH_SIZE);
+  e->scratch_len = AYANA_COLD_SCRATCH_SIZE;
+  e->snap_fd = -1;
+  e->old_umask = ~0u;
+  uint32_t ref = AYANA_COLD_REF_NONE;
+  if (ayana_strcmp(sel, "latest") != 0) {
+    uint64_t v = 0ULL;
+    const char *c = sel;
+    while (*c >= '0' && *c <= '9' && v <= 0xffffffffULL) v = v * 10ULL + (uint64_t)(*c++ - '0');
+    if (c == sel || *c != '\0' || v == 0ULL || v > 0xffffffffULL) rt_die("--restore: latest or a generation");
+    e->want_gen = (uint32_t)v;
+  }
+  ref = ayana_cold_open(e);
+  if (ref == AYANA_COLD_REF_NONE && rt_cold_keep_command(e, argc, argv, envp) != 0) ref = AYANA_COLD_REF_LIMITS;
+  ayana_cold_report(e, ref);
+  if (ref == AYANA_COLD_REF_NONE) return 1;
+  if (e->snap_fd >= 0) ayana_gate(NR_CLOSE, e->snap_fd, 0, 0, 0, 0, 0);
+  ayana_gate(NR_MADVISE, (long)(uintptr_t)e->scratch, (long)e->scratch_len, MADV_DONTNEED_VAL, 0, 0, 0);
+  return 0;
+}
+
 __attribute__((used))
 void ayana_rt_main(uint64_t *orig_sp) {
   int argc = (int)orig_sp[0];
@@ -1734,6 +2035,9 @@ void ayana_rt_main(uint64_t *orig_sp) {
   int32_t root_fd = -1;
   int as_pid1 = 0;
   uint32_t init_virt_uid = 0u;
+  const char *restore_sel = NULL;
+  uint32_t restore_root = 0u;
+  int restoring = 0;
   int argi = 0;
 
   if (from_token) {
@@ -1788,6 +2092,13 @@ void ayana_rt_main(uint64_t *orig_sp) {
           if (ks[0] == '@') g_init_keeper_sock[0] = '\0';
           keeper_len = (uint32_t)kl;
         }
+        argi += 2;
+      } else if (ayana_strcmp(argv[argi], "--restore") == 0 && argi + 1 < argc) {
+        restore_sel = argv[argi + 1];
+        argi += 2;
+      } else if (ayana_strcmp(argv[argi], "--restore-root") == 0 && argi + 1 < argc) {
+        const char *rs = argv[argi + 1];
+        while (*rs >= '0' && *rs <= '9' && restore_root < 100000000u) restore_root = restore_root * 10u + (uint32_t)(*rs++ - '0');
         argi += 2;
       } else if (ayana_strcmp(argv[argi], "--") == 0) {
         argi++;
@@ -1849,6 +2160,16 @@ void ayana_rt_main(uint64_t *orig_sp) {
   }
   ayana_mount_init(&g_init_mt, g_init_root_real, g_init_root_kreal, root_fd);
 
+  g_cold_src.enabled = from_token ? ((g_init_tok.flags & AYANA_TOK_F_SNAPSHOTS) != 0u ? 1u : 0u)
+                                  : rt_snapshots_enabled(root_fd);
+  if (g_cold_src.enabled != 0u) {
+    g_cold_src.keys_off = rt_pointer_auth_off(auxv);
+  }
+  if (restore_sel && root_fd >= 0 && keeper_len > 0u) {
+    if (restore_root == 0u && as_pid1) restore_root = 1u;
+    restoring = rt_cold_prepare(restore_sel, restore_root, root_fd, reserved_floor, page_size, argc, argv, envp);
+  }
+
   struct ayana_header_page *hdr = (struct ayana_header_page *)(uintptr_t)AYANA_HEADER_ADDR_64;
   struct ayana_proc_public *pub = (struct ayana_proc_public *)(uintptr_t)AYANA_PUBLIC_STATE_ADDR_64;
   uint64_t *own_tbl = (uint64_t *)(uintptr_t)AYANA_DISPATCH_ADDR_64;
@@ -1896,16 +2217,18 @@ void ayana_rt_main(uint64_t *orig_sp) {
   }
 
   int32_t interp_fd = -1;
-  long elf_fd = rt_open_initial_elf(from_token, reserved_floor, argv[argi], &interp_fd);
-  if (elf_fd < 0) rt_die("cannot open target ELF");
-
-  ayana_memset(&g_init_elf_info, 0, sizeof(g_init_elf_info));
   uint64_t full_win_size = ayana_align_up(win_hi - AYANA_WINDOW_BASE_64, page_size);
-  long lr = ayana_elf_load_fd((int)elf_fd, page_size,
-                              AYANA_WINDOW_BASE_64, full_win_size,
-                              ayana_gate, &g_elf_nrs, &g_init_elf_info);
-  ayana_gate(NR_CLOSE, elf_fd, 0, 0, 0, 0, 0);
-  if (lr != 0) rt_die("ELF load failed");
+  long lr = 0;
+  ayana_memset(&g_init_elf_info, 0, sizeof(g_init_elf_info));
+  if (!restoring) {
+    long elf_fd = rt_open_initial_elf(from_token, reserved_floor, argv[argi], &interp_fd);
+    if (elf_fd < 0) rt_die("cannot open target ELF");
+    lr = ayana_elf_load_fd((int)elf_fd, page_size,
+                           AYANA_WINDOW_BASE_64, full_win_size,
+                           ayana_gate, &g_elf_nrs, &g_init_elf_info);
+    ayana_gate(NR_CLOSE, elf_fd, 0, 0, 0, 0, 0);
+    if (lr != 0) rt_die("ELF load failed");
+  }
 
   uint64_t at_base = 0u;
   uint64_t jump_entry = g_init_elf_info.entry;
@@ -1950,7 +2273,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   t->pid_real = (uint32_t)ayana_gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
   t->pid_virt = (from_token && g_init_tok.pid_virt != 0u)
                     ? g_init_tok.pid_virt
-                    : (as_pid1 ? 1u : t->pid_real);
+                    : (restoring ? restore_root : (as_pid1 ? 1u : t->pid_real));
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
   t->tid_virt = (t->pid_virt == 1u) ? 1u : t->tid_real;
   (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
@@ -2020,11 +2343,22 @@ void ayana_rt_main(uint64_t *orig_sp) {
 
   ayana_engine_init(t, -1);
   ayana_min_engine_setup(t, &g_init_scfg);
+  rt_code_range(&g_cold_src.text_start, &g_cold_src.text_end);
+  g_cold_src.image_end = ayana_align_up((uint64_t)(uintptr_t)_end, page_size);
+  g_cold_src.gate_svc = (uint64_t)(uintptr_t)ayana_gate_svc;
+  g_cold_src.wait_svc = (uint64_t)(uintptr_t)ayana_wait_gate_svc;
+  g_cold_src.stack_pool = (uint64_t)(uintptr_t)&ayana_g_stack_pool;
+  g_cold_src.slot_size = sizeof(struct ayana_thread_slot);
+  if (from_token) {
+    hdr->cold_word = g_init_tok.cold_word;
+    hdr->cold_block = g_init_tok.cold_block;
+  }
+  ayana_min_cold_publish(t, &g_cold_src);
   g_init_keeper_sock_len = keeper_len;
   if (shstate_fd >= 0) {
     ayana_min_attach_shstate(t, shstate_fd, page_size);
   }
-  if (keeper_len > 0u) {
+  if (keeper_len > 0u && !restoring) { /* a restored process enlists as itself */
     int krc = rt_connect_and_register_keeper(slot0, from_token ? AYANA_KOP_PROC_EXEC : AYANA_KOP_PROC_FORK, 0ULL);
     if (krc < 0) rt_die("keeper initial registration failed");
     if (from_token) ayana_min_sync_vfd_cond(t);
@@ -2041,7 +2375,14 @@ void ayana_rt_main(uint64_t *orig_sp) {
   ayana_gate(NR_MPROTECT, (long)(uintptr_t)bell_tbl, (long)page_size, PROT_READ_V, 0, 0, 0);
 
   int need_filter = !(from_token && (g_init_tok.flags & AYANA_TOK_F_FILTER_INSTALLED) != 0u);
+  if (restoring) {
+    ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, 0, (long)(uintptr_t)&g_cold_start_mask, 8, 0, 0);
+  }
   rt_install_signals_and_seccomp(slot0, need_filter);
+  if (restoring) {
+    g_cold_env.ctx = slot0;
+    ayana_cold_switch_stack((slot0->rt_stack_top - 0x2000ULL) & ~15ULL, rt_cold_main, &g_cold_env);
+  }
 
   uint64_t vec_bytes = 65536u;
   void *stack_slot = (void *)(uintptr_t)(((uint64_t)(uintptr_t)orig_sp - 16384u - vec_bytes) & ~15ULL);

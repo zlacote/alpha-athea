@@ -67,6 +67,22 @@ struct ayana_min_setup_cfg {
   int (*patch_restore_range)(uint64_t addr, uint64_t len);
 };
 
+struct ayana_cold_src;
+struct ayana_cold_proc;
+struct ayana_cold_cred;
+struct ayana_cold_sig;
+struct ayana_cold_thread;
+
+/* Cold snapshots (execution-model section 9). */
+#define AYANA_COLD_RAW_TRAPS { 0u, 92u, 103u, 107u, 283u } /* seen only when snapshots are on */
+void ayana_min_cold_publish(struct ayana_thread *t, struct ayana_cold_src *src);
+void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]);
+void ayana_min_cold_note_root_end(struct ayana_thread *t);
+long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *p,
+                          const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,
+                          const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,
+                          const char *chroot_prefix, uint32_t chroot_len);
+
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
 void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);

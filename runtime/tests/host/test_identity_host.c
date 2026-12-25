@@ -415,6 +415,8 @@ int main(void) {
   scfg.init_nofile_cur = 1024u;
   scfg.root_real = scfg.root_kreal = g_base;
   scfg.root_fd = -1;
+  scfg.real_uid = (uint32_t)getuid();
+  scfg.real_gid = (uint32_t)getgid();
   ayana_min_engine_setup(&g_t, &scfg);
 
   test_token_groups();

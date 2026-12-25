@@ -575,3 +575,23 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
   write_u64_at(kernel_uc, AYANA_AARCH64_UC_SIGMASK_OFF, new_virt_mask & ~AYANA_SIG_PROTECTED_MASK);
   return 1;
 }
+
+void ayana_sig_frame_from_regs(void *frame, const uint64_t gpr[34], const uint8_t fp[528],
+                               uint64_t alt_sp, uint64_t alt_size, uint64_t virt_mask) {
+  ayana_memset(frame, 0, AYANA_AARCH64_RT_SIGFRAME_SIZE);
+  uint8_t *uc = (uint8_t *)frame + 128u;
+  struct ayana_stack_t ss;
+  ss.ss_sp = alt_sp;
+  ss.ss_flags = 0;
+  ss.pad = 0;
+  ss.ss_size = alt_size;
+  uint64_t mask = virt_mask & ~(AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK);
+  ayana_memcpy(uc + AYANA_AARCH64_UC_STACK_OFF, &ss, sizeof(ss));
+  ayana_memcpy(uc + AYANA_AARCH64_UC_SIGMASK_OFF, &mask, sizeof(mask));
+  ayana_memcpy(uc + AYANA_AARCH64_UC_REGS_OFF, gpr, 34u * 8u);
+  uint32_t head[2] = { 0x46508001u /* FPSIMD_MAGIC */, 528u };
+  uint8_t *rec = uc + AYANA_AARCH64_UC_RESERVED_OFF;
+  ayana_memcpy(rec, head, sizeof(head));
+  ayana_memcpy(rec + 8, fp + 512, 8u); /* the frame has fpsr and fpcr first */
+  ayana_memcpy(rec + 16, fp, 512u);
+}

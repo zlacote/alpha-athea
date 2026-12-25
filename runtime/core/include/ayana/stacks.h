@@ -71,7 +71,7 @@ _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
 _Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9144u, "slot keeper_rfd offset");
 _Static_assert(sizeof(struct ayana_thread_slot) == 9152u + sizeof(struct ayana_vfork_ident), "slot exact size");
-_Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");
+_Static_assert(sizeof(struct ayana_thread_slot) <= 0x3000u, "slot leaves room for the capture record (cold.h)");
 #endif
 
 struct ayana_stack_pool {
