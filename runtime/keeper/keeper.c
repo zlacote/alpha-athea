@@ -3451,11 +3451,13 @@ static void vptrace_notify_tracers(struct keeper_ctx *k) {
     if (!vp && (uint32_t)has_match >= w->had_match) continue;
     w->in_use = 0;
     /* The word is armed for as long as the thread is in that wait; afterwards
-     * a signal would only disturb the program. */
+     * a signal would only disturb the program. Where the word cannot be read
+     * (Yama lets only a declared tracer do it), a needless signal is still
+     * better than a thread that sleeps for ever. */
     uint32_t word = AYANA_WAIT_IDLE;
     struct iovec lv = { &word, sizeof(word) };
     struct iovec rv = { (void *)(uintptr_t)w->word, sizeof(word) };
-    if (process_vm_readv((pid_t)w->pid_real, &lv, 1, &rv, 1, 0) == (ssize_t)sizeof(word) &&
+    if (process_vm_readv((pid_t)w->pid_real, &lv, 1, &rv, 1, 0) != (ssize_t)sizeof(word) ||
         word == AYANA_WAIT_ARMED) {
       keeper_queue_signal(w->pid_real, w->tid_real, SIGSYS, 0u, 0u);
     }
