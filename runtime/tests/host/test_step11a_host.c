@@ -368,11 +368,12 @@ static void run_step11a_suite(void) {
   long r_att   = reg_ok ? ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 200, 0, 0, 0, 0}, 0) : -1;
   long r_dup   = reg_ok ? ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 200, 0, 0, 0, 0}, 0) : 0;
 
-  char st_tr[1024];
-  long rs_tr = reg_ok ? vfd_read_path(&t_tracer, "/proc/200/status", st_tr, sizeof(st_tr)) : -1;
   int wstatus = 0;
   long w_rc = reg_ok ? ayana_engine_syscall(&t_tracer, 260, (long[6]){200, (long)(uintptr_t)&wstatus, 0, 0, 0, 0}, 0) : -1;
   long w_nh = reg_ok ? ayana_engine_syscall(&t_tracer, 260, (long[6]){200, (long)(uintptr_t)&wstatus, 1, 0, 0, 0}, 0) : -1;
+  /* Attaching does not wait for the stop, wait4 does. */
+  char st_tr[1024];
+  long rs_tr = reg_ok ? vfd_read_path(&t_tracer, "/proc/200/status", st_tr, sizeof(st_tr)) : -1;
 
   /* S11a-2 */
   uint64_t peek1 = 0ULL, peek2 = 0ULL, peek_win = 0ULL;
@@ -471,6 +472,23 @@ static void run_step11a_suite(void) {
         w_sc == 201 && WIFSTOPPED(ws_sc) && WSTOPSIG(ws_sc) == SIGTRAP &&
         ((ws_sc >> 16) & 0xff) == 7 && parked_sc &&
         r_evmsg == 0 && ev_msg == 0x5678ULL && r_cont2 == 0 && sta.rc == 0 && r_det2 == 0);
+
+  /* A new child may not have introduced itself yet, so attaching waits for it, but not for
+   * ever: this one never will. The keeper is a child here too, and must not wait for itself. */
+  {
+    pid_t mute = spawn_sleeper_ptraceable();
+    struct timespec b0, b1;
+    clock_gettime(CLOCK_MONOTONIC, &b0);
+    long r_mute = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, (long)mute, 0, 0, 0, 0}, 0);
+    clock_gettime(CLOCK_MONOTONIC, &b1);
+    double waited = (double)(b1.tv_sec - b0.tv_sec) + (double)(b1.tv_nsec - b0.tv_nsec) / 1e9;
+    long r_kp = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, (long)kp, 0, 0, 0, 0}, 0);
+    check("attaching to a child that never registers ends with ESRCH after a while",
+          r_mute == -ESRCH && waited > 1.0);
+    check("the keeper is nobody's program", r_kp == -ESRCH);
+    kill(mute, SIGKILL);
+    (void)waitpid_bounded(mute, NULL, 3000);
+  }
 
   /* S11a-6: Detached grandchild (NOT a kernel child of harness) waitid(WSTOPPED),
    * waitid(WNOHANG|WSTOPPED) -> 0 + si_pid==0 (never -ECHILD), blocking waitid on

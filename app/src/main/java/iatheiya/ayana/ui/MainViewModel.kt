@@ -93,10 +93,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val workspace = Workspace(
         storage = storage,
         scope = viewModelScope,
-        engines = EngineFactory { shellPath -> createEngine(shellPath, null) },
+        engines = EngineFactory { shellPath -> AyanaShellEngine(containerRuntime, shellPath) },
         defaultSessionName = { number -> application.getString(R.string.default_session_name, number) },
         virtualHome = CONTAINER_HOME,
-        sessionEngines = { shellPath, initialDir -> createEngine(shellPath, initialDir) },
+        sessionEngines = { id, shellPath, initialDir, goOn ->
+            AyanaShellEngine(containerRuntime, shellPath, initialDir, tab = id, goOn = goOn)
+        },
+        snapshots = containerRuntime,
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -166,6 +169,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setInForeground(value: Boolean) {
         inForeground = value
+        if (!value) workspace.leftScreen()
     }
 
     /** Notes when commands start and, when one that ran long enough ends, gives the signal. */
@@ -266,9 +270,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setGreetingAnimated(value: Boolean) = workspace.updateSettings { it.copy(greetingAnimated = value) }
-
-    private fun createEngine(shellPath: String, initialDir: String?): TerminalEngine =
-        AyanaShellEngine(runtime = containerRuntime, requestedShellPath = shellPath, initialDir = initialDir)
 
     // ----------------------------------------------------------------- sessions
 
@@ -423,17 +424,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Raw bytes to the shell. Ctrl+L clears the screen while no command runs. While nothing runs
-     * the shell reads a plain line, without a line editor: an escape sequence (Esc, Alt, the arrow
-     * and function keys) or a control key it does not handle would wait unseen in that line and
-     * be glued to the front of the next command. Those are not sent then; Tab takes the suggestion.
+     * Raw bytes to the shell. The shell, and a program that asks a question, read a plain line,
+     * without a line editor: an escape sequence (Esc, Alt, the arrow and function keys) or a control
+     * key it does not handle would wait unseen in that line and be glued to the front of the next
+     * command. Those are not sent then; Tab takes the suggestion and Ctrl+L clears the screen. A
+     * program that reads every key gets them all.
      */
     fun sendDirectText(payload: String) {
-        val state = _state.value.workspace
-        val session = state.sessions.firstOrNull { it.id == state.currentSessionId }
-        val idle = session?.running != true && session?.fullScreen == null
         when {
-            !idle -> workspace.sendRaw(payload)
+            workspace.takesKeys() -> workspace.sendRaw(payload)
             payload == FORM_FEED -> workspace.clearScreen()
             payload == TAB -> acceptSuggestion()
             payload.any { it.code < 0x20 && it !in LINE_CONTROLS || it.code == 0x1b } ->
@@ -443,13 +442,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * The cursor keys. A running program gets their bytes. An idle prompt uses them to walk the
-     * sent commands (up and down) and to move the caret in the composer (left and right).
+     * The cursor keys. A program that reads every key gets their bytes. Otherwise they walk the
+     * sent commands (up and down) and move the caret in the composer (left and right).
      */
     fun pressCursorKey(key: CursorKey) {
         val state = _state.value.workspace
-        val session = state.sessions.firstOrNull { it.id == state.currentSessionId } ?: return
-        if (session.running) {
+        if (state.currentSessionId == null) return
+        if (workspace.takesKeys()) {
             sendDirectText(key.sequence)
             return
         }
@@ -496,6 +495,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val caret = _selection.value?.end ?: draft.length
         _selection.value = TextRange((caret + delta).coerceIn(0, draft.length))
     }
+
+    /** The search of the full-screen program itself, in place of the chat's. */
+    fun searchInProgram() = workspace.searchInProgram()
 
     fun onTranscriptAreaResized(rows: Int, cols: Int) = workspace.onAreaResized(rows, cols)
 
@@ -873,6 +875,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
 
     fun setOutputFontSize(sizeSp: Int) = workspace.updateSettings { it.copy(outputFontSizeSp = sizeSp) }
+
+    /** The text size of full-screen programs, apart from the chat's. */
+    fun setProgramFontSize(sizeSp: Float) = workspace.updateSettings { it.copy(programFontSizeSp = sizeSp) }
 
     fun setPreviewLines(lines: Int) = workspace.updateSettings { it.copy(previewLines = lines) }
 

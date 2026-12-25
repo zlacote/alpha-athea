@@ -1,0 +1,81 @@
+  GNU nano 7.2                  a.sh *
+hello
+#!/bin/sh
+# comment Привет
+for i in 1 2 3; do
+        echo "hello $i" | grep -v x # 你好 😀 énd
+done
+line 1 $var = 'text' # note
+line 2 $var = 'text' # note
+line 3 $var = 'text' # note
+line 4 $var = 'text' # note
+line 5 $var = 'text' # note
+line 6 $var = 'text' # note
+line 7 $var = 'text' # note
+line 8 $var = 'text' # note
+line 9 $var = 'text' # note
+line 10 $var = 'text' # note
+line 11 $var = 'text' # note
+line 12 $var = 'text' # note
+line 13 $var = 'text' # note
+line 14 $var = 'text' # note
+line 15 $var = 'text' # note
+line 16 $var = 'text' # note
+line 17 $var = 'text' # note
+line 18 $var = 'text' # note
+line 19 $var = 'text' # note
+line 20 $var = 'text' # note
+line 21 $var = 'text' # note
+line 22 $var = 'text' # note
+line 23 $var = 'text' # note
+line 24 $var = 'text' # note
+line 25 $var = 'text' # note
+line 26 $var = 'text' # note
+line 27 $var = 'text' # note
+line 28 $var = 'text' # note
+line 29 $var = 'text' # note
+line 30 $var = 'text' # note
+                [ This is the only occurrence ]
+^G Help     ^O Write Out^W Where Is ^K Cut      ^T Execute
+^X Exit     ^R Read File^\ Replace  ^U Paste    ^J Justify
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+
+ccccccccc
+c.ccccccc.cccccc
+bbb...cc......c.cc
+........cccc.cccccc.ccc.c.cccc.cc...c.c.c..c..ccc
+cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+.......cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+........cccc.c.cccccc.c.cccc
+................rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+rr..........rr..........rr..........rr..........rr
+rr..........rr..........rr..........rr..........rr
+4 0

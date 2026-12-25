@@ -33,7 +33,7 @@ internal data class DeviceSetupStatus(
 /**
  * Inspects Android permissions, battery exemption, phantom-process monitor,
  * storage/memory headroom, active container image, and host ABI/exec probes
- * for onboarding guidance, diagnostics, and `android info`.
+ * for onboarding guidance, diagnostics, and `ayana android info`.
  */
 internal object DeviceSetupChecker {
 

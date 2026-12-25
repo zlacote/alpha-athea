@@ -31,7 +31,7 @@ mkdir -p "$OUT" runtime/build/gen runtime/build/obj-arm64
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
 
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Iruntime/core/include -Iruntime/build/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc vfd mount ns_uts_time ns_user ns_pid patch snapshot cold cold_restore engine_min"
+CORE_MODS=$(tr '\n' ' ' < runtime/core/modules.list)
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $TGT $CORE_FS -c "runtime/core/runtime/${mod}.c" -o "runtime/build/obj-arm64/${mod}.o"

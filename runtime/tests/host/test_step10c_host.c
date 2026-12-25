@@ -56,6 +56,7 @@
 #include "ayana/snapshot.h"
 #include "ayana/stacks.h"
 #include "cold_save.h"
+#include "hold.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -234,12 +235,32 @@ static int child_main(const char *mode, const char *root) {
 
 /* ---- Parent ---------------------------------------------------------------- */
 
-static int read_regs(void *arg, uint32_t tid, struct keeper_cold_regs *out) {
-  (void)arg;
+static struct hold_set *g_hold;
+
+static int no_entry(void *ud, uint32_t tid) { (void)ud; (void)tid; return HOLD_L_UNKNOWN; }
+static void no_notify(void *ud, uint32_t pid, uint32_t state) { (void)ud; (void)pid; (void)state; }
+
+static int op_hold(void *ud, uint32_t rpid, uint64_t start) {
+  (void)ud;
+  return hold_add(g_hold, rpid, start, HOLD_R_SNAPSHOT);
+}
+
+static int op_held(void *ud, uint32_t rpid) {
+  int st = 0;
+  (void)ud;
+  pid_t w;
+  while ((w = waitpid((pid_t)rpid, &st, __WALL | WNOHANG)) > 0) (void)hold_event(g_hold, w, st);
+  return hold_state(g_hold, rpid);
+}
+
+static void op_unhold(void *ud, uint32_t rpid) {
+  (void)ud;
+  hold_drop(g_hold, rpid, HOLD_R_SNAPSHOT);
+}
+
+static int op_regs(void *ud, uint32_t tid, struct keeper_cold_regs *out) {
+  (void)ud;
   memset(out, 0, sizeof(*out));
-  if (ptrace(PTRACE_SEIZE, tid, NULL, NULL) != 0) return -errno;
-  int st;
-  waitpid((pid_t)tid, &st, __WALL);
   uint64_t r[34];
   struct iovec io = { r, sizeof(r) };
   int rc = 0;
@@ -252,7 +273,6 @@ static int read_regs(void *arg, uint32_t tid, struct keeper_cold_regs *out) {
   if (ptrace(PTRACE_GETREGSET, tid, (void *)1UL, &io) != 0) rc = -EIO;
   memcpy(out->gpr, r, sizeof(r));
 #endif
-  ptrace(PTRACE_DETACH, tid, NULL, NULL);
   return rc;
 }
 
@@ -287,10 +307,13 @@ static pid_t start_child(const char *mode) {
   ssize_t r = read(p[0], &b, 1);
   close(p[0]);
   (void)r;
-  kill(c, SIGSTOP);
-  int st = 0;
-  waitpid(c, &st, WUNTRACED);
-  return WIFSTOPPED(st) ? c : -1;
+  if (!strcmp(mode, "stopped")) {
+    int st = 0;
+    kill(c, SIGSTOP);
+    waitpid(c, &st, WUNTRACED);
+    if (!WIFSTOPPED(st)) return -1;
+  }
+  return c;
 }
 
 static void save_child(const char *mode, struct saved *s) {
@@ -305,17 +328,22 @@ static void save_child(const char *mode, struct saved *s) {
   struct ayana_snap_header h;
   memset(&h, 0, sizeof(h));
   h.magic = AYANA_SNAP_MAGIC; h.version = AYANA_SNAP_VERSION; h.generation = s->gen;
-  h.flags = AYANA_SNAP_F_CONSISTENT | AYANA_SNAP_F_COLD;
-  h.page_size = (uint32_t)getpagesize(); h.proc_count = 1u;
+  h.flags = AYANA_SNAP_F_CONSISTENT;
+  h.page_size = (uint32_t)getpagesize();
   ssize_t w = write(fd, &h, sizeof(h));
   (void)w;
-  struct keeper_cold *cs = keeper_cold_begin(g_root, -1, s->gen, read_regs, NULL);
+  struct hold_env henv = { NULL, no_entry, no_notify };
+  if (!g_hold) g_hold = hold_new(&henv);
+  struct keeper_cold_ops ops = { NULL, op_hold, op_unhold, op_held, op_regs };
+  struct keeper_cold *cs = keeper_cold_begin(g_root, -1, s->gen, &ops);
   struct keeper_cold_row row = { (uint32_t)s->pid, 1u, 1u, 1u, 0u, 0u, 0u };
   pid_t pids[4];
   uint64_t starts[4];
   s->rc = keeper_cold_add(cs, &row);
+  if (s->rc == 0 && !keeper_cold_freeze(cs)) s->rc = -EBUSY;
   if (s->rc == 0 && keeper_cold_unsettled(cs, pids, starts, 4u) > 0u) (void)keeper_cold_settle(cs);
-  if (s->rc == 0) s->rc = keeper_cold_write(cs, fd, h.page_size);
+  if (s->rc == 0) s->rc = keeper_cold_write(cs, fd, &h);
+  w = pwrite(fd, &h, sizeof(h), 0);
   (void)keeper_cold_release(cs, s->rc == 0);
   keeper_cold_end(cs);
   if (s->rc == 0) s->rc = keeper_cold_load(fd, h.page_size, &s->meta, &s->meta_len);
@@ -335,7 +363,7 @@ static void save_child(const char *mode, struct saved *s) {
     }
   }
   close(fd);
-  (void)keeper_cold_set_current(g_root, s->gen);
+  (void)keeper_cold_set_current(g_root, s->gen, NULL);
 }
 
 static void end_child(struct saved *s) {
@@ -430,20 +458,61 @@ static void test_save_plain(void) {
         p->nofile_cur == 512u && p->generation == 5u && sg->act[9].handler == 0x401000ULL &&
         th->sig_mask == 0x10000ULL && cr->ruid == 1000u);
   uint8_t t1[65536], t2[65536];
+  uint64_t seen = 0ULL;
+  struct ayana_snap_header sh;
   fd = open(s.path, O_RDWR);
-  check("cold-1: verify accepts the file", keeper_cold_verify(fd, (uint32_t)ps, t1, t2) == 0);
+  check("cold-1: verify accepts the file", keeper_cold_verify(fd, (uint32_t)ps, t1, t2, &seen) == 0);
+  check("cold-1: the header counts the pages", pread(fd, &sh, sizeof(sh), 0) == (ssize_t)sizeof(sh) &&
+        sh.proc_count == 1u && seen > 0u && sh.total_pages == seen && p && p->page_count == seen);
   uint8_t x;
   if (pg && pread(fd, &x, 1, (off_t)pg[0].file_off) == 1) {
     x ^= 1;
     ssize_t w = pwrite(fd, &x, 1, (off_t)pg[0].file_off);
     (void)w;
-    check("cold-1: verify finds one changed bit in a page", keeper_cold_verify(fd, (uint32_t)ps, t1, t2) != 0);
+    check("cold-1: verify finds one changed bit in a page", keeper_cold_verify(fd, (uint32_t)ps, t1, t2, &seen) != 0);
   }
   close(fd);
   char plan[4096];
   keeper_cold_format_plan(s.meta, s.meta_len, plan, sizeof(plan));
   check("cold-1: the plan names the program and its verdict",
         strstr(plan, "pid=1 ppid=0 exe=/bin/prog verdict=resume") != NULL);
+  end_child(&s);
+  free(s.meta);
+}
+
+static char state_of(pid_t pid) {
+  char path[64], b[512];
+  snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+  int fd = open(path, O_RDONLY);
+  ssize_t n = read(fd, b, sizeof(b) - 1u);
+  close(fd);
+  if (n <= 0) return 0;
+  b[n] = '\0';
+  char *p = strrchr(b, ')');
+  return p ? p[2] : 0;
+}
+
+/* A program must not find out: no stop and no continuation for its parent. */
+static void test_save_unseen(void) {
+  struct saved s;
+  save_child("plain", &s);
+  struct ayana_cold_proc *p = s.meta ? (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL) : NULL;
+  int st = 0;
+  usleep(20000);
+  check("cold-1: the parent is told nothing about the stop",
+        waitpid(s.pid, &st, WNOHANG | WUNTRACED | WCONTINUED) == 0 && state_of(s.pid) == 'S');
+  check("cold-1: and no job control stop is saved", p && !(p->flags & AYANA_COLD_PF_STOPPED));
+  end_child(&s);
+  free(s.meta);
+  save_child("stopped", &s);
+  p = s.meta ? (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL) : NULL;
+  usleep(20000);
+  check("cold-1: a stopped job is saved as stopped", p && s.reason == AYANA_COLD_OK && (p->flags & AYANA_COLD_PF_STOPPED));
+  check("cold-1: and stays stopped, without a second report",
+        waitpid(s.pid, &st, WNOHANG | WUNTRACED | WCONTINUED) == 0 && state_of(s.pid) == 'T');
+  kill(s.pid, SIGCONT);
+  usleep(20000);
+  check("cold-1: until it is continued", state_of(s.pid) == 'S');
   end_child(&s);
   free(s.meta);
 }
@@ -646,7 +715,7 @@ static void test_decision(void) {
   snprintf(m, sizeof(m), "/.ayana/snapshots/changed_%u_2", s.gen);
   put_file(in_root(m), "");
   check("cold-2: another process's change does not count", decide() == AYANA_COLD_REF_NONE);
-  keeper_cold_drop_records(g_root, s.gen);
+  keeper_cold_drop_records(g_root);
   check("cold-2: records are dropped with their snapshot", access(in_root(m), F_OK) != 0);
 
   uint64_t bad = 1ULL;
@@ -666,19 +735,14 @@ static void test_decision(void) {
   check("cold-2: (control) the original again", decide() == AYANA_COLD_REF_NONE);
 
   int fd = open(s.path, O_RDWR);
-  uint32_t v1 = 1u, v2 = 2u, fl;
-  fl = AYANA_SNAP_F_CONSISTENT;
-  w = pwrite(fd, &fl, 4, offsetof(struct ayana_snap_header, flags));
-  w = pwrite(fd, &v1, 4, 4);
-  check("cold-2: format 1 is refused as such", decide() == AYANA_COLD_REF_V1);
-  w = pwrite(fd, &v2, 4, 4);
-  fl = AYANA_SNAP_F_COLD;
+  uint32_t ver = AYANA_SNAP_VERSION - 1u, fl = 0u;
+  w = pwrite(fd, &ver, 4, offsetof(struct ayana_snap_header, version));
+  check("cold-2: a file of another version", decide() == AYANA_COLD_REF_RUNTIME);
+  ver = AYANA_SNAP_VERSION;
+  w = pwrite(fd, &ver, 4, offsetof(struct ayana_snap_header, version));
   w = pwrite(fd, &fl, 4, offsetof(struct ayana_snap_header, flags));
   check("cold-2: an inconsistent snapshot", decide() == AYANA_COLD_REF_INCONSISTENT);
   fl = AYANA_SNAP_F_CONSISTENT;
-  w = pwrite(fd, &fl, 4, offsetof(struct ayana_snap_header, flags));
-  check("cold-2: a snapshot without process state", decide() == AYANA_COLD_REF_NO_SECTION);
-  fl = AYANA_SNAP_F_CONSISTENT | AYANA_SNAP_F_COLD;
   w = pwrite(fd, &fl, 4, offsetof(struct ayana_snap_header, flags));
   /* A saved register of another value is well formed; only the hash tells. */
   uint64_t reg = 0, was = 0;
@@ -842,7 +906,7 @@ static void test_hostile(void) {
   check("cold-3: 20000 random changes, none reads out of bounds", survived > 0u && survived < 20000u);
   munmap(m, room - ps);
 
-  struct ayana_cold_trailer t = { AYANA_COLD_TRAILER_MAGIC, AYANA_COLD_VERSION, 1000u, 800u, 5u, 0u };
+  struct ayana_cold_trailer t = { AYANA_COLD_TRAILER_MAGIC, 0u, 1000u, 800u, 5u, 0u };
   uint64_t fs = 1840u;
   check("cold-3: (control) a trailer that fits", ayana_cold_check_trailer(&t, fs) == 0);
   t.meta_off = ~0ULL - 7u;
@@ -1102,7 +1166,7 @@ static void test_engine(void) {
   g_hdr.cold_word = (57ULL << 32) | 1u;
   ayana_min_cold_note_root_end(&g_t);
   check("cold-7: the end of the first process is", marked(57u, 1u));
-  keeper_cold_drop_records(g_root, 0u);
+  keeper_cold_drop_records(g_root);
 }
 
 static long keeper_restore(uint32_t rpid, uint32_t vpid) {
@@ -1131,6 +1195,33 @@ static long ctl(const char *cmd, char *out, size_t cap) {
   }
   (void)call(57, fd, NULL, 0, 0);
   return r;
+}
+
+/* A snapshot by the keeper itself; forked tells whether that made a process. */
+static int keeper_saves(pid_t kp, char *out, size_t cap, int *forked) {
+  char *sh = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  int st = 0, traced = ptrace(PTRACE_SEIZE, kp, NULL, (void *)(PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK)) == 0;
+  *forked = traced ? 0 : -1;
+  pid_t c = fork();
+  if (c == 0) {
+    long r = ctl("snapshot save", sh, 4096);
+    _exit(r > 0 ? 0 : 1);
+  }
+  for (;;) {
+    pid_t w = waitpid(-1, &st, __WALL);
+    if (w == c) break;
+    if (w <= 0) return 0;
+    if (!WIFSTOPPED(st)) continue;
+    if (w == kp && ((st >> 16) == PTRACE_EVENT_FORK || (st >> 16) == PTRACE_EVENT_VFORK)) *forked = 1;
+    ptrace(w == kp ? PTRACE_CONT : PTRACE_DETACH, w, NULL, NULL);
+  }
+  int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+  if (traced && ptrace(PTRACE_INTERRUPT, kp, NULL, NULL) == 0 && waitpid(kp, &st, __WALL) == kp) {
+    ptrace(PTRACE_DETACH, kp, NULL, NULL);
+  }
+  snprintf(out, cap, "%s", sh);
+  munmap(sh, 4096);
+  return ok;
 }
 
 static void test_keeper(void) {
@@ -1182,23 +1273,52 @@ static void test_keeper(void) {
     g_t.keeper_conn = &g_kc;
     sf = open(state, O_RDONLY | O_CLOEXEC);
     check("cold-6: (setup) state", ayana_min_attach_shstate(&g_t, sf, 98304u) == 0);
-    unlink(in_root("/.ayana/snapshots/enabled"));
-    check("cold-6: snapshot enable", ctl("snapshot enable", out, sizeof(out)) > 0 &&
-          access(in_root("/.ayana/snapshots/enabled"), F_OK) == 0);
-    check("cold-6: snapshot disable", ctl("snapshot disable", out, sizeof(out)) > 0 &&
-          access(in_root("/.ayana/snapshots/enabled"), F_OK) != 0);
+    check("cold-6: snapshots are on from the start", keeper_cold_is_enabled(g_root) == 1);
+    check("cold-6: snapshot disable", ctl("snapshot disable", out, sizeof(out)) > 0 && keeper_cold_is_enabled(g_root) == 0);
+    check("cold-6: snapshot enable", ctl("snapshot enable", out, sizeof(out)) > 0 && keeper_cold_is_enabled(g_root) == 1);
     struct ayana_snap_header h;
     memset(&h, 0, sizeof(h));
-    h.magic = AYANA_SNAP_MAGIC; h.version = 1u; h.generation = 90u; h.page_size = 4096u;
+    h.magic = AYANA_SNAP_MAGIC; h.version = AYANA_SNAP_VERSION - 1u; h.generation = 90u; h.page_size = 4096u;
     h.flags = AYANA_SNAP_F_CONSISTENT;
     int fd = open(in_root("/.ayana/snapshots/snap_90.aysn"), O_WRONLY | O_CREAT, 0600);
     ssize_t w = write(fd, &h, sizeof(h));
     (void)w;
     close(fd);
-    check("cold-6: a snapshot of format 1 is verified but not resumed",
-          ctl("snapshot verify 90", out, sizeof(out)) > 0 && ctl("snapshot plan 90", out, sizeof(out)) > 0 &&
-          strstr(out, "restorable=no") != NULL);
+    check("cold-6: a file of another version is not read",
+          ctl("snapshot verify 90", out, sizeof(out)) == -EIO && ctl("snapshot plan 90", out, sizeof(out)) > 0 &&
+          strstr(out, "restorable=no reason=the app was updated") != NULL);
+    struct saved s;
+    char cmd[64];
+    save_child("plain", &s);
+    snprintf(cmd, sizeof(cmd), "snapshot verify %u", s.gen);
+    check("cold-6: verify reads every page", s.rc == 0 && ctl(cmd, out, sizeof(out)) > 0 &&
+          strstr(out, "consistent=yes procs=1 pages=") != NULL && strstr(out, "pages=0") == NULL);
+    struct ayana_cold_page *pg = s.meta ? (struct ayana_cold_page *)(void *)rec_find(&s, AYANA_COLD_R_PAGES, 0, 0, NULL) : NULL;
+    uint8_t x = 0u;
+    fd = open(s.path, O_RDWR);
+    if (pg && pread(fd, &x, 1, (off_t)pg[0].file_off) == 1) {
+      x ^= 1u;
+      w = pwrite(fd, &x, 1, (off_t)pg[0].file_off);
+    }
+    close(fd);
+    check("cold-6: and finds one changed bit in a page", pg && ctl(cmd, out, sizeof(out)) == -EIO);
+    snprintf(cmd, sizeof(cmd), "snapshot plan %u", s.gen);
+    check("cold-6: plan", ctl(cmd, out, sizeof(out)) > 0 && strstr(out, "restorable=yes") != NULL &&
+          strstr(out, "exe=/bin/prog verdict=resume") != NULL);
+    end_child(&s);
+    free(s.meta);
     check("cold-6: a plan that does not exist", ctl("snapshot plan 91", out, sizeof(out)) == -ENOENT);
+    /* Shared and separate opens of one file make the keeper try pidfd_getfd. */
+    pid_t c = start_child("plain");
+    int forked = 0;
+    check("cold-6: (setup) the keeper knows a process", keeper_restore((uint32_t)c, 1u) == 0);
+    check("cold-6: the keeper saves it", keeper_saves(kp, out, sizeof(out), &forked) &&
+          strstr(out, "gen=91 consistent=yes procs=1 pages=") != NULL && strstr(out, "pages=0") == NULL);
+    check("cold-6: without making a process beside its threads", forked == 0);
+    check("cold-6: and it can be resumed", ctl("snapshot plan 91", out, sizeof(out)) > 0 &&
+          strstr(out, "verdict=resume") != NULL);
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
   }
   ayana_keeper_conn_close(&g_kc, gate, 57);
   kill(kp, SIGTERM);
@@ -1216,7 +1336,6 @@ int main(int argc, char **argv) {
   mkdir(in_root("/bin"), 0755);
   mkdir(in_root("/.ayana"), 0755);
   mkdir(in_root("/.ayana/snapshots"), 0755);
-  put_file(in_root("/.ayana/snapshots/enabled"), "");
   put_file(in_root("/data"), "0123456789");
   put_file(in_root("/log"), "line\n");
   snprintf(out, sizeof(out), "%s.outside", g_root);
@@ -1226,7 +1345,9 @@ int main(int argc, char **argv) {
   g_scratch = (uint8_t *)mmap(NULL, AYANA_COLD_SCRATCH_SIZE, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 
+  keeper_cold_probe();
   test_save_plain();
+  test_save_unseen();
   test_save_refusals();
   test_decision();
   test_hostile();

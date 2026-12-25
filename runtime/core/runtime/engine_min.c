@@ -49,207 +49,13 @@
 #include "ayana/token.h"
 #include "ayana/vfd.h"
 #include "ayana/util.h"
+#include "ayana/errno.h"
+#include "syscall_nr_gen.h"
 
-#define NR_SETXATTR       5
-#define NR_LSETXATTR      6
-#define NR_FSETXATTR      7
-#define NR_GETXATTR       8
-#define NR_LGETXATTR      9
-#define NR_FGETXATTR      10
-#define NR_GETCWD         17
-#define NR_DUP            23
-#define NR_DUP3           24
-#define NR_FCNTL          25
-#define NR_IOCTL          29
 #define TIOCGPGRP_CMD     0x540fUL
 #define TIOCSPGRP_CMD     0x5410UL
 #define TIOCGSID_CMD      0x5429UL
-#define NR_MKNODAT        33
-#define NR_MKDIRAT        34
-#define NR_UNLINKAT       35
-#define NR_SYMLINKAT      36
-#define NR_LINKAT         37
-#define NR_RENAMEAT       38
-#define NR_UMOUNT2        39
-#define NR_MOUNT          40
-#define NR_STATFS           43
-#define NR_FSTATFS          44
-#define NR_TRUNCATE         45
-#define NR_FTRUNCATE        46
-#define NR_READV            65
-#define NR_WRITEV           66
-#define NR_PWRITE64         68
-#define NR_FACCESSAT      48
-#define NR_CHDIR          49
-#define NR_CHROOT         51
-#define NR_FCHMOD         52
-#define NR_FCHMODAT       53
-#define NR_FCHOWNAT       54
-#define NR_FCHOWN         55
-#define NR_OPENAT         56
-#define NR_CLOSE          57
-#define NR_PIPE2          59
-#define NR_GETDENTS64     61
-#define NR_LSEEK          62
-#define NR_READ           63
-#define NR_WRITE          64
-#define NR_PREAD64        67
-#define NR_READLINKAT     78
-#define NR_NEWFSTATAT     79
-#define NR_FSTAT          80
-#define NR_UTIMENSAT      88
-#define NR_CAPGET         90
-#define NR_CAPSET         91
-#define NR_WAITID         95
-#define NR_PPOLL          73
-#define NR_UNSHARE        97
-#define NR_EXIT           93
-#define NR_EXIT_GROUP     94
-#define NR_FUTEX          98
-#define NR_SET_ROBUST     99
-#define NR_GET_ROBUST     100
-#define NR_CLOCK_SETTIME  112
-#define NR_CLOCK_GETTIME  113
-#define NR_NANOSLEEP      101
-#define NR_CLOCK_NSLEEP   115
-#define NR_KILL           129
-#define NR_TKILL          130
-#define NR_TGKILL         131
-#define NR_SIGALTSTACK    132
-#define NR_RT_SIGSUSPEND  133
-#define NR_RT_SIGTIMEDWAIT 137
-#define NR_RT_SIGACTION   134
-#define NR_RT_SIGPROCMASK 135
-#define NR_RT_SIGPENDING  136
-#define NR_SETREGID       143
-#define NR_SETGID         144
-#define NR_SETREUID       145
-#define NR_SETUID         146
-#define NR_SETRESUID      147
-#define NR_GETRESUID      148
-#define NR_SETRESGID      149
-#define NR_GETRESGID      150
-#define NR_SETFSUID       151
-#define NR_SETFSGID       152
-#define NR_SETPGID        154
-#define NR_GETPGID        155
-#define NR_GETSID         156
-#define NR_SETSID         157
-#define NR_GETGROUPS      158
-#define NR_SETGROUPS      159
-#define NR_UNAME          160
-#define NR_IOPRIO_SET            30
-#define NR_IOPRIO_GET            31
-#define NR_PTRACE                117
-#define NR_SCHED_SETPARAM        118
-#define NR_SCHED_SETSCHEDULER    119
-#define NR_SCHED_GETSCHEDULER    120
-#define NR_SCHED_GETPARAM        121
-#define NR_SCHED_SETAFFINITY     122
-#define NR_SCHED_GETAFFINITY     123
-#define NR_SCHED_RR_GET_INTERVAL 127
-#define NR_RT_SIGQUEUEINFO       138
-#define NR_SETPRIORITY           140
-#define NR_GETPRIORITY           141
-#define NR_RT_TGSIGQUEUEINFO     240
-#define NR_PROCESS_VM_READV      270
-#define NR_PROCESS_VM_WRITEV     271
-#define NR_INOTIFY_INIT1         26
-#define NR_INOTIFY_ADD_WATCH     27
-#define NR_INOTIFY_RM_WATCH      28
-#define NR_SYSLOG                116
-#define NR_ADD_KEY               217
-#define NR_REQUEST_KEY           218
-#define NR_KEYCTL                219
-#define NR_MBIND                 235
-#define NR_GET_MEMPOLICY         236
-#define NR_SET_MEMPOLICY         237
-#define NR_MIGRATE_PAGES         238
-#define NR_MOVE_PAGES            239
-#define NR_FANOTIFY_INIT         262
-#define NR_FANOTIFY_MARK         263
-#define NR_KCMP                  272
-#define NR_SET_MEMPOLICY_HOME    450
-#define NR_SCHED_SETATTR         274
-#define NR_SCHED_GETATTR         275
-#define NR_PIDFD_OPEN            434
-#define NR_SETHOSTNAME    161
-#define NR_SETDOMAINNAME  162
-#define NR_GETRLIMIT      163
-#define NR_SETRLIMIT      164
-#define NR_PRCTL          167
-#define NR_GETTIMEOFDAY   169
-#define NR_GETPID         172
-#define NR_GETPPID        173
-#define NR_GETUID         174
-#define NR_GETEUID        175
-#define NR_GETGID         176
-#define NR_GETEGID        177
-#define NR_GETTID         178
-#define NR_BRK            214
-#define NR_MUNMAP         215
-#define NR_MREMAP         216
-#define NR_EXECVE         221
-#define NR_MMAP           222
-#define NR_SOCKET         198
-#define NR_BIND           200
-#define NR_ACCEPT         202
-#define NR_CONNECT        203
-#define NR_GETSOCKNAME    204
-#define NR_GETPEERNAME    205
-#define NR_SENDTO         206
-#define NR_RECVFROM       207
-#define NR_GETSOCKOPT     209
-#define NR_ACCEPT4        242
-#define NR_RECVMMSG       243
-#define NR_SENDMMSG       269
-#define NR_SENDMSG        211
-#define NR_RECVMSG        212
-#define NR_MPROTECT       226
-#define NR_MADVISE        233
-#define NR_WAIT4          260
-#define NR_PRLIMIT64      261
-#define NR_RENAMEAT2      276
-#define NR_SECCOMP        277
-#define NR_MEMFD_CREATE   279
-#define NR_EXECVEAT       281
-#define NR_PKEY_MPROTECT  288
-#define NR_STATX          291
-#define NR_CLOSE_RANGE    436
-#define NR_OPENAT2        437
-#define NR_FACCESSAT2     439
-#define NR_FCHMODAT2      452
 
-#define E_PERM      1
-#define E_NOENT     2
-#define E_SRCH      3
-#define E_NOEXEC    8
-#define E_INTR      4
-#define E_IO        5
-#define E_BADF      9
-#define E_AGAIN     11
-#define E_CHILD     10
-#define E_NOMEM     12
-#define E_ACCES     13
-#define E_FAULT     14
-#define E_BUSY      16
-#define E_NOTDIR    20
-#define E_ISDIR     21
-#define E_EXIST     17
-#define E_XDEV      18
-#define E_NODEV     19
-#define E_INVAL     22
-#define E_CONNREFUSED 111
-#define E_MFILE     24
-#define E_ROFS      30
-#define E_RANGE     34
-#define E_NAMETOOLONG 36
-#define E_NOSYS     38
-#define E_LOOP      40
-#define E_MSGSIZE   90
-#define E_OPNOTSUPP 95
-#define E_NOKEY     126
-#define E_KEYREVOKED 128
 
 #define AT_FDCWD_VAL        -100L
 #define AT_SYMLINK_NOFOLLOW 0x100L
@@ -893,157 +699,6 @@ void ayana_engine_init(struct ayana_thread *t, int token_fd) {
 
 void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *uctx) {
   (void)t; (void)sig; (void)si; (void)uctx;
-}
-
-static __attribute__((noinline))
-long snap_read_exact_gate(struct ayana_thread *t, int fd, void *dst, uint64_t len) {
-  uint8_t *p = (uint8_t *)dst;
-  uint64_t done = 0ULL;
-  while (done < len) {
-    long r = t->ops->gate(NR_READ, (long)fd, (long)(uintptr_t)(p + done),
-                          (long)(len - done), 0, 0, 0);
-    if (r == -E_INTR) continue;
-    if (r < 0) return r;
-    if (r == 0) return -E_IO;
-    done += (uint64_t)r;
-  }
-  return 0;
-}
-
-static __attribute__((noinline))
-long snap_write_page_user(struct ayana_thread *t, uint64_t vaddr,
-                          const void *src, uint32_t page_size) {
-  long cr = t->ops->copy_to_user((void *)(uintptr_t)vaddr, src, (uint64_t)page_size);
-  if (cr == 0) return 0;
-  if (cr != -E_FAULT) return cr;
-  /* Unmapped target page: map anonymous RW page at exact vaddr (never MAP_FIXED over existing). */
-  long mr = t->ops->gate(NR_MMAP, (long)vaddr, (long)page_size,
-                         3L /* PROT_READ | PROT_WRITE */,
-                         0x100022L /* MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE */,
-                         -1L, 0L);
-  if (mr < 0 && mr >= -4095L) return mr;
-  if ((uint64_t)mr != vaddr) return -E_IO;
-  return t->ops->copy_to_user((void *)(uintptr_t)vaddr, src, (uint64_t)page_size);
-}
-
-static __attribute__((noinline))
-long snap_restore_pages(struct ayana_thread *t, int reader_fd, uint32_t page_size,
-                        uint32_t page_count, uint8_t *pbuf, uint8_t *cbuf,
-                        uint64_t *out_restored) {
-  uint64_t restored = 0ULL;
-  for (uint32_t i = 0u; i < page_count; i++) {
-    struct ayana_snap_page_desc pd;
-    long rr = snap_read_exact_gate(t, reader_fd, &pd, sizeof(pd));
-    if (rr < 0) return rr;
-    if ((pd.vaddr & ((uint64_t)page_size - 1ULL)) != 0ULL) return -E_INVAL;
-    if (ayana_snap_is_excluded_vma(pd.vaddr, pd.vaddr + (uint64_t)page_size,
-                                   t->window_base, t->window_size)) {
-      return -E_INVAL;
-    }
-    if (pd.kind == AYANA_PAGE_ZERO) {
-      if (pd.stored_len != 0u) return -E_INVAL;
-      ayana_memset(pbuf, 0, page_size);
-      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
-      if (wr < 0) return wr;
-      restored++;
-    } else if (pd.kind == AYANA_PAGE_RAW) {
-      if (pd.stored_len != page_size) return -E_INVAL;
-      rr = snap_read_exact_gate(t, reader_fd, pbuf, page_size);
-      if (rr < 0) return rr;
-      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
-      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
-      if (wr < 0) return wr;
-      restored++;
-    } else if (pd.kind == AYANA_PAGE_RLE) {
-      if (pd.stored_len == 0u || pd.stored_len > page_size) return -E_INVAL;
-      rr = snap_read_exact_gate(t, reader_fd, cbuf, pd.stored_len);
-      if (rr < 0) return rr;
-      uint32_t dlen = ayana_snap_rle_decompress(cbuf, pd.stored_len, pbuf, page_size);
-      if (dlen != page_size) return -E_IO;
-      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
-      long wr = snap_write_page_user(t, pd.vaddr, pbuf, page_size);
-      if (wr < 0) return wr;
-      restored++;
-    } else if (pd.kind == AYANA_PAGE_SAME_AS_PARENT) {
-      if (pd.stored_len != 0u) return -E_INVAL;
-      long cf = t->ops->copy_from_user(pbuf, (const void *)(uintptr_t)pd.vaddr, page_size);
-      if (cf < 0) return cf;
-      if (ayana_snap_page_hash64(pbuf, page_size) != pd.hash64) return -E_IO;
-      restored++;
-    } else {
-      return -E_INVAL;
-    }
-  }
-  if (out_restored) *out_restored = restored;
-  return 0;
-}
-
-long ayana_engine_restore(struct ayana_thread *t, int reader_fd) {
-  if (!t || !t->ops || !t->ops->gate || !t->ops->copy_to_user || !t->ops->copy_from_user) {
-    return -E_INVAL;
-  }
-  if (reader_fd < 0) return -E_BADF;
-  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
-  struct ayana_arena *ar = t->arena ? (struct ayana_arena *)t->arena : (ctx ? ctx->main_arena : NULL);
-  if (!ar) return -E_NOMEM;
-
-  struct ayana_snap_header hdr;
-  long rr = snap_read_exact_gate(t, reader_fd, &hdr, sizeof(hdr));
-  if (rr < 0) return rr;
-  if (ayana_snap_validate_header(&hdr) != 0 || hdr.proc_count == 0u) return -E_INVAL;
-
-  struct ayana_snap_proc_hdr *ph =
-      (struct ayana_snap_proc_hdr *)ayana_arena_alloc(ar, sizeof(*ph));
-  if (!ph) return -E_NOMEM;
-  rr = snap_read_exact_gate(t, reader_fd, ph, sizeof(*ph));
-  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
-
-  /* Validate all VMA headers (never allow runtime window overlap). */
-  struct ayana_snap_vma *vma = (struct ayana_snap_vma *)ayana_arena_alloc(ar, sizeof(*vma));
-  if (!vma) { ayana_arena_free(ar, ph, sizeof(*ph)); return -E_NOMEM; }
-  for (uint32_t vi = 0u; vi < ph->vma_count; vi++) {
-    rr = snap_read_exact_gate(t, reader_fd, vma, sizeof(*vma));
-    if (rr < 0) break;
-    if (ayana_snap_is_excluded_vma(vma->start, vma->end, t->window_base, t->window_size)) {
-      rr = -E_INVAL;
-      break;
-    }
-  }
-  ayana_arena_free(ar, vma, sizeof(*vma));
-  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
-
-  /* Skip serialized FD descriptors for now (validated structurally). */
-  struct ayana_snap_fd *sfd = (struct ayana_snap_fd *)ayana_arena_alloc(ar, sizeof(*sfd));
-  if (!sfd) { ayana_arena_free(ar, ph, sizeof(*ph)); return -E_NOMEM; }
-  for (uint32_t fi = 0u; fi < ph->fd_count; fi++) {
-    rr = snap_read_exact_gate(t, reader_fd, sfd, sizeof(*sfd));
-    if (rr < 0) break;
-  }
-  ayana_arena_free(ar, sfd, sizeof(*sfd));
-  if (rr < 0) { ayana_arena_free(ar, ph, sizeof(*ph)); return rr; }
-
-  uint32_t ps = hdr.page_size;
-  uint8_t *pbuf = (uint8_t *)ayana_arena_alloc(ar, ps);
-  uint8_t *cbuf = (uint8_t *)ayana_arena_alloc(ar, ps);
-  if (!pbuf || !cbuf) {
-    if (pbuf) ayana_arena_free(ar, pbuf, ps);
-    if (cbuf) ayana_arena_free(ar, cbuf, ps);
-    ayana_arena_free(ar, ph, sizeof(*ph));
-    return -E_NOMEM;
-  }
-
-  uint64_t restored = 0ULL;
-  rr = snap_restore_pages(t, reader_fd, ps, ph->page_count, pbuf, cbuf, &restored);
-  ayana_arena_free(ar, pbuf, ps);
-  ayana_arena_free(ar, cbuf, ps);
-
-  if (rr == 0 && ctx && ph->uts_nodename[0] != '\0') {
-    size_t nl = ayana_strnlen(ph->uts_nodename, AYANA_UTS_NAME_LEN - 1u);
-    ayana_memcpy(ctx->uts.nodename, ph->uts_nodename, nl);
-    ctx->uts.nodename[nl] = '\0';
-  }
-  ayana_arena_free(ar, ph, sizeof(*ph));
-  return (rr < 0) ? rr : (long)restored;
 }
 
 static inline int is_platform_blocked(const struct ayana_thread *t, long nr) {
@@ -6774,14 +6429,14 @@ long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ct
        (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
     ayana_min_wait_stop_boundary(t);
   }
-  int clk_id = (nr == NR_CLOCK_NSLEEP) ? (int)args[0] : 1;
-  int flags = (nr == NR_CLOCK_NSLEEP) ? (int)args[1] : 0;
-  const void *ureq = (const void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[2] : args[0]);
-  void *urem = (void *)(uintptr_t)((nr == NR_CLOCK_NSLEEP) ? args[3] : args[1]);
+  int clk_id = (nr == NR_CLOCK_NANOSLEEP) ? (int)args[0] : 1;
+  int flags = (nr == NR_CLOCK_NANOSLEEP) ? (int)args[1] : 0;
+  const void *ureq = (const void *)(uintptr_t)((nr == NR_CLOCK_NANOSLEEP) ? args[2] : args[0]);
+  void *urem = (void *)(uintptr_t)((nr == NR_CLOCK_NANOSLEEP) ? args[3] : args[1]);
 
   if ((flags & 1) != 0) {
-    return (nr == NR_CLOCK_NSLEEP && ctx)
-               ? ayana_time_clock_nanosleep(t, &ctx->time_ns, clk_id, flags, ureq, urem, NR_CLOCK_NSLEEP)
+    return (nr == NR_CLOCK_NANOSLEEP && ctx)
+               ? ayana_time_clock_nanosleep(t, &ctx->time_ns, clk_id, flags, ureq, urem, NR_CLOCK_NANOSLEEP)
                : t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
   }
 
@@ -6792,8 +6447,8 @@ long handle_stoppable_nanosleep(struct ayana_thread *t, struct ayana_min_ctx *ct
 
   rem.tv_sec = 0;
   rem.tv_nsec = 0;
-  long r = (nr == NR_CLOCK_NSLEEP)
-               ? ayana_sig_program_gate(t, NR_CLOCK_NSLEEP, clk_id, 0, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0)
+  long r = (nr == NR_CLOCK_NANOSLEEP)
+               ? ayana_sig_program_gate(t, NR_CLOCK_NANOSLEEP, clk_id, 0, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0)
                : ayana_sig_program_gate(t, NR_NANOSLEEP, (long)(uintptr_t)&req, (long)(uintptr_t)&rem, 0, 0, 0, 0);
   if (r == -E_INTR && urem) {
     (void)t->ops->copy_to_user(urem, &rem, sizeof(rem));
@@ -6831,7 +6486,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       __atomic_load_n(&t->header->cold_word, __ATOMIC_ACQUIRE) != 0ULL) {
     cold_note_disk(t, ctx, nr, args);
   }
-  if (nr == NR_SET_ROBUST) {
+  if (nr == NR_SET_ROBUST_LIST) {
     /* Linux 64-bit sizeof(struct robust_list_head) == 24 bytes. */
     if ((uint64_t)args[1] != 24ULL) return -E_INVAL;
     t->robust_list_head = (uint64_t)args[0];
@@ -6841,7 +6496,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   if (nr == NR_EXIT || nr == NR_EXIT_GROUP) {
     ayana_min_exit_robust_list(t);
   }
-  if (nr == NR_GET_ROBUST) {
+  if (nr == NR_GET_ROBUST_LIST) {
     int32_t qpid = (int32_t)args[0];
     if (qpid < 0) return -E_INVAL;
     uint64_t rhead = 0ULL, rlen = 24ULL;
@@ -6863,7 +6518,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
 
   /* P3 platform-emulated syscalls (execution-model section 11). */
   if (nr == NR_MBIND || nr == NR_GET_MEMPOLICY || nr == NR_SET_MEMPOLICY ||
-      nr == NR_MIGRATE_PAGES || nr == NR_MOVE_PAGES || nr == NR_SET_MEMPOLICY_HOME) {
+      nr == NR_MIGRATE_PAGES || nr == NR_MOVE_PAGES || nr == NR_SET_MEMPOLICY_HOME_NODE) {
     return handle_mempolicy(t, ctx, nr, args);
   }
   if (nr == NR_KCMP) {
@@ -6976,13 +6631,13 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       return sr;
     }
     if ((t->cond_flags & AYANA_COND_STOPPABLE) != 0u &&
-        (nr == NR_NANOSLEEP || nr == NR_CLOCK_NSLEEP)) {
+        (nr == NR_NANOSLEEP || nr == NR_CLOCK_NANOSLEEP)) {
       return handle_stoppable_nanosleep(t, ctx, nr, args);
     }
-    if (nr == NR_CLOCK_NSLEEP) {
+    if (nr == NR_CLOCK_NANOSLEEP) {
       return ayana_time_clock_nanosleep(t, &ctx->time_ns, (int)args[0], (int)args[1],
                                         (const void *)(uintptr_t)args[2],
-                                        (void *)(uintptr_t)args[3], NR_CLOCK_NSLEEP);
+                                        (void *)(uintptr_t)args[3], NR_CLOCK_NANOSLEEP);
     }
   }
 

@@ -4,8 +4,10 @@ import iatheiya.ayana.core.model.FavoriteCommand
 import iatheiya.ayana.core.terminal.TerminalEngine
 import iatheiya.ayana.data.AyanaSettings
 import iatheiya.ayana.data.CustomKey
+import iatheiya.ayana.screen.ProgramSearch
 import iatheiya.ayana.screen.ScreenSnapshot
 import iatheiya.ayana.transcript.BlockView
+import kotlinx.coroutines.flow.StateFlow
 
 /** Everything one session shows. Its draft is apart, in [ComposerText], so typing changes nothing here. */
 data class SessionView(
@@ -17,8 +19,8 @@ data class SessionView(
     val rawStream: Boolean,
     val blocks: List<BlockView>,
     val running: Boolean,
-    /** The screen of a full-screen program while it runs; null otherwise. */
-    val fullScreen: ScreenSnapshot? = null,
+    /** The full-screen program that has the session while it runs; null otherwise. */
+    val fullScreen: ProgramScreen? = null,
     /** The shell's working directory with the home folder shown as `~`; null until reported. */
     val directory: String? = null,
     /** False while the chat's history is still being read, when it is first opened. */
@@ -27,6 +29,16 @@ data class SessionView(
     val hasEarlier: Boolean = false,
     /** The history is being read back, for the search to find an older match. */
     val searchingBack: Boolean = false,
+)
+
+/**
+ * A full-screen program and what it shows. Its frames come by themselves, many a second, so that
+ * only the one who draws them looks at each: nothing else here changes with them.
+ */
+data class ProgramScreen(
+    val frames: StateFlow<ScreenSnapshot>,
+    /** How to search in the program; null when that is not known. */
+    val search: ProgramSearch? = null,
 )
 
 /** A message the search found its words in. */
@@ -68,6 +80,12 @@ sealed interface WorkspaceEvent {
 
     /** A session's shell ended; [restarted] when a fresh one took its place. */
     data class ShellExited(val exitCode: Int, val restarted: Boolean = false) : WorkspaceEvent
+}
+
+/** Makes the shell of one chat. */
+fun interface SessionEngineFactory {
+    /** [goOn]: from where the chat's programs were at the last snapshot, if that is possible. */
+    fun create(sessionId: Long, shellPath: String, initialDir: String?, goOn: Boolean): TerminalEngine
 }
 
 /** Creates the terminal backend for a new session. The workspace starts it. */

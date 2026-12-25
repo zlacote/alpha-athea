@@ -20,6 +20,9 @@ __ayana_prompt() {
     printf '\033]133;D;%d\007\033]7;%s\007' "$__rc" "$PWD"
 }
 
+# `ayana/android getprop` for `ayana android getprop`: the kind of command, then the command.
+function ayana/android { command ayana android "$@"; }
+
 PROMPT_COMMAND=__ayana_prompt
 PS1=''
 PS2=''

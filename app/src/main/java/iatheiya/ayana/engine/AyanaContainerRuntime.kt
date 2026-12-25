@@ -5,10 +5,12 @@ import android.os.Build
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
+import iatheiya.ayana.core.terminal.SessionSnapshots
 import iatheiya.ayana.util.AyanaLog
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.StateFlow
 
@@ -21,10 +23,7 @@ internal data class ContainerLaunchSpec(
     val keeperSock: String,
     val censusCsv: String,
     val hostname: String,
-    val bridgePort: Int,
-    val bridgeToken: String,
     /** Offer the last container snapshot to this session instead of a fresh shell. */
-    val restoreSnapshot: Boolean,
 )
 
 /**
@@ -37,7 +36,7 @@ internal data class ContainerLaunchSpec(
  *   5. Single container keeper daemon (libayanakeeper.so) owning shared state,
  *      port remap table (AYANA_TBL_PORTS), generated /proc VFDs, and ptrace cleanup.
  */
-internal class AyanaContainerRuntime(private val context: Context) {
+internal class AyanaContainerRuntime(private val context: Context) : SessionSnapshots {
 
     val installer = RootfsInstaller(context)
     val imageManager = ContainerImageManager(File(context.filesDir, "images"))
@@ -58,7 +57,11 @@ internal class AyanaContainerRuntime(private val context: Context) {
     @Volatile private var keeperProcess: java.lang.Process? = null
     @Volatile private var keeperDnsEndpoints: AndroidDnsProxy.Endpoints? = null
     @Volatile private var cachedCensus: String? = null
-    private var restoreOffered = false
+    /** The first process of each chat's shell, for the keeper to know whose it is. */
+    private val tabs = HashMap<Long, Int>()
+
+    /** One order to the keeper at a time, each answered with a line. */
+    private val orders = Any()
     @Volatile private var setupLogged: Boolean = false
 
     @Synchronized
@@ -99,22 +102,67 @@ internal class AyanaContainerRuntime(private val context: Context) {
             keeperSock = keeperSock,
             censusCsv = censusCsv,
             hostname = DEFAULT_HOSTNAME,
-            bridgePort = bridgeEndpoint.port,
-            bridgeToken = bridgeEndpoint.token,
-            restoreSnapshot = takeRestoreOffer(),
         )
     }
 
+    // ------------------------------------------------------------ snapshots
+
     /**
-     * True once per app process, for its first session: only then can the saved
-     * processes be gone. The runtime itself decides whether the snapshot can be
-     * resumed and starts the requested shell when it cannot.
+     * The chats in the last snapshot, each with the number its first process has in the container.
+     * The keeper writes them down with the snapshot itself: its number on the first line, then a
+     * line for each chat.
      */
-    private fun takeRestoreOffer(): Boolean {
-        if (restoreOffered) return false
-        restoreOffered = true
-        return keeperProcess != null &&
-            File(installer.rootfsDir, ".ayana/snapshots/current").isFile
+    private fun savedPlaces(): Map<Long, Int> = runCatching {
+        File(installer.rootfsDir, ".ayana/snapshots/current").readLines().drop(1).mapNotNull { line ->
+            val (tab, number) = line.split(' ').takeIf { it.size == 2 } ?: return@mapNotNull null
+            (tab.toLongOrNull() ?: return@mapNotNull null) to (number.toIntOrNull() ?: return@mapNotNull null)
+        }.toMap()
+    }.getOrDefault(emptyMap())
+
+    override fun savedSessions(): Set<Long> = savedPlaces().keys
+
+    /**
+     * Where the chat's programs are in the last snapshot; null when it does not have them. The
+     * runtime itself decides whether they can go on, and says so in the chat when they cannot.
+     */
+    fun savedPlace(tab: Long): Int? = savedPlaces()[tab]
+
+    /** The chat's shell has started as [pid]. */
+    fun tabStarted(tab: Long, pid: Int) {
+        synchronized(orders) { tabs[tab] = pid }
+        order("tab $pid $tab")
+    }
+
+    override fun save(ifUsed: Boolean): SessionSnapshots.Result {
+        val answer = order(if (ifUsed) "auto" else "save") ?: return SessionSnapshots.Result.Failed
+        if (answer != "same") AyanaLog.log("snapshot", answer)
+        return when {
+            answer.startsWith("saved") -> SessionSnapshots.Result.Saved
+            answer == "same" -> SessionSnapshots.Result.Same
+            answer == "off" -> SessionSnapshots.Result.Off
+            else -> SessionSnapshots.Result.Failed
+        }
+    }
+
+    /** Tells the keeper to do something and waits for its answer; null without a keeper. */
+    private fun order(line: String): String? = synchronized(orders) {
+        val keeper = keeperProcess ?: return null
+        runCatching {
+            keeper.outputStream.write("$line\n".toByteArray())
+            keeper.outputStream.flush()
+            // Nothing is read ahead that belongs to a later answer: each order waits for its own.
+            keeper.inputStream.readLine()
+        }.getOrNull()
+    }
+
+    private fun InputStream.readLine(): String? {
+        val line = StringBuilder()
+        while (true) {
+            val c = read()
+            if (c < 0) return null
+            if (c == '\n'.code) return line.toString()
+            line.append(c.toChar())
+        }
     }
 
     fun attachmentsDir(): File = installer.attachmentsDir.apply { mkdirs() }
@@ -223,8 +271,8 @@ internal class AyanaContainerRuntime(private val context: Context) {
             "--dns-tcp", dns.tcpPort.toString(),
             "--root", installer.rootfsDir.absolutePath,
             "--container-id", containerIdFor(installer.rootfsDir).toString(),
+            "--control",
         )
-            .redirectOutput(ProcessBuilder.Redirect.to(devNull))
             .redirectError(ProcessBuilder.Redirect.to(devNull))
             .start()
         keeperProcess = proc
@@ -239,6 +287,8 @@ internal class AyanaContainerRuntime(private val context: Context) {
                 return
             }
             if (isKeeperStateReady()) {
+                // A keeper started anew knows nobody.
+                for ((tab, pid) in synchronized(orders) { tabs.toMap() }) order("tab $pid $tab")
                 AyanaLog.log("runtime", "keeper ready on $keeperSock (dns ${dns.bindIp}:53 -> udp=${dns.udpPort}/tcp=${dns.tcpPort})")
                 return
             }

@@ -4,18 +4,23 @@ import iatheiya.ayana.core.journal.JournalEvent
 import iatheiya.ayana.core.journal.SessionJournal
 import iatheiya.ayana.core.model.FavoriteCommand
 import iatheiya.ayana.core.terminal.EngineEvent
+import iatheiya.ayana.core.terminal.SessionSnapshots
 import iatheiya.ayana.core.terminal.TerminalEngine
 import iatheiya.ayana.data.AyanaSettings
 import iatheiya.ayana.data.AyanaStorage
+import iatheiya.ayana.data.RunningState
 import iatheiya.ayana.data.CustomKey
 import iatheiya.ayana.data.FavoritesIndex
 import iatheiya.ayana.data.KeysIndex
+import iatheiya.ayana.data.MAX_PROGRAM_FONT_SP
+import iatheiya.ayana.data.MIN_PROGRAM_FONT_SP
 import iatheiya.ayana.data.SessionMeta
 import iatheiya.ayana.data.SessionsIndex
 import iatheiya.ayana.parse.StreamEvent
 import iatheiya.ayana.parse.StreamParser
 import iatheiya.ayana.parse.applyTo
 import iatheiya.ayana.screen.FullScreenRouter
+import iatheiya.ayana.screen.ProgramSearch
 import iatheiya.ayana.screen.TerminalScreen
 import iatheiya.ayana.transcript.TranscriptBuilder
 import iatheiya.ayana.transcript.TranscriptSearch
@@ -61,7 +66,8 @@ class Workspace(
     private val defaultSessionName: (Int) -> String,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val virtualHome: String? = null,
-    private val sessionEngines: ((shellPath: String, initialDir: String?) -> TerminalEngine)? = null,
+    private val sessionEngines: SessionEngineFactory? = null,
+    snapshots: SessionSnapshots? = null,
 ) {
 
     private val _state = MutableStateFlow(WorkspaceState())
@@ -93,6 +99,8 @@ class Workspace(
      * from the list, their shells still running, their files kept.
      */
     private val putAway = HashSet<Long>()
+    /** Those that were open when they were put away, with the new session opened in their place, if one was. */
+    private val openWhenPutAway = HashMap<Long, Long?>()
     private val backends = HashMap<Long, TerminalEngine>()
     private val backendJobs = HashMap<Long, Job>()
     private val rawQueues = HashMap<Long, Channel<EngineEvent>>()
@@ -109,8 +117,11 @@ class Workspace(
     /** Every command sent in any session, in the order sent, newest last: what Up walks through. */
     private val sharedHistory = ArrayList<String>()
 
-    /** Sessions with pending transcript refreshes, drained at a fixed rate. */
-    private val dirtySessions = ConcurrentHashMap.newKeySet<Long>()
+    /** Sessions whose transcript has to be shown anew. */
+    private val dirtySessions = Refresher(settleMs = 0, intervalMs = REFRESH_INTERVAL_MS)
+
+    /** Sessions whose full-screen program drew something: a frame is cheap and wanted at once. */
+    private val dirtyScreens = Refresher(settleMs = FRAME_SETTLE_MS, intervalMs = FRAME_INTERVAL_MS)
 
     private var nextSessionIdValue = 1L
     private var favoriteCounter = 0L
@@ -135,8 +146,21 @@ class Workspace(
     private val writeSignal = Channel<Unit>(Channel.CONFLATED)
     private val writeGate = Any()
 
+    /** Chats whose shells are to come back from the last snapshot, until they are started. */
+    private val comingBack: MutableSet<Long> = snapshots?.savedSessions().orEmpty().toMutableSet()
+
+    private val schedule: SnapshotSchedule? = snapshots?.let {
+        SnapshotSchedule({ ifUsed -> takeSnapshot(it, ifUsed) }, scope, dispatcher, working = ::isWorking, startAfterMs = if (comingBack.isEmpty()) 0L else COMING_BACK_MS)
+    }
+
     init {
         restore()
+        // Their programs run on, seen or not, as they did before.
+        if (comingBack.isNotEmpty()) {
+            scope.launch(dispatcher) {
+                for (id in comingBack.toList()) synchronized(lock) { openLocked(id) }
+            }
+        }
         scope.launch(dispatcher) {
             for (signal in writeSignal) {
                 delay(WRITE_COALESCE_MS)
@@ -146,17 +170,18 @@ class Workspace(
         // Throttled refresh: heavy output produces many batches per second;
         // without throttling each one would trigger a full recomposition.
         scope.launch(dispatcher) {
-            while (isActive) {
-                delay(REFRESH_INTERVAL_MS)
-                if (dirtySessions.isEmpty()) continue
-                val toRefresh = dirtySessions.toList()
-                dirtySessions.removeAll(toRefresh)
+            dirtySessions.run { toRefresh ->
                 synchronized(lock) {
                     for (id in toRefresh) refreshSession(id)
                 }
                 // Output is kept in the journal's buffer and written here, a few times a second,
                 // instead of once for every piece the shell sends.
                 for (id in toRefresh) synchronized(lock) { pipes[id] }?.journal?.flush()
+            }
+        }
+        scope.launch(dispatcher) {
+            dirtyScreens.run { toRefresh ->
+                for (id in toRefresh) showFrame(id)
             }
         }
     }
@@ -220,7 +245,8 @@ class Workspace(
 
     private fun attachEngine(id: Long, shellPath: String) {
         val initialDir = metas[id]?.lastDir
-        val engine = sessionEngines?.invoke(shellPath, initialDir) ?: engines.create(shellPath)
+        val goOn = comingBack.remove(id)
+        val engine = sessionEngines?.create(id, shellPath, initialDir, goOn) ?: engines.create(shellPath)
         shellStarts[id] = System.currentTimeMillis()
         if (!engine.start(lastRows, lastCols)) {
             // The session still appears; submissions to it will be dropped.
@@ -231,6 +257,7 @@ class Workspace(
         // Every shell can start a full-screen program (an editor, a pager), whatever marks it sends.
         pipes[id]?.let { pipe ->
             pipe.router = FullScreenRouter(TerminalScreen(lastRows, lastCols))
+            metas[id]?.atSnapshot?.takeIf { goOn }?.let { showComingBackLocked(id, pipe, it) }
         }
         // The collector only forwards into an unbounded queue, which can never
         // drop. A batch worker drains everything queued per iteration: one lock
@@ -253,6 +280,41 @@ class Workspace(
                 }
             }
         }
+    }
+
+    /**
+     * The chat's programs go on from the snapshot, and it shows them as they were then: the shell
+     * says nothing of a command it started before, nor a program that it has the screen.
+     */
+    private fun showComingBackLocked(id: Long, pipe: SessionPipe, was: RunningState) {
+        if (was.working) {
+            pipe.commandOpen = (nextCommandSeqs[id] ?: 1L) - 1
+            pipe.commandSince = System.currentTimeMillis()
+            pipe.commandShown = true
+        }
+        if (was.screen != null) {
+            pipe.router?.route(was.screen.toByteArray())
+            programStartedLocked(id, pipe)
+        }
+        dirtySessions.add(id)
+    }
+
+    private fun takeSnapshot(snapshots: SessionSnapshots, ifUsed: Boolean): SessionSnapshots.Result {
+        val states = synchronized(lock) {
+            pipes.filterKeys { it in backends }.mapValues { (_, pipe) ->
+                RunningState(working = pipe.commandOpen != null, screen = pipe.router?.screen?.programModes())
+            }
+        }
+        val result = snapshots.save(ifUsed)
+        if (result == SessionSnapshots.Result.Saved) {
+            synchronized(lock) {
+                metas.replaceAll { id, meta -> meta.copy(atSnapshot = states[id]) }
+                persistIndexLocked()
+            }
+            // At once: the app may be ended any moment now.
+            flushWrites()
+        }
+        return result
     }
 
     /** Starts the session's shell if it has none yet, at the screen's last size. */
@@ -298,7 +360,7 @@ class Workspace(
         pipe.builder = builder
         pipe.hidden = hidden
         pipe.loaded = true
-        if (_state.value.currentSessionId == id) {
+        if (_state.value.currentSessionId == id || id in comingBack) {
             ensureEngineLocked(id)
             backends[id]?.resize(lastRows, lastCols)
         }
@@ -413,6 +475,17 @@ class Workspace(
         // same place, relative to this output, as in the transcript, or a restart would show the
         // output under a different command than it was shown under before.
         synchronized(lock) { processBatchLocked(id, batch) }
+        answerProgram(id)
+    }
+
+    /**
+     * Sends the program the answers to what it asked the terminal. Outside the lock: a program that
+     * does not read what it is sent can hold up the writing, and nothing else may wait for that.
+     */
+    private fun answerProgram(id: Long) {
+        val (screen, backend) = synchronized(lock) { pipes[id]?.router?.screen to backends[id] }
+        val replies = screen?.takeReplies() ?: return
+        if (backend != null && (screen.altActive || backend.readsLines == false)) backend.write(replies)
     }
 
     private fun processBatchLocked(id: Long, batch: List<EngineEvent>) {
@@ -435,14 +508,22 @@ class Workspace(
         // A full-screen program's output is shown as its screen, so it is not journaled as transcript text.
         val chat = if (router == null || bytes.isEmpty()) bytes else router.route(bytes)
         val isFullScreen = router?.screen?.altActive == true
-        if (wasFullScreen != isFullScreen) AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
+        if (wasFullScreen != isFullScreen) {
+            AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
+            if (isFullScreen) programStartedLocked(id, pipe)
+        }
         if (chat.isNotEmpty()) {
             pipe.journal.append(JournalEvent.OutputArrived(chat))
             var ended = false
             var latestDir: String? = null
             for (event in pipe.parser.feed(chat)) {
                 event.applyTo(pipe.builder)
-                if (event is StreamEvent.CommandEnd) ended = true
+                if (event is StreamEvent.CommandEnd) {
+                    ended = true
+                    if (pipe.commandOpen != null) schedule?.ended(System.currentTimeMillis() - pipe.commandSince)
+                    pipe.commandOpen = null
+                    pipe.commandShown = false
+                }
                 if (event is StreamEvent.WorkingDirectory) latestDir = event.path
             }
             if (latestDir != null) {
@@ -453,13 +534,57 @@ class Workspace(
                 }
             }
             // Where the history may be cut later, without parting an answer from its command.
-            if (ended) pipe.journal.append(JournalEvent.AnswerEnded)
+            if (ended) {
+                pipe.journal.append(JournalEvent.AnswerEnded)
+                // Nothing a killed program had asked of the terminal is left for the next one.
+                if (!isFullScreen) router?.screen?.reset()
+            }
         }
         if (shellExited) {
             pipe.builder.applyCommandEnd(null)
+            pipe.commandOpen = null
+            pipe.commandShown = false
             restartShellLocked(id, exitCode)
         }
-        if (bytes.isNotEmpty() || shellExited) dirtySessions.add(id)
+        if (bytes.isNotEmpty() || shellExited) schedule?.used()
+        if (isFullScreen) dirtyScreens.add(id)
+        // The program's own drawing changes nothing in the chat.
+        if (chat.isNotEmpty() || shellExited || (wasFullScreen && !isFullScreen)) dirtySessions.add(id)
+        // Shown at once, not at the refresh's next turn: the program takes the screen's place.
+        if (isFullScreen && !wasFullScreen) refreshSession(id)
+    }
+
+    /** A program took the screen: its frames get a flow of their own, and its search is looked up. */
+    private fun programStartedLocked(id: Long, pipe: SessionPipe) {
+        val screen = pipe.router?.screen ?: return
+        val frames = MutableStateFlow(screen.snapshot())
+        pipe.frames = frames
+        pipe.program = ProgramScreen(frames)
+        // Looking through the running programs takes a moment, and output must not wait for it.
+        scope.launch(dispatcher) {
+            val search = findProgramSearch(id) ?: return@launch
+            synchronized(lock) {
+                if (pipe.frames !== frames) return@synchronized
+                pipe.program = ProgramScreen(frames, search)
+                refreshSession(id)
+            }
+        }
+    }
+
+    /** How to search in the program that has the session: by what runs there, else by the last command. */
+    private fun findProgramSearch(id: Long): ProgramSearch? {
+        val (backend, command) = synchronized(lock) { backends[id] to histories[id]?.lastOrNull() }
+        val running = backend?.foregroundPrograms().orEmpty().firstNotNullOfOrNull(ProgramSearch::of)
+        return running ?: command?.let(ProgramSearch::ofCommand)
+    }
+
+    /** Publishes what a full-screen program shows now. */
+    private fun showFrame(id: Long) {
+        val (screen, frames) = synchronized(lock) { pipes[id]?.router?.screen to pipes[id]?.frames }
+        if (screen == null || frames == null || !screen.altActive) return
+        frames.value = screen.snapshot()
+        // Held back while the program draws: looked at again, should it never say that it is done.
+        if (screen.holdsFrame) dirtyScreens.add(id)
     }
 
     /**
@@ -476,6 +601,9 @@ class Workspace(
         // This very worker is the one being replaced: it stops once this batch is done.
         val worker = backendJobs.remove(id)
         val restarted = lived >= MIN_SHELL_LIFE_MS
+        // Killed with all that ran in it: it goes on from the last snapshot, if that has it.
+        if (exitCode == KILLED && schedule != null) comingBack += id
+        if (!restarted) comingBack -= id
         if (restarted) attachEngine(id, _state.value.settings.shellPath)
         eventQueue.trySend(WorkspaceEvent.ShellExited(exitCode, restarted))
         worker?.cancel()
@@ -522,21 +650,35 @@ class Workspace(
             val current = _state.value.currentSessionId
             putAway += id
             _state.update { st -> st.copy(sessions = st.sessions.filter { it.id != id }) }
+            if (current == id) openWhenPutAway[id] = null
             when {
-                order.size <= 1 -> createSessionLocked()
+                order.size <= 1 -> {
+                    createSessionLocked()
+                    openWhenPutAway[id] = _state.value.currentSessionId
+                }
                 current == id -> neighbourOf(order, id)?.let { selectSession(it) }
             }
             persistIndexLocked()
         }
     }
 
-    /** Puts a session put away back in the list, where it was. */
+    /**
+     * Puts a session put away back in the list, where it was. If it was the open one, it is opened
+     * again, and a new session that took its place goes, unless it has been used.
+     */
     fun bringBackSession(id: Long) {
         synchronized(lock) {
             if (!putAway.remove(id) || id !in pipes) return
             refreshSession(id)
             val order = pipes.keys.toList()
             _state.update { st -> st.copy(sessions = st.sessions.sortedBy { order.indexOf(it.id) }) }
+            if (id in openWhenPutAway) {
+                val standIn = openWhenPutAway.remove(id)
+                selectSession(id)
+                if (standIn != null && histories[standIn].isNullOrEmpty() && metas[standIn]?.draft.isNullOrBlank()) {
+                    deleteSession(standIn)
+                }
+            }
             persistIndexLocked()
         }
     }
@@ -545,6 +687,7 @@ class Workspace(
         synchronized(lock) {
             if (id !in pipes) return
             putAway.remove(id)
+            openWhenPutAway.remove(id)
             // Pick the successor from the order before removal, among those still listed.
             val order = pipes.keys.filter { it == id || it !in putAway }
             val current = _state.value.currentSessionId
@@ -613,10 +756,17 @@ class Workspace(
         return true
     }
 
-    /** A full-screen program gets the typed text and Enter as raw input: no command bubble, no history. */
+    /**
+     * A full-screen program gets the typed text and Enter as raw input: no command bubble, no
+     * history. Text of several lines goes as a paste to a program that knows one, so that it does
+     * not indent each line again or take a line break for a key.
+     */
     private fun sendToFullScreen(id: Long): Boolean {
         val backend = backends[id] ?: return false
-        val text = metas[id]?.draft.orEmpty()
+        schedule?.used()
+        val typed = metas[id]?.draft.orEmpty().replace("\r\n", "\n").replace('\n', '\r')
+        val paste = '\r' in typed && pipes[id]?.router?.screen?.bracketedPaste == true
+        val text = if (paste) PASTE_START + typed.replace(PASTE_END, "") + PASTE_END else typed
         backend.write((text + "\r").toByteArray(Charsets.UTF_8))
         mutateMeta(id) { it.copy(draft = "") }
         return true
@@ -694,11 +844,39 @@ class Workspace(
     /** Raw bytes to the current shell, bypassing the draft (key row). */
     fun sendRaw(payload: String) {
         val id = _state.value.currentSessionId ?: return
-        val backend = synchronized(lock) {
+        val (backend, screen) = synchronized(lock) {
             ensureEngineLocked(id)
-            backends[id]
-        } ?: return
-        backend.write(payload.toByteArray(Charsets.UTF_8))
+            backends[id] to pipes[id]?.router?.screen
+        }
+        schedule?.used()
+        backend?.write((screen?.keyBytes(payload) ?: payload).toByteArray(Charsets.UTF_8))
+    }
+
+    /** Opens the search of the full-screen program itself. */
+    fun searchInProgram() {
+        val id = _state.value.currentSessionId ?: return
+        scope.launch(dispatcher) {
+            // Looked up again: another program may have taken over since the screen was given.
+            val search = findProgramSearch(id) ?: synchronized(lock) { pipes[id]?.program?.search } ?: return@launch
+            search.keys.forEachIndexed { index, keys ->
+                if (index > 0) delay(KEY_PAUSE_MS)
+                synchronized(lock) { backends[id] }?.write(keys.toByteArray(Charsets.UTF_8))
+            }
+        }
+    }
+
+    /**
+     * Whether what runs in the open chat's shell reads keys one by one. If not, the arrows and the
+     * like are the composer's: sent, they would wait in the shell's line and be glued to the front
+     * of the next command.
+     */
+    fun takesKeys(): Boolean {
+        val id = _state.value.currentSessionId ?: return false
+        return synchronized(lock) {
+            if (pipes[id]?.router?.screen?.altActive == true) return true
+            val lines = backends[id]?.readsLines
+            if (lines != null) !lines else _state.value.sessions.any { it.id == id && it.running }
+        }
     }
 
     fun onAreaResized(rows: Int, cols: Int) {
@@ -708,7 +886,10 @@ class Workspace(
         lastRows = safeRows
         lastCols = safeCols
         val (backend, screen) = synchronized(lock) { backends[id] to pipes[id]?.router?.screen }
+        // Told of the size it has, a program would only draw everything again.
+        if (screen != null && screen.rows == safeRows && screen.cols == safeCols) return
         screen?.resize(safeRows, safeCols)
+        if (screen?.altActive == true) dirtyScreens.add(id)
         backend?.resize(safeRows, safeCols)
     }
 
@@ -750,6 +931,18 @@ class Workspace(
                 JournalEvent.CommandSubmitted(seq = seq, text = text, timestampMs = System.currentTimeMillis()),
             )
             pipe.builder.applyCommandSubmitted(seq, text)
+            if (backend.reportsCommandEnds && pipe.commandOpen == null) {
+                pipe.commandOpen = seq
+                pipe.commandSince = System.currentTimeMillis()
+                scope.launch(dispatcher) {
+                    delay(RUNNING_SHOWN_AFTER_MS)
+                    synchronized(lock) {
+                        if (pipe.commandOpen != seq || pipes[id] !== pipe) return@synchronized
+                        pipe.commandShown = true
+                        refreshSession(id)
+                    }
+                }
+            }
             val history = histories.getOrPut(id) { mutableListOf() }
             history.add(text)
             if (history.size > HISTORY_CAP) history.removeAt(0)
@@ -758,10 +951,18 @@ class Workspace(
             refreshSession(id)
             seq
         }
+        schedule?.used()
         val payload = text.shellEval()
         AyanaLog.log("send", "command #$seq, ${payload.length} chars")
         backend.write(payload.toByteArray(Charsets.UTF_8))
         return true
+    }
+
+    private fun isWorking(): Boolean = synchronized(lock) { pipes.values.any { it.commandOpen != null } }
+
+    /** The app has left the screen: whatever has been done is saved now, while there is time. */
+    fun leftScreen() {
+        schedule?.left()
     }
 
     // ------------------------------------------------------------- favourites
@@ -1014,6 +1215,8 @@ class Workspace(
         wallpaperDimPct = wallpaperDimPct.coerceIn(0, 90),
         wallpaperBlurDp = wallpaperBlurDp.coerceIn(0, 40),
         longCommandSec = longCommandSec.coerceIn(3, 600),
+        // 0 stands for the size Ayana picks by itself.
+        programFontSizeSp = if (programFontSizeSp > 0f) programFontSizeSp.coerceIn(MIN_PROGRAM_FONT_SP, MAX_PROGRAM_FONT_SP) else 0f,
     )
 
     // ------------------------------------------------------------ persistence
@@ -1111,8 +1314,8 @@ class Workspace(
             pinnedAt = meta.pinnedAt,
             rawStream = rawStream,
             blocks = snapshot.blocks,
-            running = snapshot.running,
-            fullScreen = pipe.router?.screen?.takeIf { it.altActive }?.snapshot(),
+            running = snapshot.running || pipe.commandShown,
+            fullScreen = pipe.program?.takeIf { pipe.router?.screen?.altActive == true },
             directory = pipe.builder.workingDirectory?.let(::abbreviateHome),
             loaded = pipe.loaded,
             hasEarlier = pipe.loaded && pipe.hidden > 0,
@@ -1157,6 +1360,31 @@ class Workspace(
         _state.update { st -> st.copy(sessions = st.sessions.filter { it.id in pipes && it.id !in putAway }) }
     }
 
+    /**
+     * Sessions waiting to be shown anew. The first change is shown at once (after [settleMs], for
+     * what belongs to it to arrive too), those that follow at most every [intervalMs]; with nothing
+     * to show it sleeps.
+     */
+    private class Refresher(private val settleMs: Long, private val intervalMs: Long) {
+        private val dirty = ConcurrentHashMap.newKeySet<Long>()
+        private val signal = Channel<Unit>(Channel.CONFLATED)
+
+        fun add(id: Long) {
+            dirty.add(id)
+            signal.trySend(Unit)
+        }
+
+        suspend fun run(refresh: (List<Long>) -> Unit) {
+            for (change in signal) {
+                delay(settleMs)
+                val ids = dirty.toList()
+                dirty.removeAll(ids.toSet())
+                if (ids.isNotEmpty()) refresh(ids)
+                delay(intervalMs)
+            }
+        }
+    }
+
     private class RestoredSession(
         val meta: SessionMeta,
         val pipe: SessionPipe,
@@ -1166,15 +1394,32 @@ class Workspace(
 
     private companion object {
         const val INITIAL_ROWS = 24
+
+        /** Exit code of a shell killed by SIGKILL. */
+        const val KILLED = -9
+
+        /** How long programs may take to come back, before a new snapshot replaces the one they come from. */
+        const val COMING_BACK_MS = 15_000L
         /** A shell that ends sooner than this after starting is not started again. */
         const val MIN_SHELL_LIFE_MS = 3_000L
         const val INITIAL_COLS = 80
         const val HISTORY_CAP = 500
         const val SHARED_HISTORY_CAP = 2000
         const val REFRESH_INTERVAL_MS = 100L
+        /** At most this often a new frame of a full-screen program is shown. */
+        const val FRAME_INTERVAL_MS = 16L
+        /** The pieces of one frame come within moments of each other: long enough to show them as one. */
+        const val FRAME_SETTLE_MS = 4L
+        /** Between Escape and the next key, or a program takes the two for one key with Alt. */
+        const val KEY_PAUSE_MS = 80L
+        const val PASTE_START = "\u001B[200~"
+        const val PASTE_END = "\u001B[201~"
         /** How long a file write waits for newer changes of its kind, so a slider drag writes once. */
         const val WRITE_COALESCE_MS = 250L
         const val EVENT_QUEUE_CAPACITY = 16
+
+        /** How long a command that prints nothing runs before it shows as running. */
+        const val RUNNING_SHOWN_AFTER_MS = 400L
 
         /** How many commands of a chat, with their answers, are read when it is opened. */
         const val TAIL_PIECES = 40

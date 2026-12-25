@@ -34,6 +34,8 @@
 #include "ayana/stacks.h"
 #include "ayana/uaccess.h"
 #include "ayana/util.h"
+#include "ayana/errno.h"
+#include "syscall_nr_gen.h"
 
 #if defined(__aarch64__) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(siginfo_t) == 128, "aarch64 siginfo_t size");
@@ -79,39 +81,6 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 
 
 
-#define NR_DUP3           24
-#define NR_FCNTL          25
-#define NR_GETCWD         17
-#define NR_CHDIR          49
-#define NR_FTRUNCATE      46
-#define NR_OPENAT         56
-#define NR_CLOSE          57
-#define NR_READ           63
-#define NR_WRITE          64
-#define NR_PREAD64        67
-#define NR_READLINKAT     78
-#define NR_EXIT           93
-#define NR_EXIT_GROUP     94
-#define NR_TGKILL         131
-#define NR_RT_TGSIGQUEUE  240
-#define NR_SIGALTSTACK    132
-#define NR_RT_SIGACTION   134
-#define NR_RT_SIGPROCMASK 135
-#define NR_PRCTL          167
-#define NR_SOCKET         198
-#define NR_CONNECT        203
-#define NR_SENDTO         206
-#define NR_RECVFROM       207
-#define NR_SENDMSG        211
-#define NR_RECVMSG        212
-#define NR_GETPID         172
-#define NR_GETUID         174
-#define NR_GETGID         176
-#define NR_GETTID         178
-#define NR_MUNMAP         215
-#define NR_CLONE          220
-#define NR_MMAP           222
-#define NR_MADVISE        233
 #define MADV_DONTNEED_VAL 4L
 #define MADV_PAGEOUT_VAL  21L
 #define PROT_READ_V       1L
@@ -125,12 +94,6 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define MAP_ANONYMOUS_V        0x20L
 #define MAP_PRIVATE_V          0x02L
 #define PROT_EXEC_V            4L
-#define NR_STATX               291
-#define NR_MREMAP              216
-#define NR_MPROTECT       226
-#define NR_PRLIMIT64      261
-#define NR_SECCOMP        277
-#define NR_MEMFD_CREATE   279
 
 #define CLONE_VM_BIT      0x00000100ULL
 #define CLONE_VFORK_BIT   0x00004000ULL
@@ -138,7 +101,6 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define CLONE_THREAD_BIT  0x00010000ULL
 #define CLONE_PARENT_SETTID_BIT 0x00100000ULL
 #define CLONE_CHILD_SETTID_BIT  0x01000000ULL
-#define E_AGAIN           11L
 #define AYANA_FD_CEILING_CAP 65536ULL
 
 #define AT_FDCWD_VAL       -100L
@@ -147,14 +109,11 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define O_NOFOLLOW_VAL        0100000L
 #define O_CLOEXEC_VAL      02000000L
 #define O_PATH_VAL         010000000L
-#define NR_GETCWD          17
-#define NR_OPENAT2         437
 #define AT_PAGESZ_TAG      6ULL
 #define AT_NULL_TAG        0ULL
 #define PR_SET_NNP         38L
 #define SECCOMP_SET_FILTER 1L
 #define RLIMIT_NOFILE_ID   7L
-#define E_INTR             4L
 
 struct k_rlimit64 { uint64_t rlim_cur, rlim_max; };
 
@@ -291,6 +250,10 @@ void rt_keeper_release_proc(struct ayana_thread_slot *slot, uint64_t tok) {
   (void)ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
 }
 
+/* --restore-root when that tree cannot come back: this one starts in its place
+ * and takes the number the keeper has kept for it. */
+static uint32_t g_kept_vpid;
+
 static __attribute__((noinline))
 int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
                                    uint64_t reserve_tok) {
@@ -298,8 +261,8 @@ int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
   struct ayana_keeper_syscalls knrs = {
       NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
   };
-  long crc = ayana_keeper_conn_connect(&slot->keeper, g_init_keeper_sock, g_init_keeper_sock_len,
-                                       ayana_gate, &knrs);
+  long crc = ayana_keeper_conn_connect_wait(&slot->keeper, g_init_keeper_sock, g_init_keeper_sock_len,
+                                            ayana_gate, &knrs, NR_NANOSLEEP);
   if (crc < 0) return (int)crc;
 
   if (slot->keeper_rfd < 0) {
@@ -330,6 +293,11 @@ int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
     struct ayana_keeper_ident ident;
     ayana_memset(&rep, 0, sizeof(rep));
     ayana_min_build_proc_req(&slot->thread, op, reserve_tok, &req, &ident);
+    if (g_kept_vpid != 0u) {
+      req.pid_virt = g_kept_vpid;
+      req.flags = AYANA_KPROC_F_PLACE;
+      g_kept_vpid = 0u;
+    }
     struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
     long rrc = ayana_keeper_conn_rpc_io(&slot->keeper, &req, &ident, (uint32_t)sizeof(ident), &rep,
                                         NULL, 0u, NULL, NULL, ayana_gate, &mnrs);
@@ -945,7 +913,7 @@ static void rt_sig_trampoline(int sig, siginfo_t *si, void *uctx_v, struct ayana
       uint64_t ucmask = 0ULL;
       ayana_memcpy(&ucmask, &uc->uc_sigmask, sizeof(ucmask));
       long rq = ayana_sig_requeue_overflow(t, sig, (const struct ayana_siginfo_raw *)si,
-                                           &ucmask, NR_RT_TGSIGQUEUE, NR_TGKILL);
+                                           &ucmask, NR_RT_TGSIGQUEUEINFO, NR_TGKILL);
       ayana_memcpy(&uc->uc_sigmask, &ucmask, sizeof(ucmask));
       if (rq < 0) {
         if (__atomic_exchange_n(&g_sig_drop_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -1259,7 +1227,7 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
       /* A tracer must see the signal first: let the kernel deliver it again, now
        * at the program's own instruction. Signals stay blocked until the return. */
       uint64_t held = 0ULL;
-      if (ayana_sig_requeue_overflow(t, def.sig, &def.info, &held, NR_RT_TGSIGQUEUE, NR_TGKILL) >= 0) {
+      if (ayana_sig_requeue_overflow(t, def.sig, &def.info, &held, NR_RT_TGSIGQUEUEINFO, NR_TGKILL) >= 0) {
         requeued = 2;
         continue;
       }
@@ -1276,7 +1244,7 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
   slot->sig.deliver_all = 1u;
   while (ayana_sig_defer_pop_unblocked(&slot->sig, t->header, &rest)) {
     uint64_t held = 0ULL;
-    (void)ayana_sig_requeue_overflow(t, rest.sig, &rest.info, &held, NR_RT_TGSIGQUEUE, NR_TGKILL);
+    (void)ayana_sig_requeue_overflow(t, rest.sig, &rest.info, &held, NR_RT_TGSIGQUEUEINFO, NR_TGKILL);
   }
   slot->sig.deliver_all = 0u;
   return requeued;
@@ -1787,15 +1755,16 @@ long rt_open_initial_elf(int from_token, uint64_t reserved_floor,
   return fd;
 }
 
-/* Snapshots are switched per container by a file only the keeper writes. */
+/* Snapshots are on unless the container says otherwise, with a file only the
+ * keeper writes. */
 static uint32_t rt_snapshots_enabled(int32_t root_fd) {
   if (root_fd < 0) return 0u;
   long fd = ayana_gate(NR_OPENAT, root_fd,
-                       (long)(uintptr_t)".ayana/snapshots/" AYANA_COLD_ENABLED_NAME,
+                       (long)(uintptr_t)".ayana/snapshots/" AYANA_COLD_OFF_NAME,
                        O_PATH_VAL | O_NOFOLLOW_VAL | O_CLOEXEC_VAL, 0, 0, 0);
-  if (fd < 0) return 0u;
+  if (fd < 0) return fd == -2L /* ENOENT */ ? 1u : 0u;
   ayana_gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
-  return 1u;
+  return 0u;
 }
 
 /* Return addresses signed with this exec's random keys would kill the process
@@ -1916,8 +1885,7 @@ int rt_cold_keep_command(struct ayana_cold_env *e, int argc, char **argv, char *
   int options = 1;
   for (int i = 0; i < argc; i++) {
     if (options && i > 0 && ayana_strcmp(argv[i], "--") == 0) options = 0;
-    if (options && i > 0 && (ayana_strcmp(argv[i], "--restore") == 0 ||
-                             ayana_strcmp(argv[i], "--restore-root") == 0)) {
+    if (options && i > 0 && ayana_strcmp(argv[i], "--restore") == 0) {
       i++;
       continue;
     }
@@ -2212,6 +2180,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
     if (restore_root == 0u && as_pid1) restore_root = 1u;
     restoring = rt_cold_prepare(restore_sel, restore_root, root_fd, reserved_floor, page_size, argc, argv, envp);
   }
+  if (!restoring) g_kept_vpid = restore_root;
 
   struct ayana_header_page *hdr = (struct ayana_header_page *)(uintptr_t)AYANA_HEADER_ADDR_64;
   struct ayana_proc_public *pub = (struct ayana_proc_public *)(uintptr_t)AYANA_PUBLIC_STATE_ADDR_64;

@@ -6,13 +6,10 @@
  */
 #include "ayana/vfd.h"
 #include "ayana/util.h"
+#include "ayana/errno.h"
 
 #define SOL_SOCKET_V   1L
 #define SO_COOKIE_V    57L
-#define E_NOENT        2
-#define E_BADF         9
-#define E_INVAL        22
-#define E_NOPROTOOPT   92
 
 #if defined(__aarch64__)
 #define FSTAT_DEV_OFF  0u

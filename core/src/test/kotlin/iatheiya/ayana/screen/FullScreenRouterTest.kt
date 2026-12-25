@@ -28,4 +28,62 @@ class FullScreenRouterTest {
         assertEquals("after", back)
         assertFalse(router.screen.altActive)
     }
+
+    @Test
+    fun `what a program sets and asks before it takes the screen counts`() {
+        val router = router()
+        val sent = "\u001B[?2004h\u001B[?1h\u001B]11;?\u0007\u001B[6n\u001BP+q4d73\u001B\\"
+        assertEquals(sent, router.route((sent + "\u001B[?1049h").toByteArray()).decodeToString())
+
+        assertTrue(router.screen.bracketedPaste)
+        assertTrue(router.screen.applicationCursorKeys)
+        assertEquals(
+            "\u001B]11;rgb:0000/0000/0000\u0007\u001B[1;1R\u001BP0+r\u001B\\",
+            router.screen.takeReplies()?.decodeToString(),
+        )
+    }
+
+    @Test
+    fun `chat text never reaches the program's screen`() {
+        val router = router()
+        router.route("one\u001B[2;2Htwo\u001B[?1049h\u001B[1;1Hx".toByteArray())
+        assertEquals("x", router.screen.snapshot().rows[0])
+        assertEquals("", router.screen.snapshot().rows[1])
+    }
+
+    @Test
+    fun `one after another in one piece`() {
+        val router = router()
+        val chat = router.route("a\u001B[?1049hX\u001B[?1049lb\u001B[?1049hY\u001B[?1049lc".toByteArray()).decodeToString()
+        assertEquals("abc", chat)
+        assertFalse(router.screen.altActive)
+    }
+
+    @Test
+    fun `a killed program loses the screen when the shell is back`() {
+        val router = router()
+        router.route("\u001B[?1049h\u001B[?1hdrawn".toByteArray())
+        val chat = router.route("more\u001B]133;D;137\u0007\u001B]7;/root\u0007".toByteArray()).decodeToString()
+
+        assertEquals("\u001B]133;D;137\u0007\u001B]7;/root\u0007", chat)
+        assertFalse(router.screen.altActive)
+        assertFalse(router.screen.applicationCursorKeys)
+    }
+
+    @Test
+    fun `however the output is cut, the chat gets all of its own and the program all of its`() {
+        val whole = "start\u001B[31m\u4F60\u001B]7;/a/b\u001B\\\u001B[?1h\u001B[?1049h\u001B[2;3Hdrawn\u001B[?1l\u001B[?1049lend\u001B[0m\n".toByteArray()
+        for (size in 1..whole.size) {
+            val router = router()
+            val chat = java.io.ByteArrayOutputStream()
+            var drawn = false
+            for (at in whole.indices step size) {
+                chat.write(router.route(whole.copyOfRange(at, minOf(at + size, whole.size))))
+                drawn = drawn || router.screen.snapshot().rows[1] == "  drawn"
+            }
+            assertEquals("start\u001B[31m\u4F60\u001B]7;/a/b\u001B\\\u001B[?1hend\u001B[0m\n", chat.toByteArray().decodeToString())
+            assertFalse(router.screen.altActive)
+            if (size < 6) assertTrue(drawn)
+        }
+    }
 }

@@ -10,6 +10,7 @@ import androidx.activity.viewModels
 import iatheiya.ayana.ui.MainViewModel
 import iatheiya.ayana.ui.main.MainScreen
 import iatheiya.ayana.ui.theme.AyanaTheme
+import iatheiya.ayana.util.FrameWatch
 
 class MainActivity : ComponentActivity() {
 
@@ -23,6 +24,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+        FrameWatch.on(window)
         setContent {
             AyanaTheme {
                 MainScreen(viewModel)

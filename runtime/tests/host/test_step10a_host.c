@@ -6,9 +6,7 @@
  *   S10a-3: /proc/ayana/ctl VFD access control (CAP_SYS_ADMIN required for write)
  *   S10a-4: /proc/ayana/ctl status, cache stats, cache clear (regular .sites only,
  *           rejects symlinks), invalid command rejection (-EINVAL)
- *   S10a-5: Full + incremental container snapshot save/list/delete via keeper
- *           (verifies on-disk .aysn header, RLE compression, incremental page
- *           deduplication, mutation detection, and runtime window exclusion)
+ *   S10a-5: Container snapshot save/list/delete via keeper
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -194,10 +192,11 @@ static void test_s10a_1_primitives(void) {
   h.generation = 1u;
   h.page_size = 4096u;
   int v_ok = (ayana_snap_validate_header(&h) == 0);
-  h.flags = AYANA_SNAP_F_INCREMENTAL;
-  int v_inc_no_parent = (ayana_snap_validate_header(&h) < 0);
-  h.parent_gen = 1u;
-  int v_inc_ok = (ayana_snap_validate_header(&h) == 0);
+  h.version = AYANA_SNAP_VERSION - 1u;
+  int v_other = (ayana_snap_validate_header(&h) < 0);
+  h.version = AYANA_SNAP_VERSION + 1u;
+  v_other &= (ayana_snap_validate_header(&h) < 0);
+  h.version = AYANA_SNAP_VERSION;
   h.magic = 0xdeadbeefu;
   int v_bad_magic = (ayana_snap_validate_header(&h) < 0);
   int ex_win = ayana_snap_is_excluded_vma(AYANA_WINDOW_BASE_64 + 0x1000ULL,
@@ -206,7 +205,7 @@ static void test_s10a_1_primitives(void) {
   int ex_guest = ayana_snap_is_excluded_vma(0x5500000000ULL, 0x5500010000ULL,
                                             AYANA_WINDOW_BASE_64, AYANA_WINDOW_SIZE_64);
   check("s10a-1c: header validation & runtime window exclusion invariants",
-        v_ok && v_inc_no_parent && v_inc_ok && v_bad_magic && ex_win == 1 && ex_guest == 0);
+        v_ok && v_other && v_bad_magic && ex_win == 1 && ex_guest == 0);
 }
 
 static void test_s10a_2_to_5_keeper_ctl_and_snapshots(void) {
@@ -339,58 +338,24 @@ static void test_s10a_2_to_5_keeper_ctl_and_snapshots(void) {
         keep_ok && rc_bad == -EINVAL);
   unlink(f_sym); unlink(f_other); rmdir(cdir);
 
-  /* S10a-5: Full + incremental snapshot save, mutation delta, list, delete */
-  uint32_t ps = (uint32_t)sysconf(_SC_PAGESIZE);
-  uint8_t *probe_mem = (uint8_t *)mmap(NULL, (size_t)ps * 4u, PROT_READ | PROT_WRITE,
-                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  int pm_ok = (probe_mem != MAP_FAILED);
-  if (pm_ok) {
-    memset(probe_mem, 0, ps);                     /* page 0: all zero */
-    memset(probe_mem + ps, 0xaa, ps);             /* page 1: RLE compressible */
-    uint32_t rng = 0x98765432u;
-    for (uint32_t i = 0u; i < ps; i++) {          /* page 2: incompressible */
-      rng = rng * 1664525u + 1013904223u;
-      probe_mem[ps * 2u + i] = (uint8_t)(rng >> 24);
-    }
-    memset(probe_mem + ps * 3u, 0x33, ps);        /* page 3: will mutate before gen=3 */
-  }
-
-  char r_s1[1024], r_s2[1024], r_s3[1024], r_ls[2048], r_d2[256], r_ls2[2048], r_da[256];
+  /* S10a-5: snapshot save, list, delete */
+  char r_s1[1024], r_s2[1024], r_ls[2048], r_d1[256], r_ls2[2048], r_da[256];
   long rc_s1 = ctl_exec(&t, "snapshot save full", r_s1, sizeof(r_s1));
-  long rc_s2 = ctl_exec(&t, "snapshot save inc", r_s2, sizeof(r_s2));
-  if (pm_ok) probe_mem[ps * 3u + 17u] ^= 0xffu; /* mutate 1 byte on page 3 */
-  long rc_s3 = ctl_exec(&t, "snapshot save inc", r_s3, sizeof(r_s3));
+  long rc_s2 = ctl_exec(&t, "snapshot save", r_s2, sizeof(r_s2));
+  long rc_inc = ctl_exec(&t, "snapshot save inc", r_bad, sizeof(r_bad));
   long rc_ls = ctl_exec(&t, "snapshot list", r_ls, sizeof(r_ls));
-  long rc_d2 = ctl_exec(&t, "snapshot delete 2", r_d2, sizeof(r_d2));
+  long rc_d1 = ctl_exec(&t, "snapshot delete 2", r_d1, sizeof(r_d1));
   long rc_d_miss = ctl_exec(&t, "snapshot delete 999", r_bad, sizeof(r_bad));
   long rc_ls2 = ctl_exec(&t, "snapshot list", r_ls2, sizeof(r_ls2));
   long rc_da = ctl_exec(&t, "snapshot delete all", r_da, sizeof(r_da));
+  check("s10a-5: snapshot save/list/delete works end-to-end, a new one takes the place of the last",
+        rc_s1 > 0 && strstr(r_s1, "gen=1 consistent=yes procs=1") != NULL &&
+        rc_s2 > 0 && strstr(r_s2, "gen=2 consistent=yes procs=1") != NULL && rc_inc == -EINVAL &&
+        rc_ls > 0 && strstr(r_ls, "snapshots=1") != NULL && strstr(r_ls, "gen=1 ") == NULL &&
+        rc_d1 > 0 && strstr(r_d1, "deleted=1") != NULL && rc_d_miss == -ENOENT &&
+        rc_ls2 > 0 && strstr(r_ls2, "snapshots=0") != NULL &&
+        rc_da > 0 && strstr(r_da, "deleted=0") != NULL);
 
-  /* Parse key fields from snapshot outputs */
-  unsigned long long s1_chg = 0, s1_zero = 0, s1_raw = 0, s1_cmp = 0;
-  unsigned long long s2_chg = 0, s2_same = 0;
-  unsigned long long s3_chg = 0, s3_same = 0;
-  int p1 = (sscanf(strstr(r_s1, "changed=") ? strstr(r_s1, "changed=") : "",
-                   "changed=%llu zero=%llu same=%*u raw_bytes=%llu compressed_bytes=%llu",
-                   &s1_chg, &s1_zero, &s1_raw, &s1_cmp) == 4);
-  int p2 = (sscanf(strstr(r_s2, "changed=") ? strstr(r_s2, "changed=") : "",
-                   "changed=%llu zero=%*u same=%llu", &s2_chg, &s2_same) == 2);
-  int p3 = (sscanf(strstr(r_s3, "changed=") ? strstr(r_s3, "changed=") : "",
-                   "changed=%llu zero=%*u same=%llu", &s3_chg, &s3_same) == 2);
-
-  check("s10a-5: full + incremental snapshot save/list/delete works end-to-end with compression & dedup",
-        pm_ok && rc_s1 > 0 && strstr(r_s1, "gen=1 kind=full consistent=yes parent=0 procs=1") != NULL &&
-        p1 && s1_chg > 0ULL && s1_zero >= 1ULL && s1_cmp < s1_raw &&
-        rc_s2 > 0 && strstr(r_s2, "gen=2 kind=inc consistent=yes parent=1") != NULL &&
-        p2 && s2_same > 0ULL && s2_chg < s1_chg &&
-        rc_s3 > 0 && strstr(r_s3, "gen=3 kind=inc consistent=yes parent=2") != NULL &&
-        p3 && s3_same > 0ULL && s3_chg >= 1ULL &&
-        rc_ls > 0 && strstr(r_ls, "snapshots=3") != NULL &&
-        rc_d2 > 0 && strstr(r_d2, "deleted=1") != NULL && rc_d_miss == -ENOENT &&
-        rc_ls2 > 0 && strstr(r_ls2, "snapshots=2") != NULL && strstr(r_ls2, "gen=2") == NULL &&
-        rc_da > 0 && strstr(r_da, "deleted=2") != NULL);
-
-  if (pm_ok) munmap(probe_mem, (size_t)ps * 4u);
   if (shfd >= 0) close(shfd);
   ayana_keeper_conn_close(&kc, translated_gate, 57);
   if (kp > 0) { kill(kp, SIGTERM); waitpid(kp, NULL, 0); }

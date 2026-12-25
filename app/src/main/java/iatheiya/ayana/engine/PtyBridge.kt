@@ -28,7 +28,13 @@ internal object PtyBridge {
     /** Blocking read. Returns the number of bytes, or -1 on EOF/error. */
     external fun readPty(fd: Int, buffer: ByteArray): Int
 
+    /** 1 while the terminal hands input over in whole lines, 0 while key by key, -1 when unknown. */
+    external fun readsLines(fd: Int): Int
+
     external fun resizePty(fd: Int, pid: Int, rows: Int, cols: Int)
+
+    /** The process group that has the terminal now, or -1. */
+    external fun foregroundGroup(fd: Int): Int
 
     external fun killProcessGroup(pid: Int, sig: Int)
 

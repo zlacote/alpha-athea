@@ -99,4 +99,34 @@ class SgrStateTest {
         sgr.applySgr("nonsense;31")
         assertEquals(Rgb(0xFFCC0000), sgr.foreground)
     }
+
+    @Test
+    fun `numbers joined by colons belong together`() {
+        val sgr = SgrState()
+        sgr.applySgr("4:3;38:2::1:2:3;48:5:196;58:2::9:9:9")
+        assertTrue(sgr.underline)
+        assertEquals(Rgb(0xFF010203), sgr.foreground)
+        assertEquals(Rgb(0xFFFF0000), sgr.background)
+        assertFalse(sgr.bold)
+        sgr.applySgr("4:0;38:2:4:5:6")
+        assertFalse(sgr.underline)
+        assertEquals(Rgb(0xFF040506), sgr.foreground)
+    }
+
+    @Test
+    fun `the colour of an underline is not taken for attributes`() {
+        val sgr = SgrState()
+        sgr.applySgr("58;5;1;58;2;3;4;7;9")
+        assertFalse(sgr.bold || sgr.italic || sgr.underline || sgr.reverse)
+        assertTrue(sgr.strikethrough)
+    }
+
+    @Test
+    fun `an empty number is a zero`() {
+        val sgr = SgrState()
+        sgr.applySgr("1")
+        sgr.applySgr(";31")
+        assertFalse(sgr.bold)
+        assertEquals(Rgb(0xFFCC0000), sgr.foreground)
+    }
 }

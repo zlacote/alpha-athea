@@ -70,6 +70,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -141,27 +142,17 @@ internal fun CommandBubble(
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val textWidthPx = with(density) { (maxWidth - Ui.bubblePaddingH * 2).roundToPx() }.coerceAtLeast(1)
-    // A message past [BUBBLE_MEASURE_CHARS] is long however it wraps, and is not laid out whole
+    // A message past [MEASURE_CHARS] is long however it wraps, and is not laid out whole
     // just to count its lines: that, each time it scrolled into view, was what made the chat
     // stutter near one. A shorter one is measured once and remembered, not at every showing.
-    val huge = block.text.length > BUBBLE_MEASURE_CHARS
     val shownLines = remember(block.text, bubbleStyle, textWidthPx) {
-        if (huge) {
-            Int.MAX_VALUE
-        } else {
-            val key = BubbleLinesKey(block.text, bubbleStyle, textWidthPx)
-            bubbleLineCounts[key] ?: measurer.measure(
-                AnnotatedString(block.text),
-                bubbleStyle,
-                constraints = androidx.compose.ui.unit.Constraints(maxWidth = textWidthPx),
-            ).lineCount.also { bubbleLineCounts[key] = it }
-        }
+        linesShown(block.text, bubbleStyle, textWidthPx, measurer)
     }
     val collapsible = shownLines > previewLines
     val text = remember(block.text, query, currentAt) { AnnotatedString(block.text).withSearchHighlights(query, currentAt) }
     // Folded, only the start is shown: only the start is laid out, however long the message is.
     val preview = remember(text, previewLines) {
-        val room = previewLines * BUBBLE_PREVIEW_LINE_CHARS
+        val room = previewLines * PREVIEW_LINE_CHARS
         if (text.length > room) text.subSequence(0, room) else text
     }
     // In a box that scrolls inside, the match is brought into view in the box.
@@ -452,19 +443,35 @@ private fun BubblePieces(
     }
 }
 
-/** What a message's line count is known by: its words, how they are set, and the width they wrap in. */
-private data class BubbleLinesKey(val text: String, val style: androidx.compose.ui.text.TextStyle, val width: Int)
-
-/** Line counts of messages already measured, so scrolling back to one does not measure it again. */
-private val bubbleLineCounts = object : LinkedHashMap<BubbleLinesKey, Int>(64, 0.75f, true) {
-    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BubbleLinesKey, Int>?): Boolean = size > BUBBLE_LINE_COUNTS_KEPT
+/** How many lines [text] takes on screen, wrapped in [width]; as many as can be for a very long one. */
+private fun linesShown(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle,
+    width: Int,
+    measurer: androidx.compose.ui.text.TextMeasurer,
+): Int {
+    if (text.length > MEASURE_CHARS) return Int.MAX_VALUE
+    val key = ShownLinesKey(text, style, width)
+    return shownLineCounts[key] ?: measurer.measure(
+        AnnotatedString(text),
+        style,
+        constraints = androidx.compose.ui.unit.Constraints(maxWidth = width),
+    ).lineCount.also { shownLineCounts[key] = it }
 }
 
-/** Past this many characters a message is long however it wraps, and is never measured whole. */
-private const val BUBBLE_MEASURE_CHARS = 4_000
-/** Characters a line of a folded message can hold at most, for the start that is laid out. */
-private const val BUBBLE_PREVIEW_LINE_CHARS = 400
-private const val BUBBLE_LINE_COUNTS_KEPT = 512
+/** What a text's line count is known by: its words, how they are set, and the width they wrap in. */
+private data class ShownLinesKey(val text: String, val style: androidx.compose.ui.text.TextStyle, val width: Int)
+
+/** Line counts of texts already measured, so scrolling back to one does not measure it again. */
+private val shownLineCounts = object : LinkedHashMap<ShownLinesKey, Int>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ShownLinesKey, Int>?): Boolean = size > LINE_COUNTS_KEPT
+}
+
+/** Past this many characters a text is long however it wraps, and is never measured whole. */
+private const val MEASURE_CHARS = 4_000
+/** Characters a line of a folded text can hold at most, for the start that is laid out. */
+private const val PREVIEW_LINE_CHARS = 400
+private const val LINE_COUNTS_KEPT = 512
 
 @Composable
 internal fun OutputPanel(
@@ -481,12 +488,14 @@ internal fun OutputPanel(
     jumpToBottom: Flow<Unit>,
     /** The height it had as separate pieces, when it was shown that way just before; read once. */
     glideFrom: () -> Int? = { null },
+    /** Whether it was a hand that folded those pieces into this. */
+    foldedByHand: () -> Boolean = { false },
     onToggle: () -> Unit,
     onCopy: (String) -> Unit,
 ) {
     // A fold by hand keeps the top in place; the one Ayana makes as a command goes out glides with it.
-    var foldByHand by remember { mutableStateOf(false) }
     val startHeight = remember { glideFrom() }
+    var foldByHand by remember { mutableStateOf(startHeight != null && foldedByHand()) }
     val toggle = {
         foldByHand = true
         onToggle()
@@ -522,15 +531,23 @@ internal fun OutputPanel(
             )
         }
 
-        val plainText = if (block.running) block.text else block.text.trimCommand()
+        val plainText = remember(block.styled, block.running) { if (block.running) block.text else block.text.trimCommand() }
         // Trailing newlines are trimmed for display; running output keeps its tail as-is.
         val displayAnnotated = remember(block.styled, block.running) {
             (if (block.running) block.styled else block.styled.trimTrailingNewlines()).toAnnotated()
         }
         // Fast line count without allocating list (huge text 1.2M would allocate 20k strings)
-        val lineCount = plainText.count { it == '\n' } + 1
-        // Folds to the same number of lines as a message (Settings → Output).
-        val collapsible = lineCount > previewLines && !block.running
+        val lineCount = remember(plainText) { plainText.count { it == '\n' } + 1 }
+        // Folds to the same number of lines as a message (Settings → Output). They are the lines it
+        // takes on screen, as for a message: an answer in one long line, wrapped into twenty, had
+        // no way to fold.
+        val outputStyle = codeStyle()
+        val measurer = rememberTextMeasurer()
+        val textWidth = LocalWindowInfo.current.containerSize.width - with(LocalDensity.current) { (Ui.outputPaddingH * 2).roundToPx() }
+        val collapsible = !block.running && (
+            lineCount > previewLines ||
+                remember(plainText, outputStyle, textWidth) { linesShown(plainText, outputStyle, textWidth.coerceAtLeast(1), measurer) } > previewLines
+        )
 
         if (collapsed && collapsible) {
             // The first lines, as a message folds: what the answer starts with, the rest below the
@@ -538,14 +555,16 @@ internal fun OutputPanel(
             val firstLines = remember(displayAnnotated, previewLines) {
                 var end = -1
                 repeat(previewLines) { end = displayAnnotated.text.indexOf('\n', end + 1).takeIf { it >= 0 } ?: displayAnnotated.length }
-                displayAnnotated.subSequence(0, end.coerceIn(0, displayAnnotated.length))
+                displayAnnotated.subSequence(0, end.coerceIn(0, minOf(displayAnnotated.length, previewLines * PREVIEW_LINE_CHARS)))
             }
             // Fade at the bottom: suggests more content, tap to expand. The text itself fades out, so
             // a wallpaper behind it is not covered by a black band.
             Text(
                 text = firstLines,
-                style = codeStyle(),
+                style = outputStyle,
                 color = MaterialTheme.colorScheme.onBackground,
+                maxLines = previewLines,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
                 modifier = Modifier.fadeOutBottom(Ui.fadeHeight),
             )
         } else if (virtualizeEnabled && lineCount > Ui.hugeLinesThreshold) {
@@ -627,7 +646,7 @@ internal fun OutputFooter(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .clip(ButtonDefaults.textShape)
-                .background(pressWash(copySource)),
+                .pressWash(copySource),
         ) {
             DoneFlashIcon(
                 Icons.Default.ContentCopy,

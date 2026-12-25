@@ -521,6 +521,8 @@ int main(void) {
           row_of(&v, p3.pid, &r2) && r2.uid == 1000u && r2.euid == 1001u);
     pid_t dead = p1.pid;
     finish(&p1);
+    /* Until the keeper has heard of the end, the number is still that child's. */
+    for (int i = 0; i < 500 && row_of(&v, dead, &r1); i++) usleep(10000);
     check("born: nobody left to name", report_child((uint32_t)dead, &gone) == -ESRCH && gone == 0u);
     finish(&p2);
     finish(&p3);

@@ -206,6 +206,16 @@ Java_iatheiya_ayana_engine_PtyBridge_readPty(JNIEnv *env, jobject thiz,
     return (n < 0) ? -1 : (jint) n;
 }
 
+JNIEXPORT jint JNICALL
+Java_iatheiya_ayana_engine_PtyBridge_readsLines(JNIEnv *env, jobject thiz, jint fd) {
+    (void) env;
+    (void) thiz;
+    /* Asked of the master, the kernel answers for the program's side. */
+    struct termios tio;
+    if (fd < 0 || tcgetattr((int) fd, &tio) != 0) return -1;
+    return (tio.c_lflag & ICANON) ? 1 : 0;
+}
+
 JNIEXPORT void JNICALL
 Java_iatheiya_ayana_engine_PtyBridge_resizePty(JNIEnv *env, jobject thiz,
                                                jint fd, jint pid,
@@ -222,6 +232,14 @@ Java_iatheiya_ayana_engine_PtyBridge_resizePty(JNIEnv *env, jobject thiz,
             kill((pid_t) pid, SIGWINCH);
         }
     }
+}
+
+/* The process group that has the terminal now, or -1. */
+JNIEXPORT jint JNICALL
+Java_iatheiya_ayana_engine_PtyBridge_foregroundGroup(JNIEnv *env, jobject thiz, jint fd) {
+    (void) env;
+    (void) thiz;
+    return (jint) tcgetpgrp((int) fd);
 }
 
 JNIEXPORT void JNICALL

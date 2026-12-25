@@ -5,10 +5,7 @@
  */
 #include "ayana/ns_pid.h"
 #include "ayana/util.h"
-
-#define E_PERM  1
-#define E_SRCH  3
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 #define SIGCONT_V 18
 

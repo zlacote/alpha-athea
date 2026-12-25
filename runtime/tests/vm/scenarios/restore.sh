@@ -16,7 +16,7 @@ term() { # <script> <output> <rt options ...> -- <program ...>
 }
 
 start_keeper
-ctl "snapshot enable" > $W/e; [ -e $R/.ayana/snapshots/enabled ]; check "snapshots are on" $? 0
+ctl "snapshot enable" > $W/e; [ ! -e $R/.ayana/snapshots/off ]; check "snapshots are on" $? 0
 
 cat > $W/s1 <<'X'
 W 1500

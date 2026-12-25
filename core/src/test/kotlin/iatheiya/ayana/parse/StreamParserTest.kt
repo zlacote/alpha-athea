@@ -191,4 +191,17 @@ class StreamParserTest {
             events,
         )
     }
+
+    @Test
+    fun `questions about key codes do not show in the chat`() {
+        val events = StreamParser().feed("a\u001BP+q4d73\u001B\\b\u001B_Gi=1\u0007c".toByteArray())
+        assertEquals("abc", events.filterIsInstance<StreamEvent.Text>().joinToString("") { it.value })
+    }
+
+    @Test
+    fun `a string never closed does not swallow the end of its command`() {
+        val events = StreamParser().feed("a\u001BXjunk\u001B]133;D;3\u0007b".toByteArray())
+        assertEquals(StreamEvent.CommandEnd(3), events.filterIsInstance<StreamEvent.CommandEnd>().single())
+        assertEquals("ab", events.filterIsInstance<StreamEvent.Text>().joinToString("") { it.value })
+    }
 }

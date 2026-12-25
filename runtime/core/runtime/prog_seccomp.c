@@ -6,9 +6,7 @@
  */
 #include "ayana/prog_seccomp.h"
 #include "ayana/util.h"
-
-#define E_INVAL 22
-#define E_NOMEM 12
+#include "ayana/errno.h"
 
 /* Classic BPF instruction classes and fields (<linux/bpf_common.h>). */
 #define BPF_CLASS(code) ((code) & 0x07u)

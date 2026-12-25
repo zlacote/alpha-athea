@@ -47,6 +47,9 @@ class StreamParser {
     private val csiBuffer = StringBuilder()
     private val oscBuffer = StringBuilder()
 
+    /** The string being read is not an operating system command: only its end matters. */
+    private var oscIgnored = false
+
     private val sgr = SgrState()
 
     /** Style for printable text; rebuilt only when an SGR sequence changes it. */
@@ -113,6 +116,14 @@ class StreamParser {
             }
             ']' -> {
                 oscBuffer.setLength(0)
+                oscIgnored = false
+                state = State.OSC
+            }
+            // Other strings (a question about a key code, a picture) end the same way and say
+            // nothing to a chat.
+            'P', '_', '^', 'X' -> {
+                oscBuffer.setLength(0)
+                oscIgnored = true
                 state = State.OSC
             }
             '(', ')' -> state = State.CHARSET
@@ -139,13 +150,16 @@ class StreamParser {
                 handleOsc(oscBuffer.toString())
             }
             ESC -> state = State.OSC_ESC
-            else -> oscBuffer.append(ch)
+            else -> if (!oscIgnored) oscBuffer.append(ch)
         }
     }
 
     private fun stepOscEsc(ch: Char) {
+        // An escape that does not end the string breaks it off and begins its own sequence: a
+        // string never closed must not take the end of its command with it.
+        if (ch != '\\') return stepEsc(ch)
         state = State.NORMAL
-        if (ch == '\\') handleOsc(oscBuffer.toString())
+        handleOsc(oscBuffer.toString())
     }
 
     private fun stepNormal(ch: Char) {
@@ -177,6 +191,7 @@ class StreamParser {
     // ------------------------------------------------------------------ marks
 
     private fun handleOsc(payload: String) {
+        if (oscIgnored) return
         if (payload.startsWith("7;")) {
             directoryFrom(payload.substring(2))?.let { events.add(StreamEvent.WorkingDirectory(it)) }
             return

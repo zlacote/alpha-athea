@@ -65,7 +65,7 @@ class TranscriptBuilderTest {
     }
 
     @Test
-    fun `output without marks stays open across the next command`() {
+    fun `a message sent meanwhile ends the answer so far`() {
         val builder = TranscriptBuilder.replay(
             listOf(
                 JournalEvent.CommandSubmitted(1, "a", 0),
@@ -76,13 +76,9 @@ class TranscriptBuilderTest {
 
         val snapshot = builder.snapshot()
         val firstOutput = snapshot.blocks[1].block as OutputBlock
-        // No OSC 133;D ever arrived, so the honest state is "still running":
-        // force-closing it here is what used to drop the real exit code of
-        // commands that finished after the next one was submitted.
-        assertTrue(firstOutput.running)
-        assertTrue(snapshot.running)
+        assertFalse(firstOutput.running)
         assertNull(firstOutput.exitCode)
-        assertFalse(snapshot.blocks[1].collapsed)
+        assertEquals("out1\n", firstOutput.text)
     }
 
     @Test
@@ -134,7 +130,7 @@ class TranscriptBuilderTest {
     }
 
     @Test
-    fun `command submitted while another runs keeps output on the running block`() {
+    fun `an answer goes on below a message sent while it was running`() {
         val builder = TranscriptBuilder()
         builder.applyCommandSubmitted(1, "sleep 100")
         builder.out("started\n")
@@ -147,19 +143,26 @@ class TranscriptBuilderTest {
         builder.out("file-a\n")
 
         val blocks = builder.snapshot().blocks.map { it.block }
-        assertEquals(4, blocks.size)
-        assertEquals("cmd-1", blocks[0].id)
-        assertEquals("out-1", blocks[1].id)
-        assertEquals("cmd-2", blocks[2].id)
-        assertEquals("out-2", blocks[3].id)
+        assertEquals(listOf("cmd-1", "out-1", "cmd-2", "out-2", "out-3"), blocks.map { it.id })
+        assertEquals("started\n", (blocks[1] as OutputBlock).text)
+        val rest = blocks[3] as OutputBlock
+        assertEquals("still sleeping\n", rest.text)
+        // The late exit code goes to the last part of its own answer.
+        assertEquals(0, rest.exitCode)
+        assertEquals("file-a\n", (blocks[4] as OutputBlock).text)
+    }
 
-        val firstOutput = blocks[1] as OutputBlock
-        assertEquals("started\nstill sleeping\n", firstOutput.text)
-        // The whole point: the late exit code is not thrown away.
-        assertEquals(0, firstOutput.exitCode)
+    @Test
+    fun `a command silent after a message still gets its exit code`() {
+        val builder = TranscriptBuilder()
+        builder.applyCommandSubmitted(1, "apt install x")
+        builder.out("Continue? [Y/n] ")
+        builder.applyCommandSubmitted(2, "n")
+        builder.applyCommandEnd(1)
 
-        val secondOutput = blocks[3] as OutputBlock
-        assertEquals("file-a\n", secondOutput.text)
+        val blocks = builder.snapshot().blocks.map { it.block }
+        assertEquals(3, blocks.size)
+        assertEquals(1, (blocks[1] as OutputBlock).exitCode)
     }
 
     @Test

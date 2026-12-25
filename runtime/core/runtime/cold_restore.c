@@ -10,53 +10,8 @@
  */
 #include "ayana/cold_restore.h"
 #include "ayana/util.h"
-
-#define E_IO    5
-#define E_BADF  9
-#define E_CHILD 10
-#define E_INVAL 22
-#define E_AGAIN 11
-#define E_INTR  4
-#define E_NOMEM 12
-#define E_TIMEDOUT 110
-
-#define NR_IOCTL       29
-#define NR_DUP3        24
-#define NR_FCNTL       25
-#define NR_FCHDIR      50
-#define NR_OPENAT      56
-#define NR_CLOSE       57
-#define NR_PIPE2       59
-#define NR_LSEEK       62
-#define NR_READ        63
-#define NR_WRITE       64
-#define NR_PREAD64     67
-#define NR_READLINKAT  78
-#define NR_GETCWD      17
-#define NR_FSTAT       80
-#define NR_EXIT_GROUP  94
-#define NR_WAITID      95
-#define NR_FUTEX       98
-#define NR_CLOCK_GETTIME 113
-#define NR_KILL        129
-#define NR_RT_SIGACTION   134
-#define NR_RT_SIGPROCMASK 135
-#define NR_SETPRIORITY 140
-#define NR_SETPGID     154
-#define NR_GETPGID     155
-#define NR_GETSID      156
-#define NR_SETSID      157
-#define NR_UMASK       166
-#define NR_PRCTL       167
-#define NR_GETPID      172
-#define NR_MUNMAP      215
-#define NR_MREMAP      216
-#define NR_MMAP        222
-#define NR_MPROTECT    226
-#define NR_MADVISE     233
-#define NR_WAIT4       260
-#define NR_PRLIMIT64   261
-#define NR_OPENAT2     437
+#include "ayana/errno.h"
+#include "syscall_nr_gen.h"
 
 #define AT_FDCWD_V     -100L
 #define O_ACCMODE_V    3u
@@ -338,12 +293,10 @@ static uint32_t load_meta(struct ayana_cold_env *e, uint64_t *rec_count) {
   if (fd < 0) return AYANA_COLD_REF_MISSING;
   e->snap_fd = (int32_t)fd;
   struct file_id id;
-  if (pread_full(e, fd, &h, sizeof(h), 0ULL) != 0 || ayana_snap_validate_header(&h) != 0 ||
-      h.generation != e->gen || file_id(e, fd, &id) != 0) {
-    return AYANA_COLD_REF_CORRUPT;
-  }
+  if (pread_full(e, fd, &h, sizeof(h), 0ULL) != 0 || file_id(e, fd, &id) != 0) return AYANA_COLD_REF_CORRUPT;
   uint32_t why = ayana_cold_header_refusal(&h);
   if (why != AYANA_COLD_REF_NONE) return why;
+  if (h.generation != e->gen) return AYANA_COLD_REF_CORRUPT;
   if (e->gen != cur) return AYANA_COLD_REF_OLD;
   if (h.page_size != e->page_size) return AYANA_COLD_REF_KERNEL;
   if (id.size < sizeof(t) || pread_full(e, fd, &t, sizeof(t), id.size - sizeof(t)) != 0 ||
@@ -452,10 +405,28 @@ static const uint8_t *find_rec(struct ayana_cold_env *e, const struct ayana_cold
   return NULL;
 }
 
+/* A restart of the phone or an update of the app ends every session. Nobody
+ * misses a shell that was only waiting for a command. */
+static int nothing_lost(struct ayana_cold_env *e, uint32_t refusal) {
+  if (refusal == AYANA_COLD_REF_MISSING || refusal == AYANA_COLD_REF_DISABLED) return 1;
+  if ((refusal != AYANA_COLD_REF_REBOOT && refusal != AYANA_COLD_REF_KERNEL &&
+       refusal != AYANA_COLD_REF_RUNTIME) || !e->meta) {
+    return 0;
+  }
+  uint64_t off = 0ULL;
+  struct ayana_cold_rec r;
+  const uint8_t *pl;
+  while (ayana_cold_next(e->meta, e->meta_len, &off, &r, &pl) == 1) {
+    if (r.type == AYANA_COLD_R_PROC &&
+        ((const struct ayana_cold_proc *)(const void *)pl)->ppid_virt == e->root_vpid) return 0;
+  }
+  return 1;
+}
+
 void ayana_cold_report(struct ayana_cold_env *e, uint32_t refusal) {
   if (!e->text) return;
   if (refusal != AYANA_COLD_REF_NONE) {
-    if (refusal == AYANA_COLD_REF_MISSING || refusal == AYANA_COLD_REF_DISABLED) return;
+    if (nothing_lost(e, refusal)) return;
     char *p = put_s(put_s(e->text, "ayana: the session is not restored: "), ayana_cold_refusal_str(refusal));
     if (refusal == AYANA_COLD_REF_ROOT && e->plan.root != AYANA_COLD_NOBODY) {
       p = put_s(put_s(p, ", "), ayana_cold_reason_str(e->plan.procs[e->plan.root].reason));

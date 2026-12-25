@@ -1,0 +1,49 @@
+      4 for i in 1 2 3; do
+      5 done
+      6 line 4 $var = 'text' # note
+      7 line 5 $var = 'text' # note
+      8 line 6 $var = 'text' # note
+      9 line 7 $var = 'text' # note
+     10 line 8 $var = 'text' # note
+     11 line 9 $var = 'text' # note
+     12 line 10 $var = 'text' # note
+     13 line 11 $var = 'text' # note
+     14 line 12 $var = 'text' # note
+a.sh [+]                                      6,1             4%
+      4 for i in 1 2 3; do
+      5 done
+      6 line 4 $var = 'text' # note
+      7 line 5 $var = 'text' # note
+      8 line 6 $var = 'text' # note
+      9 line 7 $var = 'text' # note
+     10 line 8 $var = 'text' # note
+     11 line 9 $var = 'text' # note
+     12 line 10 $var = 'text' # note
+     13 line 11 $var = 'text' # note
+a.sh [+]                                      6,1             4%
+3 fewer lines
+......c.ccc...cc.c.c.c..cc
+......c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.cc.cccc.c.cccccc.c.cccc
+.....cc.bbbb.cc.cccc.c.cccccc.c.cccc
+.....cc.bbbb.cc.cccc.c.cccccc.c.cccc
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+......c.ccc...cc.c.c.c..cc
+......c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+......c.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.c.cccc.c.cccccc.c.cccc
+.....cc.bbbb.cc.cccc.c.cccccc.c.cccc
+.....cc.bbbb.cc.cccc.c.cccccc.c.cccc
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+
+2 8

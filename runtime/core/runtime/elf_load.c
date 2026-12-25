@@ -3,10 +3,7 @@
  */
 #include "ayana/elf_load.h"
 #include "ayana/util.h"
-
-#define E_NOEXEC 8
-#define E_NOMEM  12
-#define E_INVAL  22
+#include "ayana/errno.h"
 
 #define ELFCLASS64 2u
 #define ELFDATA2LSB 1u

@@ -3,6 +3,7 @@ package iatheiya.ayana.session
 import iatheiya.ayana.core.model.CommandBlock
 import iatheiya.ayana.core.model.OutputBlock
 import iatheiya.ayana.core.terminal.EngineEvent
+import iatheiya.ayana.core.terminal.SessionSnapshots
 import iatheiya.ayana.core.terminal.TerminalEngine
 import iatheiya.ayana.data.AyanaStorage
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -17,6 +18,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -257,11 +259,51 @@ class WorkspaceTest {
 
         ws.bringBackSession(2L)
         assertEquals(listOf(1L, 2L, 3L), ws.state.value.sessions.map { it.id })
+        // It was open: it is open again.
+        assertEquals(2L, ws.state.value.currentSessionId)
+
+        // One put away from the list, another open: that one stays open.
+        ws.putAwaySession(1L)
+        ws.bringBackSession(1L)
+        assertEquals(2L, ws.state.value.currentSessionId)
 
         ws.putAwaySession(2L)
         ws.deleteSession(2L)
         ws.bringBackSession(2L)
         assertEquals(listOf(1L, 3L), ws.state.value.sessions.map { it.id })
+    }
+
+    @Test
+    fun `the only session put away comes back without the new one in its place`() = runTest {
+        val ws = workspace()
+        ws.putAwaySession(1L)
+        assertEquals(listOf(2L), ws.state.value.sessions.map { it.id })
+        ws.bringBackSession(1L)
+        assertEquals(listOf(1L), ws.state.value.sessions.map { it.id })
+        assertEquals(1L, ws.state.value.currentSessionId)
+    }
+
+    @Test
+    fun `a command that prints nothing shows as running until it ends`() = runTest {
+        val ws = workspace()
+        ws.updateDraft("sleep 5")
+        ws.sendDraft()
+        assertTrue(!ws.state.value.sessions.single().running)
+        advanceTimeBy(500)
+        assertTrue(ws.state.value.sessions.single().running)
+        started.single().printOutput("\u001B]133;D;0\u0007")
+        runCurrent()
+        advanceTimeBy(200)
+        assertTrue(!ws.state.value.sessions.single().running)
+    }
+
+    @Test
+    fun `keys go to the shell only while something reads them`() = runTest {
+        val ws = workspace()
+        started.single().readsLines = true
+        assertTrue(!ws.takesKeys())
+        started.single().readsLines = false
+        assertTrue(ws.takesKeys())
     }
 
     @Test
@@ -346,7 +388,7 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `a command typed while another runs stays below all of that answer after a restart`() = runTest {
+    fun `commands typed while another runs part its answer the same after a restart`() = runTest {
         val storage = AyanaStorage(tmp.root)
         val first = workspace(storage)
         val shell = started.single()
@@ -376,8 +418,8 @@ class WorkspaceTest {
         runCurrent()
         val blocks = ws.state.value.sessions.single().blocks.map { it.block }
         val slow = blocks.indexOfFirst { it is CommandBlock && it.text == "slow" }
-        val answer = blocks[slow + 1] as OutputBlock
-        assertTrue(answer.text.contains("part one") && answer.text.contains("part two"))
+        assertEquals("part one\n", (blocks[slow + 1] as OutputBlock).text)
+        assertEquals("part two\n", (blocks.last() as OutputBlock).text)
     }
 
     @Test
@@ -491,6 +533,119 @@ class WorkspaceTest {
         assertEquals(WorkspaceEvent.ShellExited(3), ws.events.first())
     }
 
+    /** Snapshots that only count, with some chats in the last one. */
+    private class FakeSnapshots(private val saved: Set<Long> = emptySet()) : SessionSnapshots {
+        val asked = mutableListOf<Boolean>()
+        override fun savedSessions(): Set<Long> = saved
+        override fun save(ifUsed: Boolean): SessionSnapshots.Result {
+            asked += ifUsed
+            return if (ifUsed) SessionSnapshots.Result.Same else SessionSnapshots.Result.Saved
+        }
+    }
+
+    private fun TestScope.workspaceWith(snapshots: FakeSnapshots, storage: AyanaStorage = AyanaStorage(tmp.root), goneOn: MutableList<Long> = mutableListOf()) =
+        Workspace(
+            storage = storage,
+            scope = backgroundScope,
+            engines = { FakeEngine() },
+            defaultSessionName = { "Session $it" },
+            dispatcher = StandardTestDispatcher(testScheduler),
+            sessionEngines = { id, _, _, goOn ->
+                if (goOn) goneOn += id
+                FakeEngine().also { started += it }
+            },
+            snapshots = snapshots,
+        ).also { runCurrent() }
+
+    @Test
+    fun `a snapshot is taken on leaving only after something was done`() = runTest {
+        val snapshots = FakeSnapshots()
+        val ws = workspaceWith(snapshots)
+        ws.updateDraft("cd /etc")
+        ws.sendDraft()
+        started.single().printOutput("\u001B]133;D;0\u0007")
+        runCurrent()
+        ws.leftScreen()
+        runCurrent()
+        assertEquals(listOf(false), snapshots.asked)
+        // Nothing done since: whether anything ran on its own is the keeper's to say.
+        ws.leftScreen()
+        runCurrent()
+        assertEquals(listOf(false, true), snapshots.asked)
+        advanceTimeBy(60 * 60_000L)
+        assertEquals(2, snapshots.asked.size)
+    }
+
+    @Test
+    fun `long work is saved while it goes on and when it is done`() = runTest {
+        val snapshots = FakeSnapshots()
+        val ws = workspaceWith(snapshots)
+        ws.updateDraft("build")
+        ws.sendDraft()
+        advanceTimeBy(11 * 60_000L)
+        assertEquals(2, snapshots.asked.size)
+        started.single().printOutput("\u001B]133;D;0\u0007")
+        advanceTimeBy(60 * 60_000L)
+        // How long it took is told by the real clock, which stood still here.
+        assertEquals(2, snapshots.asked.size)
+    }
+
+    @Test
+    fun `chats of the last snapshot come back at once, the others when opened`() = runTest {
+        val storage = AyanaStorage(tmp.newFolder("back"))
+        val before = workspaceWith(FakeSnapshots(), storage)
+        repeat(3) { before.newSession() }
+        before.selectSession(4L)
+        before.persistTransientState()
+        before.close()
+        started.clear()
+
+        val back = mutableListOf<Long>()
+        val ws = workspaceWith(FakeSnapshots(setOf(2L, 4L)), storage, back)
+        assertEquals(setOf(2L, 4L), back.toSet())
+        assertEquals(2, started.size)
+        ws.selectSession(1L)
+        assertEquals(3, started.size)
+        assertEquals(2, back.size)
+    }
+
+    @Test
+    fun `a program that had the screen at the snapshot has it again`() = runTest {
+        val storage = AyanaStorage(tmp.newFolder("nano"))
+        val before = workspaceWith(FakeSnapshots(), storage)
+        before.updateDraft("nano x")
+        before.sendDraft()
+        started.single().printOutput("\u001B[?2004h\u001B[?1049h\u001B[?1hGNU nano")
+        runCurrent()
+        before.leftScreen()
+        runCurrent()
+        before.close()
+        started.clear()
+
+        val ws = workspaceWith(FakeSnapshots(setOf(1L)), storage)
+        advanceTimeBy(200)
+        val shown = ws.state.value.sessions.single()
+        assertTrue(shown.running)
+        assertNotNull(shown.fullScreen)
+        ws.sendRaw("\u001B[A")
+        assertEquals("\u001BOA", started.single().written.last())
+        // It ends as it would have.
+        started.single().printOutput("\u001B[?1049l\u001B]133;D;0\u0007")
+        advanceTimeBy(200)
+        assertNull(ws.state.value.sessions.single().fullScreen)
+        assertFalse(ws.state.value.sessions.single().running)
+    }
+
+    @Test
+    fun `a shell killed by the system goes on from the last snapshot`() = runTest {
+        val back = mutableListOf<Long>()
+        workspaceWith(FakeSnapshots(), goneOn = back)
+        Thread.sleep(3_100)
+        started.single().exit(-9)
+        runCurrent()
+        assertEquals(listOf(1L), back)
+    }
+
     /** Terminal backend that only records what was written and lets the test push output. */
     private class FakeEngine(override val reportsCommandEnds: Boolean = true) : TerminalEngine {
         private val output = MutableSharedFlow<EngineEvent>(extraBufferCapacity = 64)
@@ -500,6 +655,11 @@ class WorkspaceTest {
         override val isAlive: StateFlow<Boolean> = alive
 
         val written = mutableListOf<String>()
+
+        override var readsLines: Boolean? = null
+        var programs: List<List<String>> = emptyList()
+
+        override fun foregroundPrograms(): List<List<String>> = programs
 
         override fun start(initialRows: Int, initialCols: Int): Boolean {
             alive.value = true
@@ -551,12 +711,101 @@ class WorkspaceTest {
             defaultSessionName = { "Session $it" },
             dispatcher = StandardTestDispatcher(testScheduler),
             virtualHome = "/root",
-            sessionEngines = { _, initialDir ->
+            sessionEngines = { _, _, initialDir, _ ->
                 restoredDirs.add(initialDir)
                 FakeEngine()
             },
         ).also { runCurrent() }
         assertEquals(listOf("/etc/apt"), restoredDirs)
         ws2.close()
+    }
+
+    @Test
+    fun `a program's frames come in their own flow and change nothing else`() = runTest {
+        val ws = workspace()
+        started.single().printOutput("\u001B[?1049hone")
+        runCurrent()
+        val program = ws.state.value.sessions.single().fullScreen!!
+        assertEquals("one", program.frames.value.rows[0])
+
+        advanceTimeBy(200)
+        val before = ws.state.value
+        started.single().printOutput("\rtwo")
+        advanceTimeBy(10)
+        assertEquals("two", program.frames.value.rows[0])
+        assertSame(before, ws.state.value)
+    }
+
+    @Test
+    fun `the first output after a pause shows at once`() = runTest {
+        val ws = workspace()
+        advanceTimeBy(1_000)
+        started.single().printOutput("hi\n")
+        runCurrent()
+        assertEquals("hi\n", (ws.state.value.sessions.single().blocks.last().block as OutputBlock).text)
+
+        started.single().printOutput("again\n")
+        runCurrent()
+        assertEquals("hi\n", (ws.state.value.sessions.single().blocks.last().block as OutputBlock).text)
+        advanceTimeBy(101)
+        assertEquals("hi\nagain\n", (ws.state.value.sessions.single().blocks.last().block as OutputBlock).text)
+    }
+
+    @Test
+    fun `text of several lines goes to a program as a paste when it knows one`() = runTest {
+        val ws = workspace()
+        // As nano does: the marks are asked for before the screen is taken.
+        started.single().printOutput("\u001B[?2004h\u001B[?1049h")
+        runCurrent()
+        ws.updateDraft("one\ntwo")
+        ws.sendDraft()
+        ws.updateDraft("three")
+        ws.sendDraft()
+
+        assertEquals(listOf("\u001B[200~one\rtwo\u001B[201~\r", "three\r"), started.single().written)
+    }
+
+    @Test
+    fun `the arrows and the answers go to the program in the form it wants`() = runTest {
+        val ws = workspace()
+        // Nobody reads single keys yet: the answer would become the start of the next command.
+        started.single().printOutput("\u001B[6n")
+        runCurrent()
+        assertTrue(started.single().written.isEmpty())
+
+        started.single().printOutput("\u001B[?1049h\u001B[?1h\u001B[6n")
+        runCurrent()
+        ws.sendRaw("\u001B[A")
+        assertEquals(listOf("\u001B[1;1R", "\u001BOA"), started.single().written)
+    }
+
+    @Test
+    fun `the search of the program itself is opened`() = runTest {
+        val ws = workspace()
+        ws.updateDraft("cd /etc; sudo vim hosts")
+        ws.sendDraft()
+        started.single().printOutput("\u001B[?1049h")
+        runCurrent()
+        assertNotNull(ws.state.value.sessions.single().fullScreen?.search)
+
+        // What runs there counts for more than what was typed.
+        started.single().programs = listOf(listOf("less", "x"), listOf("git", "log"))
+        started.single().written.clear()
+        ws.searchInProgram()
+        runCurrent()
+        assertEquals(listOf("/"), started.single().written)
+    }
+
+    @Test
+    fun `vim is taken out of insert mode before its search`() = runTest {
+        val ws = workspace()
+        started.single().programs = listOf(listOf("/usr/bin/vim.basic", "x"))
+        started.single().printOutput("\u001B[?1049h")
+        runCurrent()
+        ws.searchInProgram()
+        runCurrent()
+        assertEquals(listOf("\u001B"), started.single().written)
+        advanceTimeBy(100)
+        assertEquals(listOf("\u001B", "/"), started.single().written)
     }
 }

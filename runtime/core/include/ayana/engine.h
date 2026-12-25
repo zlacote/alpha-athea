@@ -91,10 +91,9 @@ struct ayana_mem {
 long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigned long site);
 void ayana_engine_init(struct ayana_thread *t, int token_fd);
 void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *uctx);
-long ayana_engine_restore(struct ayana_thread *t, int reader_fd);
 
 long ayana_keeper_request(struct ayana_state *s, const void *req, void *reply);
 void ayana_keeper_cleanup(struct ayana_state *s, struct ayana_mem *mem);
-long ayana_keeper_save(struct ayana_state *s, struct ayana_mem *mem, int writer_fd, int incremental);
+long ayana_keeper_save(struct ayana_state *s, struct ayana_mem *mem, int writer_fd);
 
 #endif /* AYANA_ENGINE_H */

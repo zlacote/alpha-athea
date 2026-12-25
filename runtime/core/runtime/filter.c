@@ -9,9 +9,7 @@
 #include "ayana/filter.h"
 #include "ayana/dispatch.h"
 #include "bpf_filter_gen.h"
-
-#define E_INVAL 22
-#define E_NOMEM 12
+#include "ayana/errno.h"
 
 #define DATA_NR    ((uint32_t)offsetof(struct ayana_seccomp_data, nr))
 #define DATA_ARCH  ((uint32_t)offsetof(struct ayana_seccomp_data, arch))

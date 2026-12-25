@@ -52,13 +52,14 @@ class AttachChoice(val icon: ImageVector, val label: String, val onPick: () -> U
  * choice. Its glass bends the composer under it too, the words in it included, not only the chat
  * behind ([over]). A tap anywhere else puts it away; there is no Cancel.
  *
- * [anchor] is the composer panel's bounds in the root, [origin] this screen's own position there.
+ * [anchor] is the composer panel's bounds in the root, [origin] this screen's own position there,
+ * both read as it is placed.
  */
 @Composable
 fun AttachPanel(
     open: Boolean,
-    anchor: Rect,
-    origin: Offset,
+    anchor: () -> Rect,
+    origin: () -> Offset,
     choices: List<AttachChoice>,
     onDismiss: () -> Unit,
     /** The composer and key row as drawn, laid over the chat in what the glass sees. */
@@ -79,8 +80,8 @@ fun AttachPanel(
         exit = fadeOut(tween(120)) + scaleOut(tween(140), targetScale = .9f, transformOrigin = TransformOrigin(0f, 1f)),
         modifier = Modifier.offset {
             IntOffset(
-                (anchor.left - origin.x).roundToInt() + inset,
-                (anchor.bottom - origin.y).roundToInt() - inset - height,
+                (anchor().left - origin().x).roundToInt() + inset,
+                (anchor().bottom - origin().y).roundToInt() - inset - height,
             )
         },
     ) {

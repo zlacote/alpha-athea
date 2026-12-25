@@ -1493,8 +1493,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
 void ayana_engine_init(struct ayana_thread *t, int token_fd);
 /* A signal for the program: virtual disposition, frame building (4.4). */
 void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *uctx);
-/* Restore of a process from a snapshot (9), in the restored process. */
-long ayana_engine_restore(struct ayana_thread *t, int reader_fd);
 
 /* In the keeper. */
 /* One request to change the shared state (4.5), from any process. */
@@ -1502,7 +1500,7 @@ long ayana_keeper_request(struct ayana_state *s, const void *req, void *reply);
 /* Cleanup at the exit stop of a traced process (3.6); mem reads its memory. */
 void ayana_keeper_cleanup(struct ayana_state *s, struct ayana_mem *mem);
 /* Save one frozen process (9); mem reads its memory and runtime records. */
-long ayana_keeper_save(struct ayana_state *s, struct ayana_mem *mem, int writer_fd, int incremental);
+long ayana_keeper_save(struct ayana_state *s, struct ayana_mem *mem, int writer_fd);
 ```
 
 The interface is internal (patched sites reach the engine through stubs
@@ -1955,10 +1953,14 @@ debugger.
   releases it, after a final snapshot, when the container is quiet. A
   setting chooses automatic (default), always or never.
 
-**As built (format 2).** A full snapshot carries an additional process
-section: registers, mappings, descriptors, pipes with their unread data,
-signal state, credentials and the terminal. It is written only in a container
-where snapshots were enabled (`ayanactl snapshot enable`, for sessions started
+**As built.** There is one file format with one version number; a file of any
+other version is not read. A snapshot is always complete: page and pipe
+contents, then for every process its registers, mappings, descriptors, signal
+state, credentials and terminal, then a trailer that a file cut short does not
+have. Only the newest one is kept. The processes stand still through the same
+ptrace stop as a frozen cgroup, so neither they nor their parents see a
+signal, and job-control stops and frozen cgroups stay as they are. Snapshots
+are on unless the user switched them off (`ayana snapshot off`, for tabs opened
 afterwards). A process is saved only at a well-defined place: in its own code,
 or in front of a call that can be made again; one caught elsewhere is let run
 to such a place first. A process is resumed only if nothing was changed on the
@@ -1966,10 +1968,30 @@ disk by it since and its files are the same. Such a change is recorded before
 it happens, in a file `changed_<generation>_<pid>` next to the snapshot, and
 `current` names the only generation that may be resumed. If the snapshot
 cannot be proven current the requested program is started instead, with the
-reason. Not built yet: automatic snapshots, waits that continue with their
-remaining time, sockets, `epoll`, shared writable memory, processes with
-several threads, more than the tree of one terminal, restore after an app
-update or a reboot, and cgroup membership.
+reason; after a restart of the phone or an update of the app only tabs in which
+something ran say so.
+
+*When.* The app decides, as only it knows what is typed, what is shown and
+when it leaves the screen, and orders a snapshot from the keeper over a pipe
+(`--control`: a line for each order, a line for each answer). It orders one when
+it leaves the screen, when a command that ran for half a minute or more has
+ended, and every five minutes while a command runs; each time only if something
+was typed or printed since the last one, or if the keeper finds that a process
+has used the CPU since, started or ended. An idle container is never saved
+twice. Until the programs of the last start have had time to come back, no new
+snapshot replaces the one they come from.
+
+*Which tab.* The app tells the keeper which chat each first process belongs to,
+and `current` lists them with their numbers. At the next start every chat in it
+gets its shell back at once, seen or not, and the app shows a command that was
+running as running and gives a full-screen program its screen again. The
+numbers of trees that are still to come back are kept for them; a new shell that
+starts in such a place takes the place's number.
+
+Not built yet: incremental snapshots, waits that continue with their remaining
+time, sockets, `epoll`, shared writable memory, processes with several threads,
+daemons that belong to no tab, restore after an app update or a reboot, and
+cgroup membership.
 
 --------------------------------------------------------------------------
 ## 10. Remaining seams

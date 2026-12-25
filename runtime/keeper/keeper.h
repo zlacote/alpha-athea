@@ -38,6 +38,7 @@ struct ayana_keeper_cfg {
   uint16_t    dns_tcp_port;
   const char *root_path;
   uint32_t    max_procs;      /* optional cap on tracked procs (0 -> AYANA_KEEPER_HARD_MAX_PROCS) */
+  int         control;        /* read orders of the app from standard input */
   int         test_hooks;     /* enable host-test ptrace fault/skew hooks (0 in production) */
 };
 

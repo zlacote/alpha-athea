@@ -5,10 +5,7 @@
  */
 #include "ayana/token.h"
 #include "ayana/util.h"
-
-#define E_IO    5
-#define E_BADF  9
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 void ayana_token_init(struct ayana_state_token *tok) {
   if (!tok) return;

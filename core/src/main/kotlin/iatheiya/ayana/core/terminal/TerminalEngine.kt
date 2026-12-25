@@ -31,12 +31,25 @@ interface TerminalEngine {
      */
     val reportsCommandEnds: Boolean get() = true
 
+    /**
+     * True while what runs in it reads whole lines, as a prompt or a yes-or-no question does: keys
+     * that are not text (the arrows, Escape) mean nothing to it and would only end up in the line.
+     * False while it reads every key. Null when the backend cannot tell.
+     */
+    val readsLines: Boolean? get() = null
+
     /** Spawns the backend process. Returns false if it could not be started. */
     fun start(initialRows: Int, initialCols: Int): Boolean
 
     fun write(data: ByteArray)
 
     fun resize(rows: Int, cols: Int)
+
+    /**
+     * The arguments of each program that has the terminal now (several when they work together, as
+     * git and its pager do), the newest first. Empty when the backend cannot tell.
+     */
+    fun foregroundPrograms(): List<List<String>> = emptyList()
 
     /** Forcefully stops the backend process. */
     fun terminate()

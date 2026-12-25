@@ -246,7 +246,14 @@ internal fun navigationBarTail(): () -> Dp {
 internal val JUMP_GAP = 12.dp
 
 @Composable
-internal fun JumpDownButton(visible: Boolean, centreX: Float, panelTop: Float, origin: Offset, onClick: () -> Unit) {
+internal fun JumpDownButton(
+    visible: Boolean,
+    /** Where it goes, read as it is placed. */
+    centreX: () -> Float,
+    panelTop: () -> Float,
+    origin: () -> Offset,
+    onClick: () -> Unit,
+) {
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(160)) + scaleIn(tween(200), initialScale = 0.7f),
@@ -254,8 +261,8 @@ internal fun JumpDownButton(visible: Boolean, centreX: Float, panelTop: Float, o
         modifier = Modifier.offset {
             val size = Ui.sendCircleSize.roundToPx()
             IntOffset(
-                (centreX - origin.x - size / 2f).roundToInt(),
-                (panelTop - origin.y - JUMP_GAP.toPx() - size).roundToInt(),
+                (centreX() - origin().x - size / 2f).roundToInt(),
+                (panelTop() - origin().y - JUMP_GAP.toPx() - size).roundToInt(),
             )
         },
     ) {
@@ -265,7 +272,7 @@ internal fun JumpDownButton(visible: Boolean, centreX: Float, panelTop: Float, o
                 .size(Ui.sendCircleSize)
                 .clip(CircleShape)
                 .liquidGlass(LocalLiquidBackdrop.current, CircleShape, Ui.sendCircleSize / 2)
-                .background(pressWash(source))
+                .pressWash(source)
                 .clickable(interactionSource = source, indication = null, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {

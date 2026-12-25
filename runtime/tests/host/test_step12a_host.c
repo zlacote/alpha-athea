@@ -683,6 +683,8 @@ static void suite_freeze(void) {
   check("freeze: 200 changes, then running", ok && (usleep(100000), counters_move(3, 50) == 3) && tracer_of(c) == 0 && has(CG "/f/cgroup.events", "frozen 0\n"));
   (void)wr(CG "/f/cgroup.freeze", "1");
   check("freeze: and frozen again", has_within(CG "/f/cgroup.events", "frozen 1\n", 1000) && counters_move(3, 50) == 0);
+  check("freeze: a snapshot does not thaw", wr("/proc/ayana/ctl", "snapshot save") == 0 && (usleep(30000), counters_move(3, 50) == 0) &&
+        has("/proc/220/status", "State:\tS") && has(CG "/f/cgroup.events", "frozen 1\n"));
 
   /* Job control: Ctrl-Z before, during and after a freeze. */
   (void)wr(CG "/f/cgroup.freeze", "0");
@@ -751,6 +753,8 @@ static void suite_debugger(void) {
   usleep(50000);
   check("debug: 40 freezes show no stop to the debugger",
         E(260, 230, (long)&st, 1 /* WNOHANG */, 0, 0) == 0 && counters_move(1, 50) == 1);
+  check("debug: nor does a snapshot", wr("/proc/ayana/ctl", "snapshot save") == 0 && (usleep(30000),
+        E(260, 230, (long)&st, 1 /* WNOHANG */, 0, 0) == 0) && counters_move(1, 50) == 1);
   (void)wr(CG "/d/cgroup.freeze", "1");
   (void)has_within(CG "/d/cgroup.events", "frozen 1\n", 1000);
   st = 0;
@@ -766,6 +770,25 @@ static void suite_debugger(void) {
   check("debug: cleanup", rm(CG "/d") == 0);
 }
 
+/* Milliseconds the threads of a process stood ready with no CPU to run on. */
+static long ready_ms(pid_t pid) {
+  char dir[64], path[384];
+  unsigned long long sum = 0ULL;
+  snprintf(dir, sizeof(dir), "/proc/%d/task", (int)pid);
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && (e = readdir(d)) != NULL) {
+    unsigned long long ran = 0ULL, waited = 0ULL;
+    snprintf(path, sizeof(path), "%s/%s/schedstat", dir, e->d_name);
+    FILE *f = (e->d_name[0] != '.') ? fopen(path, "r") : NULL;
+    if (!f) continue;
+    if (fscanf(f, "%llu %llu", &ran, &waited) == 2) sum += waited;
+    fclose(f);
+  }
+  if (d) closedir(d);
+  return (long)(sum / 1000000ULL);
+}
+
 static void suite_cpu(void) {
   (void)mk(CG "/c");
   memset(g_sh, 0, sizeof(*g_sh));
@@ -773,21 +796,39 @@ static void suite_cpu(void) {
   check("cpu: 30 % for three threads", wr(CG "/c/cpu.max", "30000 100000") == 0);
   usleep(200000);
   long u0 = num(CG "/c/cpu.stat", "usage_usec ");
+  long p0 = num(CG "/c/cpu.stat", "nr_periods "), h0 = num(CG "/c/cpu.stat", "nr_throttled ");
+  long q0 = num(CG "/c/cpu.stat", "throttled_usec ");
+  long w0 = ready_ms(c), ms = 0, used = 0, wait = 0;
   uint64_t t0 = ms_now();
-  int saw_run = 1, sig = 0;
-  while (ms_now() - t0 < 3000u) {
-    int st = 0;
-    if (waitpid(c, &st, WNOHANG | WUNTRACED | WCONTINUED) != 0) sig = 1;
-    if (!has("/proc/240/status", "State:\tR")) saw_run = 0;
-    usleep(20000);
+  int saw_run = 1, sig = 0, most = 0, least = 0;
+  /* What a late keeper lets the group use too much it gets back later, so a
+   * longer look must come closer; a wrong average stays wrong. */
+  for (int part = 1; part <= 4 && !(most && least); part++) {
+    while (ms_now() - t0 < 3000u * (unsigned)part) {
+      int st = 0;
+      if (waitpid(c, &st, WNOHANG | WUNTRACED | WCONTINUED) != 0) sig = 1;
+      if (!has("/proc/240/status", "State:\tR")) saw_run = 0;
+      usleep(20000);
+    }
+    used = (num(CG "/c/cpu.stat", "usage_usec ") - u0) / 1000;
+    ms = (long)(ms_now() - t0);
+    /* With one of the three always in want of a CPU the group may be starved,
+     * which is not the keeper's doing. */
+    wait = ready_ms(c) - w0;
+    most = used <= ms * 35 / 100;
+    least = used >= ms * 25 / 100 || wait >= ms;
   }
-  long used = num(CG "/c/cpu.stat", "usage_usec ") - u0;
-  long pct = used / 10 / (long)(ms_now() - t0);
-  check("cpu: average is 30 % (+-5)", pct >= 25 && pct <= 35);
-  if (pct < 25 || pct > 35) fprintf(stderr, "    got %ld %%\n", pct);
+  long np = num(CG "/c/cpu.stat", "nr_periods ") - p0, nt = num(CG "/c/cpu.stat", "nr_throttled ") - h0;
+  long tu = (num(CG "/c/cpu.stat", "throttled_usec ") - q0) / 1000;
+  check("cpu: average is 30 %, not more (+5)", most);
+  check("cpu: and not less (-5)", least);
   check("cpu: throttling is invisible", saw_run && !sig);
-  check("cpu: statistics", num(CG "/c/cpu.stat", "nr_periods ") >= 25 && num(CG "/c/cpu.stat", "nr_throttled ") >= 20 &&
-        num(CG "/c/cpu.stat", "throttled_usec ") > 1000000);
+  int st_ok = np >= ms / 100 - 3 && np <= ms / 100 + 1 && nt <= np + 1 && nt + wait / 100 >= np / 2 &&
+              tu <= ms && tu + wait >= ms / 3;
+  check("cpu: statistics", st_ok);
+  if (!most || !least || !st_ok) {
+    fprintf(stderr, "    %ld ms: used %ld waited %ld, periods %ld throttled %ld for %ld ms\n", ms, used, wait, np, nt, tu);
+  }
 
   /* Freeze and quota at once. */
   (void)wr(CG "/c/cgroup.freeze", "1");

@@ -6,9 +6,7 @@
  */
 #include "ayana/shared_state.h"
 #include "ayana/util.h"
-
-#define E_NOMEM 12
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 #define PROT_NONE_VAL   0L
 #define PROT_READ_VAL   1L

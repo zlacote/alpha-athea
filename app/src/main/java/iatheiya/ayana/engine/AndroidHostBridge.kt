@@ -26,10 +26,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Authenticated loopback bridge running inside the Android app process.
  *
- * Allows container clients (`/usr/local/bin/android`) to invoke Android system
+ * Allows container clients (`ayana android`) to invoke Android system
  * commands via kernel `ProcessBuilder` (bypassing userspace O_RDONLY ELF load
  * restrictions such as execute-only /system/bin/getprop) and query Android
- * platform facts (`android info`) directly from the app process.
+ * platform facts (`ayana android info`) directly from the app process.
  *
  * Security & resource bounds:
  * - Bounded line reading before and after authentication (prevents OOM floods).

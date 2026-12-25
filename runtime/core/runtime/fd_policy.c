@@ -3,12 +3,7 @@
  * reserved keeper-fd bitmap (4.5, B13, B23).
  */
 #include "ayana/fd_policy.h"
-
-#define E_PERM  1
-#define E_BADF  9
-#define E_AGAIN 11
-#define E_INVAL 22
-#define E_MFILE 24
+#include "ayana/errno.h"
 
 static inline void rfd_lock(struct ayana_rfd_pool *rp) {
   while (__atomic_exchange_n(&rp->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {

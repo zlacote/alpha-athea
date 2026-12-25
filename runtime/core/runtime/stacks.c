@@ -3,8 +3,7 @@
  */
 #include "ayana/stacks.h"
 #include "ayana/util.h"
-
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 static inline struct ayana_thread_slot *slot_at_index(const struct ayana_stack_pool *sp,
                                                       uint32_t idx) {

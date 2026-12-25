@@ -4,8 +4,8 @@
  * SIGCHLD to the parent, nothing visible to waitpid in the container.
  *
  * Every process has a set of reasons to be stopped. It runs again only when the
- * last reason is gone, so a cgroup freeze, a CPU quota and any later user never
- * undo each other. Debugger stops, job control stops and cleanup tracing that
+ * last reason is gone, so a cgroup freeze, a CPU quota and a snapshot never undo
+ * each other. Debugger stops, job control stops and cleanup tracing that
  * exist at the same time keep their state: what happens to a held thread is
  * recorded and handled after the release exactly as if it happened then.
  *
@@ -19,7 +19,7 @@
 
 #define HOLD_R_FREEZE    (1u << 0)      /* cgroup.freeze */
 #define HOLD_R_CPU       (1u << 1)      /* cpu.max */
-#define HOLD_R_SNAPSHOT  (1u << 2)      /* reserved for snapshots */
+#define HOLD_R_SNAPSHOT  (1u << 2)      /* snapshot being taken */
 
 /* States reported through hold_env.notify. */
 #define HOLD_S_NONE      0u             /* released or gone */
@@ -47,6 +47,9 @@ void hold_free(struct hold_set *hs);
  * skips the check. Returns 0 once every present thread has been interrupted. */
 int  hold_add(struct hold_set *hs, uint32_t pid, uint64_t starttime, uint32_t reasons);
 void hold_drop(struct hold_set *hs, uint32_t pid, uint32_t reasons);
+/* HOLD_S_HELD or HOLD_S_JOBCTL once every thread is stopped, 0 before that,
+ * -ESRCH when the process is not held (any more). */
+int  hold_state(struct hold_set *hs, uint32_t pid);
 /* Release everything before the tracer thread ends. Bounded. */
 void hold_drain(struct hold_set *hs);
 

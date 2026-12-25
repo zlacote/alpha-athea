@@ -5,10 +5,7 @@
  */
 #include "ayana/patch.h"
 #include "ayana/util.h"
-
-#define E_INVAL  22
-#define E_NOSPC  28
-#define E_RANGE  34
+#include "ayana/errno.h"
 
 static inline void pt_lock(struct ayana_patch_table *pt) {
   while (__atomic_exchange_n(&pt->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {

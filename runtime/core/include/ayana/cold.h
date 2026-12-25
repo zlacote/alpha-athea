@@ -1,12 +1,11 @@
 /*
- * Cold section of a container snapshot (.aysn version 2): everything a process
- * tree needs to come back after the whole app was killed (execution-model
- * section 9, "What is saved" and "Restore").
+ * Content of a container snapshot (.aysn): everything a process tree needs to
+ * come back after the whole app was killed (execution-model section 9, "What is
+ * saved" and "Restore").
  *
- * File layout of a version 2 snapshot that carries the section:
+ * File layout:
  *
- *   header | version-1 shaped body | extra page and pipe payloads |
- *   metadata (records) | trailer
+ *   header (snapshot.h) | page and pipe payloads | metadata (records) | trailer
  *
  * The metadata is one contiguous run of { record header, payload, padding to
  * 8 bytes }. The trailer is the last thing in the file, so a file cut short
@@ -24,7 +23,6 @@
 #include "ayana/snapshot.h"
 
 #define AYANA_COLD_TRAILER_MAGIC 0x544c4f43u /* "COLT" */
-#define AYANA_COLD_VERSION       1u
 #define AYANA_COLD_ARCH_AARCH64  183u
 #define AYANA_COLD_ARCH_X86_64   62u         /* host tests of the save side */
 
@@ -35,7 +33,7 @@
 
 struct ayana_cold_trailer {
   uint32_t magic;
-  uint32_t version;
+  uint32_t pad0;
   uint64_t meta_off;
   uint64_t meta_len;
   uint64_t rec_count;
@@ -116,10 +114,7 @@ enum ayana_cold_reason {
 /* Why a whole snapshot cannot be used for a cold restore. */
 enum ayana_cold_refusal {
   AYANA_COLD_REF_NONE        = 0,
-  AYANA_COLD_REF_V1          = 1,
-  AYANA_COLD_REF_INCREMENTAL = 2,
   AYANA_COLD_REF_INCONSISTENT = 3,
-  AYANA_COLD_REF_NO_SECTION  = 4,
   AYANA_COLD_REF_CORRUPT     = 5,
   AYANA_COLD_REF_ARCH        = 6,
   AYANA_COLD_REF_REBOOT      = 7,
@@ -357,7 +352,7 @@ _Static_assert(sizeof(struct ayana_cold_tty) == 72, "cold tty size");
 const char *ayana_cold_reason_str(uint32_t reason);
 const char *ayana_cold_refusal_str(uint32_t refusal);
 
-/* 1 if the header alone already rules a cold restore out, with the reason. */
+/* Why the header alone rules a restore out, or REF_NONE. */
 uint32_t ayana_cold_header_refusal(const struct ayana_snap_header *h);
 
 /* The devices that may be opened again by name. */
@@ -475,7 +470,7 @@ struct ayana_cold_capture {
 #define AYANA_COLD_BLK_OVER_EXEC (AYANA_COLD_BLK_OVER_FORK | AYANA_COLD_BLK_ITIMERS)
 
 /* Names inside /.ayana/snapshots. */
-#define AYANA_COLD_ENABLED_NAME  "enabled"
+#define AYANA_COLD_OFF_NAME      "off"
 #define AYANA_COLD_CURRENT_NAME  "current" /* the only generation to resume from: a
                                             * process records its changes for one
                                             * snapshot, the last */

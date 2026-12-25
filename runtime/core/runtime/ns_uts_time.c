@@ -5,10 +5,7 @@
  */
 #include "ayana/ns_uts_time.h"
 #include "ayana/util.h"
-
-#define E_PERM  1
-#define E_FAULT 14
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 #define CLOCK_REALTIME_V         0
 #define CLOCK_MONOTONIC_V        1

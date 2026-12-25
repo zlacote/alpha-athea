@@ -5,6 +5,7 @@
  */
 #include "ayana/keeper_ipc.h"
 #include "ayana/util.h"
+#include "ayana/errno.h"
 
 #define AF_UNIX_VAL         1L
 #define SOL_SOCKET_VAL      1
@@ -14,11 +15,7 @@
 #define MSG_NOSIGNAL_VAL    0x4000L
 #define MSG_CMSG_CLOEXEC_V  0x40000000L
 
-#define E_INTR              4
-#define E_IO                5
-#define E_BADF              9
-#define E_INVAL             22
-#define E_PIPE              32
+#define CONNECT_RETRIES     8 /* after 1, 2, 4 ... 128 ms */
 
 struct ayana_sockaddr_un {
   uint16_t sun_family;
@@ -84,6 +81,20 @@ long ayana_keeper_conn_connect(struct ayana_keeper_conn *c,
   }
   c->fd = (int32_t)s;
   return 0;
+}
+
+long ayana_keeper_conn_connect_wait(struct ayana_keeper_conn *c,
+                                    const char *sock_path, uint32_t sock_len,
+                                    ayana_gate_fn gate,
+                                    const struct ayana_keeper_syscalls *nrs,
+                                    long nr_nanosleep) {
+  long r = ayana_keeper_conn_connect(c, sock_path, sock_len, gate, nrs);
+  for (int i = 0; i < CONNECT_RETRIES && (r == -E_AGAIN || r == -E_CONNREFUSED); i++) {
+    int64_t ts[2] = { 0, 1000000LL << i };
+    gate(nr_nanosleep, (long)(uintptr_t)ts, 0, 0, 0, 0, 0);
+    r = ayana_keeper_conn_connect(c, sock_path, sock_len, gate, nrs);
+  }
+  return r;
 }
 
 void ayana_keeper_conn_close(struct ayana_keeper_conn *c,

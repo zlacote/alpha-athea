@@ -412,6 +412,12 @@ void hold_drop(struct hold_set *hs, uint32_t pid, uint32_t reasons) {
   settle(hs, p);
 }
 
+int hold_state(struct hold_set *hs, uint32_t pid) {
+  const struct hold_proc *p = find_proc(hs, pid);
+  if (!p || p->reasons == 0u) return -ESRCH;
+  return p->settled ? (int)p->reported : 0;
+}
+
 pid_t hold_replay(struct hold_set *hs, int *status) {
   if (hs->q_len == 0u) return 0;
   struct hold_event_rec r = hs->q[hs->q_head];

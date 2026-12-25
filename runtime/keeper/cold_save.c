@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "cold_save.h"
+#include "hold.h"
 #include "ayana/abi.h"
 #include "ayana/brk.h"
 #include "ayana/fd_policy.h"
@@ -56,16 +57,6 @@ struct buf {
   int      err;
 };
 
-struct note {
-  uint32_t vpid;
-  uint32_t kind;
-  uint32_t stored_len;
-  uint32_t pad;
-  uint64_t vaddr;
-  uint64_t hash64;
-  uint64_t file_off;
-};
-
 struct ofd_rep {
   uint64_t dev, ino, pos;
   uint32_t flags, kind, id;
@@ -82,14 +73,14 @@ struct cproc {
   int32_t  ktpgid, nice, exit_code;
   char     state;
   char     comm[16];
-  uint32_t was_stopped;
+  uint32_t held;         /* the stop was asked for and must be taken back */
+  uint32_t was_stopped;  /* in a job control stop of its own */
   uint32_t nudged;
   uint32_t reason;
   uint32_t detail;       /* descriptor number of an FD reason */
   uint32_t settled;      /* AYANA_COLD_T_*, 0 = not (yet) */
   uint32_t parent;       /* index or AYANA_COLD_NOBODY */
   uint32_t tree;         /* index of the first process of its tree */
-  uint32_t depth;
   uint32_t sigchld;
   uint32_t done;
   uint32_t tree_tty;     /* device of the terminal a tree root stands on */
@@ -106,13 +97,9 @@ struct keeper_cold {
   int      state_fd;
   uint32_t gen;
   int      enabled;
-  int      can_getfd;    /* -1 unknown, 0 no, 1 yes */
-  keeper_cold_regs_fn regs;
-  void    *regs_arg;
+  struct keeper_cold_ops ops;
   struct cproc *procs;
   uint32_t n, cap;
-  struct note *notes;
-  size_t   notes_n, notes_cap;
   struct ofd_rep *ofds;
   uint32_t ofds_n, ofds_cap, next_ofd;
   uint64_t *pipes;
@@ -231,7 +218,7 @@ static int read_stat(struct cproc *p) {
 }
 
 struct status_info {
-  uint32_t threads, tracer, umask, seccomp;
+  uint32_t threads, umask;
   uint64_t pending;
   int ok;
 };
@@ -245,23 +232,45 @@ static void read_status(uint32_t pid, struct status_info *si) {
   char *save = NULL;
   for (char *l = strtok_r(b, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
     if (strncmp(l, "Threads:", 8) == 0) { si->threads = (uint32_t)strtoul(l + 8, NULL, 10); si->ok = 1; }
-    else if (strncmp(l, "TracerPid:", 10) == 0) si->tracer = (uint32_t)strtoul(l + 10, NULL, 10);
     else if (strncmp(l, "Umask:", 6) == 0) si->umask = (uint32_t)strtoul(l + 6, NULL, 8);
     else if (strncmp(l, "SigPnd:", 7) == 0) si->pending |= strtoull(l + 7, NULL, 16);
     else if (strncmp(l, "ShdPnd:", 7) == 0) si->pending |= strtoull(l + 7, NULL, 16);
   }
 }
 
-static int is_still(char st) { return st == 'T' || st == 't' || st == 'Z' || st == 'X'; }
-
-static int wait_still(struct cproc *p) {
+/* Wait until a held process stands still. */
+static int wait_still(struct keeper_cold *cs, struct cproc *p) {
   for (int i = 0; i < 100; i++) {
-    uint64_t was = p->start;
-    if (read_stat(p) != 0 || p->start != was) return -ESRCH;
-    if (is_still(p->state)) return 0;
+    int st = cs->ops.held(cs->ops.ud, p->row.rpid);
+    if (st < 0) return -ESRCH;
+    if (st != 0) {
+      uint64_t was = p->start;
+      if (read_stat(p) != 0 || p->start != was) return -ESRCH;
+      p->was_stopped = (st == (int)HOLD_S_JOBCTL) ? 1u : 0u;
+      return 0;
+    }
     usleep(500);
   }
   return -EBUSY;
+}
+
+static int is_gone(const struct cproc *p) { return kill((pid_t)p->row.rpid, 0) != 0 && errno == ESRCH; }
+
+/* Hold all processes for which want() is true, then wait for them. */
+static int hold_all(struct keeper_cold *cs, int (*want)(const struct cproc *p)) {
+  int all = 1;
+  for (uint32_t i = 0u; i < cs->n; i++) {
+    struct cproc *p = &cs->procs[i];
+    if (want(p)) p->held = (cs->ops.hold(cs->ops.ud, p->row.rpid, p->start) != -ESRCH) ? 1u : 0u;
+  }
+  for (uint32_t i = 0u; i < cs->n; i++) {
+    struct cproc *p = &cs->procs[i];
+    if (!want(p) || wait_still(cs, p) == 0) continue;
+    if (p->reason == AYANA_COLD_OK) p->reason = AYANA_COLD_X_RUNNING;
+    if (!is_gone(p)) all = 0;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &cs->frozen_at);
+  return all;
 }
 
 /* Host path to the path the program sees; 0 if it is not inside the root. */
@@ -278,29 +287,34 @@ static size_t to_virtual(const struct keeper_cold *cs, const char *real, char *o
 
 /* ---- Beginning, stopping, settling --------------------------------------- */
 
+/* On unless switched off, as the runtime sees it (rt_snapshots_enabled). */
 int keeper_cold_is_enabled(const char *root_real) {
   char p[1280];
   struct stat st;
-  int n = snprintf(p, sizeof(p), "%s/.ayana/snapshots/" AYANA_COLD_ENABLED_NAME, root_real);
-  return n > 0 && (size_t)n < sizeof(p) && lstat(p, &st) == 0;
+  int n = snprintf(p, sizeof(p), "%s/.ayana/snapshots/" AYANA_COLD_OFF_NAME, root_real);
+  return n > 0 && (size_t)n < sizeof(p) && lstat(p, &st) != 0 && errno == ENOENT;
 }
 
-void keeper_cold_drop_records(const char *root_real, uint32_t gen) {
-  char dir[1280], pfx[48];
+/* Of every snapshot: only the newest can be resumed, and it has none yet. */
+void keeper_cold_drop_records(const char *root_real) {
+  char dir[1280];
   int n = snprintf(dir, sizeof(dir), "%s/.ayana/snapshots", root_real);
   if (n <= 0 || (size_t)n >= sizeof(dir)) return;
-  if (gen) snprintf(pfx, sizeof(pfx), AYANA_COLD_CHANGED_PREFIX "%u_", gen);
-  else snprintf(pfx, sizeof(pfx), AYANA_COLD_CHANGED_PREFIX);
   DIR *d = opendir(dir);
   if (!d) return;
   struct dirent *de;
   while ((de = readdir(d)) != NULL) {
-    if (strncmp(de->d_name, pfx, strlen(pfx)) == 0) (void)unlinkat(dirfd(d), de->d_name, 0);
+    if (strncmp(de->d_name, AYANA_COLD_CHANGED_PREFIX, sizeof(AYANA_COLD_CHANGED_PREFIX) - 1u) == 0) {
+      (void)unlinkat(dirfd(d), de->d_name, 0);
+    }
   }
   closedir(d);
 }
 
-int keeper_cold_set_current(const char *root_real, uint32_t gen) {
+/* tabs: which tree belongs to whom, one "<name> <number>" a line (or NULL). It
+ * is in the same file, so that it always belongs to that snapshot. None of this
+ * waits for the disk: a snapshot outlives the app, not the kernel. */
+int keeper_cold_set_current(const char *root_real, uint32_t gen, const char *tabs) {
   char tmp[1280], fin[1280], num[16];
   int n = snprintf(fin, sizeof(fin), "%s/.ayana/snapshots/" AYANA_COLD_CURRENT_NAME, root_real);
   int m = snprintf(tmp, sizeof(tmp), "%s/.ayana/snapshots/." AYANA_COLD_CURRENT_NAME ".tmp", root_real);
@@ -309,16 +323,40 @@ int keeper_cold_set_current(const char *root_real, uint32_t gen) {
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return -errno;
   int rc = write_all(fd, num, (size_t)l);
-  if (rc == 0 && fsync(fd) != 0) rc = -errno;
+  if (rc == 0 && tabs) rc = write_all(fd, tabs, strlen(tabs));
   close(fd);
   if (rc == 0 && rename(tmp, fin) != 0) rc = -errno;
   if (rc != 0) (void)unlink(tmp);
   return rc;
 }
 
+static int g_can_getfd;
+
+/* The system call may be forbidden with a deadly signal, so a child tries. */
+void keeper_cold_probe(void) {
+  int p[2];
+  char c = 0;
+  if (pipe2(p, O_CLOEXEC) != 0) return;
+  pid_t pid = fork();
+  if (pid < 0) { close(p[0]); close(p[1]); return; }
+  if (pid == 0) {
+    int pf = (int)syscall(__NR_pidfd_open, getpid(), 0);
+    if (pf >= 0 && syscall(__NR_pidfd_getfd, pf, p[1], 0) >= 0) {
+      ssize_t w = write(p[1], "y", 1);
+      (void)w;
+    }
+    _exit(0);
+  }
+  close(p[1]);
+  ssize_t r = read(p[0], &c, 1);
+  close(p[0]);
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+  g_can_getfd = r == 1 && c == 'y';
+}
+
 struct keeper_cold *keeper_cold_begin(const char *root_real, int state_fd, uint32_t gen,
-                                      keeper_cold_regs_fn regs, void *regs_arg) {
-  if (!root_real || root_real[0] != '/') return NULL;
+                                      const struct keeper_cold_ops *ops) {
+  if (!root_real || root_real[0] != '/' || !ops) return NULL;
   struct keeper_cold *cs = (struct keeper_cold *)calloc(1, sizeof(*cs));
   if (!cs) return NULL;
   /* The kernel reports resolved names, so compare with the resolved root. */
@@ -331,9 +369,7 @@ struct keeper_cold *keeper_cold_begin(const char *root_real, int state_fd, uint3
   cs->root_len = n;
   cs->state_fd = state_fd;
   cs->gen = gen;
-  cs->regs = regs;
-  cs->regs_arg = regs_arg;
-  cs->can_getfd = -1;
+  cs->ops = *ops;
   cs->next_ofd = 1u;
   cs->enabled = keeper_cold_is_enabled(root_real);
   return cs;
@@ -348,7 +384,6 @@ int keeper_cold_add(struct keeper_cold *cs, const struct keeper_cold_row *row) {
   memset(p, 0, sizeof(*p));
   p->row = *row;
   if (read_stat(p) != 0) return -ESRCH;
-  p->was_stopped = (p->state == 'T' || p->state == 't') ? 1u : 0u;
   if (!cs->enabled) p->reason = AYANA_COLD_X_DISABLED;
   else if (row->caller) p->reason = AYANA_COLD_X_CALLER;
   cs->n++;
@@ -416,7 +451,6 @@ static uint32_t examine(struct keeper_cold *cs, struct cproc *p, uint32_t *late)
   *late = AYANA_COLD_X_IN_RUNTIME;
   read_status(p->row.rpid, &si);
   if (!si.ok) return AYANA_COLD_X_RUNNING;
-  if (si.tracer != 0u) return AYANA_COLD_X_TRACED;
   if (si.threads != 1u) return AYANA_COLD_X_THREADS;
   uint32_t r = read_runtime(p);
   if (r != AYANA_COLD_OK) return r;
@@ -428,7 +462,8 @@ static uint32_t examine(struct keeper_cold *cs, struct cproc *p, uint32_t *late)
   free(sl);
   if (r != AYANA_COLD_OK) return r;
   if (vfork != 0u) return AYANA_COLD_X_VFORK;
-  if (cs->regs(cs->regs_arg, p->row.rpid, &p->regs) != 0) return AYANA_COLD_X_REGS;
+  int rr = cs->ops.regs(cs->ops.ud, p->row.rpid, &p->regs);
+  if (rr != 0) return (rr == -EBUSY) ? AYANA_COLD_X_TRACED : AYANA_COLD_X_REGS;
   struct ayana_cold_live lv;
   memset(&lv, 0, sizeof(lv));
   lv.sp = p->regs.gpr[31];
@@ -455,9 +490,9 @@ static uint32_t examine(struct keeper_cold *cs, struct cproc *p, uint32_t *late)
     /* A direct call waiting for restart_syscall, which knows only this kernel. */
     if (rd(p->row.rpid, lv.pc, &insn, sizeof(insn)) != 0 || insn == 0xd4000001u) return COLD_WAITING;
   }
-  /* Stopping a child already makes one of these for its parent. */
+  /* A child ended while its parent was held: saved, and sent again then. */
   p->sigchld = (si.pending >> (SIGCHLD - 1)) & 1u;
-  uint64_t pending = si.pending & ~((1ULL << (SIGSTOP - 1)) | (1ULL << (SIGCHLD - 1)));
+  uint64_t pending = si.pending & ~(1ULL << (SIGCHLD - 1));
   if (pending != 0ULL || deferred != 0u) {
     *late = AYANA_COLD_X_SIGNAL;
     return COLD_WAITING;
@@ -490,16 +525,19 @@ static void link_tree(struct keeper_cold *cs) {
     }
   }
   for (uint32_t i = 0u; i < cs->n; i++) {
-    uint32_t t = i, d = 0u;
-    while (d < cs->n && cs->procs[t].parent != AYANA_COLD_NOBODY) { t = cs->procs[t].parent; d++; }
+    uint32_t t = i;
+    for (uint32_t d = 0u; d < cs->n && cs->procs[t].parent != AYANA_COLD_NOBODY; d++) t = cs->procs[t].parent;
     cs->procs[i].tree = t;
-    cs->procs[i].depth = d;
   }
 }
 
-static int can_move(const struct cproc *p) {
-  return p->reason == AYANA_COLD_OK && !p->was_stopped && p->state != 'Z' && p->state != 'X';
+/* Has it still to get to a point worth saving? */
+static int must_move(const struct cproc *p) {
+  return p->reason == AYANA_COLD_OK && !p->settled && !p->was_stopped && p->state != 'Z' && p->state != 'X';
 }
+
+static int is_done(const struct cproc *p) { return p->done != 0u; }
+static int not_caller(const struct cproc *p) { return !p->row.caller; }
 
 static void judge(struct keeper_cold *cs, struct cproc *p, int last) {
   uint32_t late = 0u;
@@ -512,45 +550,20 @@ static void judge(struct keeper_cold *cs, struct cproc *p, int last) {
   }
 }
 
+int keeper_cold_freeze(struct keeper_cold *cs) {
+  return cs ? hold_all(cs, not_caller) : 0;
+}
+
 uint32_t keeper_cold_unsettled(struct keeper_cold *cs, pid_t *pids, uint64_t *starts, uint32_t cap) {
-  uint32_t n = 0u, open_n = 0u;
+  uint32_t n = 0u;
   if (!cs) return 0u;
-  clock_gettime(CLOCK_MONOTONIC, &cs->frozen_at);
   for (uint32_t i = 0u; i < cs->n; i++) {
     struct cproc *p = &cs->procs[i];
     if (p->reason != AYANA_COLD_OK) continue;
-    if (wait_still(p) != 0) { p->reason = AYANA_COLD_X_RUNNING; continue; }
     judge(cs, p, 0);
-    if (can_move(p) && !p->settled) open_n++;
-  }
-  link_tree(cs);
-  if (open_n == 0u) return 0u;
-  /* A process moves together with everything below it, so list them all. */
-  for (uint32_t i = 0u; i < cs->n && n < cap; i++) {
-    if (!can_move(&cs->procs[i])) continue;
-    pids[n] = (pid_t)cs->procs[i].row.rpid;
-    starts[n++] = cs->procs[i].start;
-  }
-  return n;
-}
-
-/* A shell that waits for its job would take a stopped child for a Ctrl-Z. So a
- * process never runs above a stopped child: everything below it runs too,
- * children start first, and parents stop first. */
-static uint32_t mark_movers(struct keeper_cold *cs, uint32_t *deepest) {
-  uint32_t n = 0u;
-  *deepest = 0u;
-  for (uint32_t i = 0u; i < cs->n; i++) {
-    struct cproc *p = &cs->procs[i];
-    p->done = 0u;
-    if (!can_move(p)) continue;
-    uint32_t t = i;
-    for (uint32_t d = 0u; d <= p->depth && t != AYANA_COLD_NOBODY; d++, t = cs->procs[t].parent) {
-      if (can_move(&cs->procs[t]) && !cs->procs[t].settled) { p->done = 1u; break; }
-    }
-    if (!p->done) continue;
-    n++;
-    if (p->depth > *deepest) *deepest = p->depth;
+    if (!must_move(p) || n == cap) continue;
+    pids[n] = (pid_t)p->row.rpid;
+    starts[n++] = p->start;
   }
   return n;
 }
@@ -559,29 +572,19 @@ int keeper_cold_settle(struct keeper_cold *cs) {
   int all = 1;
   if (!cs) return 0;
   for (int round = 0; round < COLD_SETTLE_ROUNDS; round++) {
-    uint32_t deepest = 0u;
-    if (mark_movers(cs, &deepest) == 0u) break;
-    for (uint32_t d = deepest + 1u; d-- > 0u;) {
-      for (uint32_t i = 0u; i < cs->n; i++) {
-        struct cproc *p = &cs->procs[i];
-        if (!p->done || p->depth != d) continue;
-        p->settled = 0u;
-        park(p, 1);
-        (void)kill((pid_t)p->row.rpid, SIGCONT);
-      }
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cs->n; i++) {
+      struct cproc *p = &cs->procs[i];
+      p->done = (uint32_t)must_move(p);
+      if (p->done) { park(p, 1); n++; }
+    }
+    if (n == 0u) break;
+    /* All at once: one of them may hold a lock of the runtime another needs. */
+    for (uint32_t i = 0u; i < cs->n; i++) {
+      if (cs->procs[i].done) cs->ops.unhold(cs->ops.ud, cs->procs[i].row.rpid);
     }
     usleep(1000u << (round < 3 ? round : 3));
-    for (uint32_t d = 0u; d <= deepest; d++) {
-      for (uint32_t i = 0u; i < cs->n; i++) {
-        if (cs->procs[i].done && cs->procs[i].depth == d) (void)kill((pid_t)cs->procs[i].row.rpid, SIGSTOP);
-      }
-      for (uint32_t i = 0u; i < cs->n; i++) {
-        struct cproc *p = &cs->procs[i];
-        if (!p->done || p->depth != d) continue;
-        if (wait_still(p) != 0) { p->reason = AYANA_COLD_X_RUNNING; all = 0; }
-      }
-    }
-    clock_gettime(CLOCK_MONOTONIC, &cs->frozen_at);
+    if (!hold_all(cs, is_done)) all = 0;
     /* All of them again: one that ran may have signalled one that stood. */
     for (uint32_t i = 0u; i < cs->n; i++) {
       if (cs->procs[i].reason == AYANA_COLD_OK) judge(cs, &cs->procs[i], round + 1 == COLD_SETTLE_ROUNDS);
@@ -603,36 +606,19 @@ int keeper_cold_release(struct keeper_cold *cs, int saved) {
     if (p->nudged) parked = 1;
     park(p, 0);
   }
+  for (uint32_t i = 0u; i < cs->n; i++) {
+    if (cs->procs[i].held) cs->ops.unhold(cs->ops.ud, cs->procs[i].row.rpid);
+    cs->procs[i].held = 0u;
+  }
   return parked;
 }
 
 void keeper_cold_end(struct keeper_cold *cs) {
   if (!cs) return;
   free(cs->procs);
-  free(cs->notes);
   free(cs->ofds);
   free(cs->pipes);
   free(cs);
-}
-
-void keeper_cold_note_page(struct keeper_cold *cs, uint32_t vpid,
-                           const struct ayana_snap_page_desc *pd, uint64_t file_off) {
-  if (!cs || !pd || (pd->kind != AYANA_PAGE_RAW && pd->kind != AYANA_PAGE_RLE)) return;
-  if (cs->notes_n == cs->notes_cap) {
-    size_t nc = cs->notes_cap ? cs->notes_cap * 2u : 1024u;
-    struct note *nn = (struct note *)realloc(cs->notes, nc * sizeof(*nn));
-    if (!nn) return; /* the page is written once more */
-    cs->notes = nn;
-    cs->notes_cap = nc;
-  }
-  struct note *nt = &cs->notes[cs->notes_n++];
-  nt->vpid = vpid;
-  nt->kind = pd->kind;
-  nt->stored_len = pd->stored_len;
-  nt->pad = 0u;
-  nt->vaddr = pd->vaddr;
-  nt->hash64 = pd->hash64;
-  nt->file_off = file_off;
 }
 
 /* ---- Memory --------------------------------------------------------------- */
@@ -801,23 +787,6 @@ static void unpatch(const struct mem_ctx *m, uint64_t a, uint8_t *pg) {
   }
 }
 
-static const struct note *find_note(const struct keeper_cold *cs, uint32_t vpid, uint64_t a) {
-  for (size_t lo = 0u, hi = cs->notes_n; lo < hi;) {
-    size_t mid = lo + (hi - lo) / 2u;
-    const struct note *t = &cs->notes[mid];
-    if (t->vpid == vpid && t->vaddr == a) return t;
-    if (t->vpid < vpid || (t->vpid == vpid && t->vaddr < a)) lo = mid + 1u;
-    else hi = mid;
-  }
-  return NULL;
-}
-
-static int cmp_note(const void *a, const void *b) {
-  const struct note *x = (const struct note *)a, *y = (const struct note *)b;
-  if (x->vpid != y->vpid) return (x->vpid > y->vpid) - (x->vpid < y->vpid);
-  return (x->vaddr > y->vaddr) - (x->vaddr < y->vaddr);
-}
-
 static int read_page(uint32_t pid, uint64_t a, uint8_t *dst, uint32_t ps) {
   if (rd(pid, a, dst, ps) == 0) return 0;
   char path[64];
@@ -829,31 +798,25 @@ static int read_page(uint32_t pid, uint64_t a, uint8_t *dst, uint32_t ps) {
   return r == (ssize_t)ps ? 0 : -EIO;
 }
 
-static uint32_t save_page(struct keeper_cold *cs, struct mem_ctx *m, uint64_t a, int anon, int code,
-                          int *ioerr) {
+static uint32_t save_page(struct mem_ctx *m, uint64_t a, int anon, int code, int *ioerr) {
   struct ayana_cold_page r;
   memset(&r, 0, sizeof(r));
   r.vaddr = a;
-  const struct note *t = code ? NULL : find_note(cs, m->p->row.vpid, a);
-  if (t) {
-    r.kind = t->kind; r.stored_len = t->stored_len; r.hash64 = t->hash64; r.file_off = t->file_off;
-  } else {
-    if (read_page(m->p->row.rpid, a, m->b1, m->ps) != 0) return AYANA_COLD_X_PAGES;
-    if (code) unpatch(m, a, m->b1);
-    if (anon && ayana_snap_page_is_zero(m->b1, m->ps)) return AYANA_COLD_OK;
-    uint32_t cl = ayana_snap_rle_compress(m->b1, m->ps, m->b2, m->ps);
-    const uint8_t *d = m->b2;
-    r.kind = AYANA_PAGE_RLE;
-    if (cl == 0u || cl >= m->ps) { cl = m->ps; d = m->b1; r.kind = AYANA_PAGE_RAW; }
-    r.stored_len = cl;
-    r.hash64 = ayana_snap_page_hash64(m->b1, m->ps);
-    r.file_off = m->out_off;
-    int w = write_all(m->out, d, cl);
-    if (w != 0) { *ioerr = w; return AYANA_COLD_X_PAGES; }
-    m->out_off += cl;
-    m->stored += cl;
-    if (m->stored > COLD_MAX_PAGE_BYTES) return AYANA_COLD_X_TOO_BIG;
-  }
+  if (read_page(m->p->row.rpid, a, m->b1, m->ps) != 0) return AYANA_COLD_X_PAGES;
+  if (code) unpatch(m, a, m->b1);
+  if (anon && ayana_snap_page_is_zero(m->b1, m->ps)) return AYANA_COLD_OK;
+  uint32_t cl = ayana_snap_rle_compress(m->b1, m->ps, m->b2, m->ps);
+  const uint8_t *d = m->b2;
+  r.kind = AYANA_PAGE_RLE;
+  if (cl == 0u || cl >= m->ps) { cl = m->ps; d = m->b1; r.kind = AYANA_PAGE_RAW; }
+  r.stored_len = cl;
+  r.hash64 = ayana_snap_page_hash64(m->b1, m->ps);
+  r.file_off = m->out_off;
+  int w = write_all(m->out, d, cl);
+  if (w != 0) { *ioerr = w; return AYANA_COLD_X_PAGES; }
+  m->out_off += cl;
+  m->stored += cl;
+  if (m->stored > COLD_MAX_PAGE_BYTES) return AYANA_COLD_X_TOO_BIG;
   if (m->pages == m->pg_cap) {
     uint64_t nc = m->pg_cap ? m->pg_cap * 2u : 256u;
     struct ayana_cold_page *np = (struct ayana_cold_page *)realloc(m->pg, (size_t)nc * sizeof(*np));
@@ -866,8 +829,8 @@ static uint32_t save_page(struct keeper_cold *cs, struct mem_ctx *m, uint64_t a,
 }
 
 /* Pages of a private mapping that are its own: copied, swapped, or anonymous. */
-static uint32_t save_range(struct keeper_cold *cs, struct mem_ctx *m, uint64_t lo, uint64_t hi,
-                           int anon, int code, int *ioerr) {
+static uint32_t save_range(struct mem_ctx *m, uint64_t lo, uint64_t hi, int anon, int code,
+                           int *ioerr) {
   uint64_t e[512];
   for (uint64_t a = lo; a < hi;) {
     uint64_t n = (hi - a) / m->ps;
@@ -879,7 +842,7 @@ static uint32_t save_range(struct keeper_cold *cs, struct mem_ctx *m, uint64_t l
     for (uint64_t i = 0u; i < n; i++) {
       int present = (int)(e[i] >> 63), swapped = (int)((e[i] >> 62) & 1u), file = (int)((e[i] >> 61) & 1u);
       if (!(present && !file) && !swapped) continue;
-      uint32_t r = save_page(cs, m, a + i * m->ps, anon, code, ioerr);
+      uint32_t r = save_page(m, a + i * m->ps, anon, code, ioerr);
       if (r != AYANA_COLD_OK) return r;
     }
     a += n * m->ps;
@@ -938,7 +901,7 @@ static uint32_t save_piece(struct keeper_cold *cs, struct mem_ctx *m, struct buf
     if (r != AYANA_COLD_OK || v->shared || v->used_kb == 0u) return r;
     /* Changed code would have to be told apart from the runtime's patches. */
     if ((v->prot & 6u) == 4u) return has_own_pages(m, lo, hi) ? AYANA_COLD_X_PAGES : AYANA_COLD_OK;
-    return save_range(cs, m, lo, hi, 0, 0, ioerr);
+    return save_range(m, lo, hi, 0, 0, ioerr);
   }
   if (v->shared) return AYANA_COLD_X_VMA_SHARED;
   if (v->path[0] == '[' && strcmp(v->path, "[stack]") != 0 && strcmp(v->path, "[heap]") != 0 &&
@@ -949,7 +912,7 @@ static uint32_t save_piece(struct keeper_cold *cs, struct mem_ctx *m, struct buf
   if ((v->prot & 4u) == 0u) {
     r = put_vma(cs, m, b, v, AYANA_COLD_VK_ANON, lo, hi, 0ULL, NULL);
     if (r != AYANA_COLD_OK || v->used_kb == 0u) return r;
-    return save_range(cs, m, lo, hi, 1, 0, ioerr);
+    return save_range(m, lo, hi, 1, 0, ioerr);
   }
   /* Executable and anonymous: patched library pages, or a program's own code. */
   for (uint64_t a = lo; a < hi;) {
@@ -959,7 +922,7 @@ static uint32_t save_piece(struct keeper_cold *cs, struct mem_ctx *m, struct buf
     while (end < hi && page_source(m, end, &next) == src && (!src || next == off + (end - a))) end += m->ps;
     r = put_vma(cs, m, b, v, src ? AYANA_COLD_VK_FILE : AYANA_COLD_VK_ANON, a, end, off, src);
     if (r == AYANA_COLD_OK) {
-      r = src ? same_as_file(m, src, a, end, off) : save_range(cs, m, a, end, 1, 1, ioerr);
+      r = src ? same_as_file(m, src, a, end, off) : save_range(m, a, end, 1, 1, ioerr);
     }
     if (r != AYANA_COLD_OK) return r;
     a = end;
@@ -1022,29 +985,6 @@ static uint32_t save_memory(struct keeper_cold *cs, struct mem_ctx *m, struct bu
 
 /* ---- Descriptors ---------------------------------------------------------- */
 
-/* The system call may be forbidden with a deadly signal, so a child tries. The
- * tracer thread can reap that child first; the pipe carries the answer. */
-static int probe_getfd(void) {
-  int p[2];
-  char c = 0;
-  if (pipe2(p, O_CLOEXEC) != 0) return 0;
-  pid_t pid = fork();
-  if (pid < 0) { close(p[0]); close(p[1]); return 0; }
-  if (pid == 0) {
-    int pf = (int)syscall(__NR_pidfd_open, getpid(), 0);
-    if (pf >= 0 && syscall(__NR_pidfd_getfd, pf, p[1], 0) >= 0) {
-      ssize_t w = write(p[1], "y", 1);
-      (void)w;
-    }
-    _exit(0);
-  }
-  close(p[1]);
-  ssize_t r = read(p[0], &c, 1);
-  close(p[0]);
-  (void)waitpid(pid, NULL, 0);
-  return r == 1 && c == 'y';
-}
-
 struct fdinfo { uint64_t pos; uint32_t flags; int locked, ok; };
 
 static void read_fdinfo(uint32_t pid, int fd, struct fdinfo *fi) {
@@ -1065,10 +1005,9 @@ static void read_fdinfo(uint32_t pid, int fd, struct fdinfo *fi) {
 /* Do two descriptors share one open file? 1, 0, or -1 when it cannot be told.
  * Both processes stand still, so a status flag flipped through one of them and
  * looked at through the other cannot be anybody else's doing. */
-static int same_ofd(struct keeper_cold *cs, const struct ofd_rep *a, uint32_t pid, int fd) {
+static int same_ofd(const struct ofd_rep *a, uint32_t pid, int fd) {
   if (a->rpid == pid && a->fd == fd) return 1;
-  if (cs->can_getfd < 0) cs->can_getfd = probe_getfd();
-  if (!cs->can_getfd) return -1;
+  if (!g_can_getfd) return -1;
   int pf = (int)syscall(__NR_pidfd_open, (int)pid, 0);
   if (pf < 0) return -1;
   int d = (int)syscall(__NR_pidfd_getfd, pf, fd, 0);
@@ -1093,7 +1032,7 @@ static uint32_t assign_ofd(struct keeper_cold *cs, struct ayana_cold_fd *f, uint
         o->flags != f->oflags || o->pos != f->pos) {
       continue;
     }
-    int s = same_ofd(cs, o, pid, f->fd);
+    int s = same_ofd(o, pid, f->fd);
     /* Files have positions that matter; the others are the same either way. */
     if (s < 0 && f->kind == AYANA_COLD_FK_FILE) return AYANA_COLD_X_FD_SHARING;
     if (s != 0) { f->ofd = o->id; return AYANA_COLD_OK; }
@@ -1415,7 +1354,8 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
 }
 
 static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_cold_proc *r,
-                          struct buf *b, int fd, uint32_t ps, int *ioerr) {
+                          struct buf *b, int fd, struct ayana_snap_header *h, int *ioerr) {
+  uint32_t ps = h->page_size;
   struct mem_ctx m;
   memset(&m, 0, sizeof(m));
   m.p = p;
@@ -1448,14 +1388,18 @@ static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_
     r->thread_count = 1u;
     r->page_count = m.pages;
   }
-  if (rc == AYANA_COLD_OK) put(b, AYANA_COLD_R_PAGES, 0u, m.pg, (size_t)m.pages * sizeof(*m.pg), NULL, 0u);
+  if (rc == AYANA_COLD_OK) {
+    put(b, AYANA_COLD_R_PAGES, 0u, m.pg, (size_t)m.pages * sizeof(*m.pg), NULL, 0u);
+    h->total_pages += m.pages;
+    h->compressed_bytes += m.stored;
+  }
   if (m.pagemap >= 0) close(m.pagemap);
   free(m.b1); free(m.b2); free(m.pt); free(m.v); free(m.skip); free(m.pg); free(e);
   return rc;
 }
 
-static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, int fd, uint32_t ps,
-                      int *ioerr) {
+static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, int fd,
+                      struct ayana_snap_header *h, int *ioerr) {
   struct ayana_cold_proc r;
   memset(&r, 0, sizeof(r));
   r.vpid = p->row.vpid; r.rpid = p->row.rpid;
@@ -1478,7 +1422,7 @@ static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, in
   uint64_t recs = b->recs;
   put(b, AYANA_COLD_R_PROC, 0u, &r, sizeof(r), NULL, 0u);
   if ((r.flags & AYANA_COLD_PF_ZOMBIE) == 0u && p->reason == AYANA_COLD_OK) {
-    p->reason = p->settled ? save_live(cs, p, &r, b, fd, ps, ioerr) : AYANA_COLD_X_IN_RUNTIME;
+    p->reason = p->settled ? save_live(cs, p, &r, b, fd, h, ioerr) : AYANA_COLD_X_IN_RUNTIME;
     if (p->reason != AYANA_COLD_OK) {
       /* Nothing half-saved stays behind: only the verdict. */
       b->len = at;
@@ -1493,7 +1437,7 @@ static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, in
   if (!b->err) memcpy(b->p + at + sizeof(struct ayana_cold_rec), &r, sizeof(r));
 }
 
-/* ---- The whole section ---------------------------------------------------- */
+/* ---- The whole file ------------------------------------------------------- */
 
 static uint32_t tty_of(const struct cproc *p) {
   for (int fd = 0; fd < 3; fd++) {
@@ -1599,8 +1543,12 @@ static void hash_runtime(const struct cproc *p, struct ayana_cold_container *c) 
   free(b);
 }
 
-int keeper_cold_write(struct keeper_cold *cs, int fd, uint32_t page_size) {
-  if (!cs) return -EINVAL;
+int keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h) {
+  if (!cs || !h) return -EINVAL;
+  uint32_t page_size = h->page_size;
+  h->proc_count = cs->n;
+  h->total_pages = 0ULL;
+  h->compressed_bytes = 0ULL;
   /* A file changed right before the freeze and right after it can carry the
    * same ctime: outlast one tick of the kernel's file clock. */
   struct timespec now;
@@ -1636,7 +1584,6 @@ int keeper_cold_write(struct keeper_cold *cs, int fd, uint32_t page_size) {
   for (uint32_t i = 0u; i < cs->n; i++) {
     if (cs->procs[i].tree == i) cs->procs[i].tree_tty = tty_of(&cs->procs[i]);
   }
-  if (cs->notes_n) qsort(cs->notes, cs->notes_n, sizeof(*cs->notes), cmp_note);
   if (lseek(fd, 0, SEEK_END) < 0) { free(b.p); return -errno; }
 
   int ioerr = 0;
@@ -1646,7 +1593,7 @@ int keeper_cold_write(struct keeper_cold *cs, int fd, uint32_t page_size) {
     for (uint32_t i = 0u; i < cs->n && !b.err && !ioerr; i++) {
       struct cproc *p = &cs->procs[i];
       if (p->done || (p->parent != AYANA_COLD_NOBODY && !cs->procs[p->parent].done)) continue;
-      save_proc(cs, p, &b, fd, page_size, &ioerr);
+      save_proc(cs, p, &b, fd, h, &ioerr);
       p->done = 1u;
       written++;
       more = 1;
@@ -1668,7 +1615,6 @@ int keeper_cold_write(struct keeper_cold *cs, int fd, uint32_t page_size) {
     struct ayana_cold_trailer t;
     memset(&t, 0, sizeof(t));
     t.magic = AYANA_COLD_TRAILER_MAGIC;
-    t.version = AYANA_COLD_VERSION;
     t.meta_off = off + padn;
     t.meta_len = b.len;
     t.rec_count = b.recs;
@@ -1710,9 +1656,60 @@ int keeper_cold_load(int fd, uint32_t page_size, uint8_t **meta, uint64_t *meta_
   return 0;
 }
 
-int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp) {
+static uint64_t start_of(uint32_t rpid) {
+  struct cproc p;
+  memset(&p, 0, sizeof(p));
+  p.row.rpid = rpid;
+  return read_stat(&p) == 0 ? p.start : 0ULL;
+}
+
+uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]) {
+  char path[1280], num[64], boot[40] = "";
+  *out = NULL;
+  int n = snprintf(path, sizeof(path), "%s/.ayana/snapshots/" AYANA_COLD_CURRENT_NAME, root_real);
+  if (n <= 0 || (size_t)n >= sizeof(path) || slurp(path, num, sizeof(num)) <= 0) return 0u;
+  uint32_t gen = (uint32_t)strtoul(num, NULL, 10);
+  n = snprintf(path, sizeof(path), "%s/.ayana/snapshots/snap_%u.aysn", root_real, gen);
+  if (gen == 0u || n <= 0 || (size_t)n >= sizeof(path)) return 0u;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0u;
   uint8_t *meta = NULL;
   uint64_t len = 0ULL, off = 0ULL;
+  int rc = keeper_cold_load(fd, (uint32_t)sysconf(_SC_PAGESIZE), &meta, &len);
+  close(fd);
+  if (rc != 0) return 0u;
+  (void)slurp("/proc/sys/kernel/random/boot_id", boot, sizeof(boot));
+  boot[strcspn(boot, "\n")] = '\0';
+  uint32_t cnt = 0u, cap = 0u;
+  uint32_t (*v)[2] = NULL;
+  struct ayana_cold_rec r;
+  const uint8_t *p;
+  while (ayana_cold_next(meta, len, &off, &r, &p) == 1) {
+    if (r.type == AYANA_COLD_R_CONTAINER) {
+      const struct ayana_cold_container *c = (const struct ayana_cold_container *)(const void *)p;
+      if (strncmp(c->boot_id, boot, sizeof(boot)) != 0) break; /* gone with the last start of the phone */
+    }
+    if (r.type != AYANA_COLD_R_PROC) continue;
+    const struct ayana_cold_proc *c = (const struct ayana_cold_proc *)(const void *)p;
+    if (start_of(c->rpid) == c->start_time) { cnt = 0u; break; } /* it still runs, only the keeper is new */
+    uint32_t (*nv)[2] = (uint32_t (*)[2])grow(v, &cap, cnt + 1u, sizeof(*v));
+    if (!nv) { cnt = 0u; break; }
+    v = nv;
+    v[cnt][0] = c->vpid;
+    v[cnt][1] = c->vpid;
+    for (uint32_t i = 0u; i < cnt; i++) if (v[i][0] == c->ppid_virt) v[cnt][1] = v[i][1];
+    cnt++;
+  }
+  free(meta);
+  if (cnt == 0u) { free(v); v = NULL; }
+  *out = v;
+  return cnt;
+}
+
+int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, uint64_t *pages) {
+  uint8_t *meta = NULL;
+  uint64_t len = 0ULL, off = 0ULL;
+  *pages = 0ULL;
   int rc = keeper_cold_load(fd, page_size, &meta, &len);
   if (rc != 0) return rc;
   struct ayana_cold_rec r;
@@ -1728,6 +1725,7 @@ int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp) {
             ayana_snap_page_hash64(raw, page_size) != pg.hash64) {
           rc = -EIO;
         }
+        (*pages)++;
       }
     } else if (r.type == AYANA_COLD_R_PIPE) {
       struct ayana_cold_pipe pp;

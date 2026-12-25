@@ -318,7 +318,7 @@ private fun KeyCell(
             // The armed fill is the bright accent, not the container tone: the container tone is
             // the same grey the solid key row uses with glass off, so it would vanish there.
             .background(keyArmedFill().copy(alpha = armed))
-            .background(pressWash(source))
+            .pressWash(source)
             .clickable(
                 interactionSource = source,
                 indication = null,

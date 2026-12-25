@@ -81,6 +81,9 @@ struct ayana_keeper_req {
   uint64_t arg3;
 };
 
+/* PROC_FORK: pid_virt is a number kept for a tree of the last snapshot. */
+#define AYANA_KPROC_F_PLACE 1u
+
 /* Process identity that other processes act on (execution-model 4.5). Sent as
  * the payload of PROC_FORK, PROC_EXEC and PROC_SETCRED. */
 /* AYANA_KOP_PTRACE_WAIT flags. */
@@ -143,6 +146,14 @@ long ayana_keeper_conn_connect(struct ayana_keeper_conn *c,
                                const char *sock_path, uint32_t sock_len,
                                ayana_gate_fn gate,
                                const struct ayana_keeper_syscalls *nrs);
+
+/* As above, but tries for a quarter of a second while nobody answers there: a
+ * new keeper may be taking over from one that was killed. Waits with nanosleep. */
+long ayana_keeper_conn_connect_wait(struct ayana_keeper_conn *c,
+                                    const char *sock_path, uint32_t sock_len,
+                                    ayana_gate_fn gate,
+                                    const struct ayana_keeper_syscalls *nrs,
+                                    long nr_nanosleep);
 
 void ayana_keeper_conn_close(struct ayana_keeper_conn *c,
                              ayana_gate_fn gate, long nr_close);

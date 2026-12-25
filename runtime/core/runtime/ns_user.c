@@ -7,11 +7,7 @@
 #include "ayana/ns_user.h"
 #define STATX_NLINK_OFF 16u
 #include "ayana/util.h"
-
-#define E_PERM  1
-#define E_ACCES 13
-#define E_FAULT 14
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 #define NOCHANGE_ID 0xffffffffu
 

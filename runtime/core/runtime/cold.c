@@ -1,5 +1,5 @@
 /*
- * Cold section of a snapshot: record parsing, validation, the decision which
+ * Content of a snapshot: record parsing, validation, the decision which
  * processes come back, and what may be saved for a stopped thread
  * (execution-model section 9).
  *
@@ -9,10 +9,7 @@
  */
 #include "ayana/cold.h"
 #include "ayana/util.h"
-
-#define E_IO    5
-#define E_2BIG  7
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 const char *ayana_cold_reason_str(uint32_t reason) {
   switch (reason) {
@@ -64,10 +61,7 @@ const char *ayana_cold_reason_str(uint32_t reason) {
 const char *ayana_cold_refusal_str(uint32_t refusal) {
   switch (refusal) {
     case AYANA_COLD_REF_NONE:         return "ok";
-    case AYANA_COLD_REF_V1:           return "the snapshot was made by an older version (format 1)";
-    case AYANA_COLD_REF_INCREMENTAL:  return "an incremental snapshot cannot be restored on its own";
     case AYANA_COLD_REF_INCONSISTENT: return "not every process could be stopped for the snapshot";
-    case AYANA_COLD_REF_NO_SECTION:   return "the snapshot holds no process state";
     case AYANA_COLD_REF_CORRUPT:      return "the snapshot file is damaged";
     case AYANA_COLD_REF_ARCH:         return "the snapshot is from another architecture";
     case AYANA_COLD_REF_REBOOT:       return "the phone was restarted since the snapshot";
@@ -88,10 +82,9 @@ const char *ayana_cold_refusal_str(uint32_t refusal) {
 }
 
 uint32_t ayana_cold_header_refusal(const struct ayana_snap_header *h) {
-  if (!h) return AYANA_COLD_REF_CORRUPT;
-  if (h->version < 2u) return AYANA_COLD_REF_V1;
-  if ((h->flags & AYANA_SNAP_F_INCREMENTAL) != 0u) return AYANA_COLD_REF_INCREMENTAL;
-  if ((h->flags & AYANA_SNAP_F_COLD) == 0u) return AYANA_COLD_REF_NO_SECTION;
+  if (!h || h->magic != AYANA_SNAP_MAGIC) return AYANA_COLD_REF_CORRUPT;
+  if (h->version != AYANA_SNAP_VERSION) return AYANA_COLD_REF_RUNTIME;
+  if (ayana_snap_validate_header(h) != 0) return AYANA_COLD_REF_CORRUPT;
   if ((h->flags & AYANA_SNAP_F_CONSISTENT) == 0u) return AYANA_COLD_REF_INCONSISTENT;
   return AYANA_COLD_REF_NONE;
 }
@@ -108,7 +101,7 @@ int ayana_cold_plain_device(const char *path) {
 
 int ayana_cold_check_trailer(const struct ayana_cold_trailer *t, uint64_t file_size) {
   if (!t) return -E_INVAL;
-  if (t->magic != AYANA_COLD_TRAILER_MAGIC || t->version != AYANA_COLD_VERSION) return -E_IO;
+  if (t->magic != AYANA_COLD_TRAILER_MAGIC) return -E_IO;
   if (file_size < sizeof(struct ayana_snap_header) + sizeof(*t)) return -E_IO;
   uint64_t body_end = file_size - sizeof(*t);
   if (t->meta_len == 0ULL || t->meta_len > AYANA_COLD_MAX_META || (t->meta_len & 7ULL) != 0ULL) {

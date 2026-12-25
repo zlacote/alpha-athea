@@ -24,6 +24,10 @@ internal class AyanaShellEngine(
     private val runtime: AyanaContainerRuntime,
     requestedShellPath: String = DEFAULT_SHELL_PATH,
     private val initialDir: String? = null,
+    /** The chat it is the shell of. */
+    private val tab: Long = 0L,
+    /** Go on from where the chat's programs were at the last snapshot, if they can. */
+    private val goOn: Boolean = false,
 ) : TerminalEngine {
 
     private val shellPath: String =
@@ -38,6 +42,15 @@ internal class AyanaShellEngine(
 
     private val _isAlive = MutableStateFlow(false)
     override val isAlive: StateFlow<Boolean> = _isAlive
+
+    override val readsLines: Boolean?
+        get() = synchronized(ioLock) {
+            when (if (masterFd >= 0) PtyBridge.readsLines(masterFd) else -1) {
+                1 -> true
+                0 -> false
+                else -> null
+            }
+        }
 
     private val started = AtomicBoolean(false)
     private val terminated = AtomicBoolean(false)
@@ -91,6 +104,28 @@ internal class AyanaShellEngine(
             runCatching { PtyBridge.resizePty(fd, pid, r, c) }
         }
     }
+
+    /**
+     * Read from /proc. A container's program is started by the runtime with its own arguments, so
+     * they are the program's there, while its name and its file are the runtime's.
+     */
+    override fun foregroundPrograms(): List<List<String>> {
+        val group = synchronized(ioLock) { if (masterFd >= 0) PtyBridge.foregroundGroup(masterFd) else -1 }
+        if (group <= 0) return emptyList()
+        val members = File("/proc").list().orEmpty().mapNotNull { name ->
+            val pid = name.toIntOrNull() ?: return@mapNotNull null
+            val stat = readProc(pid, "stat") ?: return@mapNotNull null
+            // After the name, which may hold anything: state, parent, group, and later the start.
+            val fields = stat.substringAfterLast(") ").split(' ')
+            if (fields.getOrNull(2)?.toIntOrNull() != group) return@mapNotNull null
+            pid to (fields.getOrNull(19)?.toLongOrNull() ?: 0L)
+        }
+        return members.sortedWith(compareByDescending<Pair<Int, Long>> { it.second }.thenByDescending { it.first })
+            .mapNotNull { (pid, _) -> readProc(pid, "cmdline")?.split('\u0000')?.dropLastWhile { it.isEmpty() } }
+            .filter { it.isNotEmpty() }
+    }
+
+    private fun readProc(pid: Int, name: String): String? = runCatching { File("/proc/$pid/$name").readText() }.getOrNull()
 
     override fun terminate() {
         terminated.set(true)
@@ -147,6 +182,7 @@ internal class AyanaShellEngine(
             }
 
             AyanaLog.log("shell", "container shell running, pid $pid")
+            runtime.tabStarted(tab, pid)
             Thread({ readLoop(fd) }, "ayana-pty-reader").start()
             Thread({ waitLoop(pid) }, "ayana-pty-waiter").start()
         } catch (e: Exception) {
@@ -180,9 +216,12 @@ internal class AyanaShellEngine(
             args.add(spec.stateFile.absolutePath)
             args.add("--keeper")
             args.add(spec.keeperSock)
-            if (spec.restoreSnapshot) {
+            val place = if (goOn) runtime.savedPlace(tab) else null
+            if (place != null) {
                 args.add("--restore")
                 args.add("latest")
+                args.add("--restore-root")
+                args.add(place.toString())
             }
         }
         if (spec.censusCsv.isNotEmpty()) {
@@ -214,8 +253,6 @@ internal class AyanaShellEngine(
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TMPDIR=/tmp",
         "ENV=$CONTAINER_BASHRC",
-        "AYANA_BRIDGE_PORT=${spec.bridgePort}",
-        "AYANA_BRIDGE_TOKEN=${spec.bridgeToken}",
     )
 
     private fun writeToMaster(fd: Int, data: ByteArray) {

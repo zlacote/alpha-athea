@@ -121,11 +121,6 @@ void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *u
   (void)t; (void)sig; (void)si; (void)uctx;
 }
 
-long ayana_engine_restore(struct ayana_thread *t, int reader_fd) {
-  (void)t; (void)reader_fd;
-  return -ENOSYS;
-}
-
 static void sigsys_handler(int sig, siginfo_t *si, void *uctx_v) {
   (void)sig;
   ucontext_t *uc = (ucontext_t *)uctx_v;

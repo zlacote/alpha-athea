@@ -43,6 +43,8 @@ class TranscriptBuilder(
     private val expandedOverrides = HashMap<String, Boolean>()
     private var runningOutputId: String? = null
     private var runningOutputIndex: Int = -1
+    /** The answer a message sent meanwhile parted, until the command goes on or ends. */
+    private var partedOutputId: String? = null
     private val runningText = StyledTextBuilder()
     /** Characters already dropped from the head of [runningText], so its window keeps its place. */
     private var runningDropped = 0L
@@ -68,10 +70,14 @@ class TranscriptBuilder(
     // ---------------------------------------------------------------- input
 
     fun applyCommandSubmitted(seq: Long, text: String) {
-        // A still-running output block is deliberately NOT closed here: the
-        // shell buffers the typed bytes and the running command's OSC 133;D
-        // still arrives later. Closing eagerly would drop its exit code and
-        // open a new block below the newer bubble.
+        // Sent while a command still answers (its question answered, or the next command typed
+        // ahead): the answer so far ends here, and the rest of it goes on below the message, as in
+        // any conversation. The command's exit code goes to its last part.
+        val parted = runningOutputId
+        if (parted != null) {
+            finishRunning(null)
+            partedOutputId = parted
+        }
         if (expandedOverrides.isNotEmpty()) {
             expandedOverrides.keys.removeIf { it.startsWith("out-") }
         }
@@ -84,8 +90,9 @@ class TranscriptBuilder(
         if (runningOutputId == null) {
             if (text.isBlank()) return
             val id = nextOutputId()
+            partedOutputId = null
             runningText.clear()
-        runningDropped = 0L
+            runningDropped = 0L
             runningText.append(styled)
             blocks.add(OutputBlock(id = id, styled = styled, running = true))
             runningOutputId = id
@@ -116,6 +123,7 @@ class TranscriptBuilder(
         expandedOverrides.clear()
         runningOutputId = null
         runningOutputIndex = -1
+        partedOutputId = null
         runningText.clear()
         runningDropped = 0L
     }
@@ -218,6 +226,13 @@ class TranscriptBuilder(
     private fun finishRunning(exitCode: Int?) {
         val id = runningOutputId
         if (id == null) {
+            // Parted by a message and silent since: the code belongs to the part above it.
+            val parted = partedOutputId?.let(::indexOfBlock) ?: -1
+            partedOutputId = null
+            if (parted >= 0) {
+                blocks[parted] = (blocks[parted] as OutputBlock).copy(exitCode = exitCode)
+                return
+            }
             // A command that printed nothing and failed still shows its code: without an output
             // block there was nothing to carry it, and `false` looked the same as `true`.
             if (exitCode != null && exitCode != 0 && blocks.lastOrNull() is CommandBlock) {

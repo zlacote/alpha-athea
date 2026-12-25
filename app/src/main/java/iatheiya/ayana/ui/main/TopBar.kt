@@ -44,6 +44,8 @@ fun TopBar(
     pinned: Boolean,
     onOpenDrawer: () -> Unit,
     onNewSession: () -> Unit,
+    /** False when there is nothing the search could look through: the menu leaves it out then. */
+    canSearch: Boolean,
     onSearch: () -> Unit,
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
@@ -114,7 +116,7 @@ fun TopBar(
                 .padding(top = Ui.topBarTopPadding, end = Ui.topBarHorizontalPadding),
         ) {
             AyanaMenuHost(menu, isPopup = false) {
-                if (hasMessages) {
+                if (hasMessages && canSearch) {
                     item(
                         icon = Icons.Default.Search,
                         text = stringResource(R.string.menu_search),

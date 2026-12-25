@@ -4,8 +4,10 @@ import iatheiya.ayana.core.journal.JournalEvent
 import iatheiya.ayana.core.journal.SessionJournal
 import iatheiya.ayana.parse.StreamParser
 import iatheiya.ayana.screen.FullScreenRouter
+import iatheiya.ayana.screen.ScreenSnapshot
 import iatheiya.ayana.transcript.TranscriptBuilder
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * One chat's way from its shell to the screen: the journal that keeps everything, the parser
@@ -20,6 +22,10 @@ internal class SessionPipe(
 ) {
     /** Sends a full-screen program's output to its screen; null while the session has no shell. */
     var router: FullScreenRouter? = null
+
+    /** What the screen shows of the program that has it now, and the program as the UI sees it. */
+    var frames: MutableStateFlow<ScreenSnapshot>? = null
+    var program: ProgramScreen? = null
 
     /**
      * Where the stretches of the chat's history start in its journal, oldest first: one at the
@@ -39,6 +45,15 @@ internal class SessionPipe(
     /** Whether that reading goes on back, stretch after stretch, until the search finds an older match. */
     var searchingBack: Boolean = false
 
+    /** The number of a command sent whose end the shell has not reported yet, if there is one. */
+    var commandOpen: Long? = null
+
+    /** When it was sent. */
+    var commandSince: Long = 0L
+
+    /** Whether there is one, once it has lasted long enough to show: most commands end before anyone could see. */
+    var commandShown: Boolean = false
+
     companion object {
         /**
          * A saved chat, not read yet: only its commands are gone over, the output skipped unread,
@@ -53,8 +68,9 @@ internal class SessionPipe(
             var floor = 0L
             val starts = ArrayList<Long>()
             // Whether the answer to the command before had ended. A command typed while the one
-            // before still ran is no place to cut: the rest of that answer comes after it, and
-            // belongs above it. Such a command stays in the stretch with the one before.
+            // before still ran is no place to cut: that answer goes on after it, in the same
+            // colours and with its exit code still to come. Such a command stays in the stretch
+            // with the one before.
             // Journals written before answers' ends were marked are cut at every command.
             var settled = true
             var marked = false

@@ -8,12 +8,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import kotlin.math.roundToInt
 import androidx.compose.animation.core.animate
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,7 +18,6 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -68,6 +61,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -88,6 +82,7 @@ import kotlinx.coroutines.flow.Flow
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 
 /** Share of the viewport one page key scrolls. */
@@ -156,8 +151,6 @@ fun TranscriptView(
     /** Whether the transcript is scrolled up from its end; the composer shows a jump-down button then. */
     onJumpAvailableChange: (Boolean) -> Unit = {},
     pinchZoomEnabled: Boolean,
-    /** The name on the empty chat shimmers (the first session's greeting, or always if chosen). */
-    greetingAnimated: Boolean = false,
     virtualizeLargeOutput: Boolean = false,
     onTranscriptFontZoom: (Float) -> Unit,
     onToggleBlock: (String) -> Unit,
@@ -179,8 +172,16 @@ fun TranscriptView(
     var selectionEpoch by remember { mutableIntStateOf(0) }
     var maySelect by remember { mutableStateOf(false) }
     CompositionLocalProvider(LocalSelectionEpoch provides selectionEpoch) {
-        BoxWithConstraints(
-            modifier.pointerInput(Unit) {
+        // The chat is as wide as the window; its width is composed with, its height, which changes on
+        // every frame the keyboard slides by, is only read where it is needed.
+        val windowWidth = LocalWindowInfo.current.containerSize.width
+        var roomWidth by remember(windowWidth) { mutableIntStateOf(windowWidth) }
+        val roomHeight = remember { mutableIntStateOf(0) }
+        Box(
+            modifier.onSizeChanged {
+                roomWidth = it.width
+                roomHeight.intValue = it.height
+            }.pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     var moved = false
@@ -203,32 +204,29 @@ fun TranscriptView(
         ) {
             val density = LocalDensity.current
             val maxBubbleWidth = with(density) {
-                (constraints.maxWidth * Ui.bubbleMaxWidthFraction).toInt().toDp()
+                (roomWidth * Ui.bubbleMaxWidthFraction).toInt().toDp()
             }
 
             // Report the real cell geometry to the engine so line wrapping matches.
             val measurer = rememberTextMeasurer()
             val cellStyle = codeStyle()
-            LaunchedEffect(constraints.maxWidth, constraints.maxHeight, cellStyle) {
-                // Once the size stands: the keyboard sliding in changes it on every frame, and the
-                // shell was told of each one.
-                delay(AREA_SETTLE_MS)
-                val layout = measurer.measure(AnnotatedString("M"), cellStyle)
-                val cols = (constraints.maxWidth / layout.size.width.coerceAtLeast(1))
-                    .coerceAtLeast(1)
-                val rows = (constraints.maxHeight / layout.size.height.coerceAtLeast(1))
-                    .coerceAtLeast(1)
-                onAreaResized(rows, cols)
+            val tellSize by rememberUpdatedState(onAreaResized)
+            LaunchedEffect(roomWidth, cellStyle) {
+                val cell = measurer.measure(AnnotatedString("M"), cellStyle).size
+                snapshotFlow { roomHeight.intValue }.collectLatest { height ->
+                    if (height <= 0) return@collectLatest
+                    // Once the size stands: the keyboard sliding in changes it on every frame, and
+                    // the shell was told of each one.
+                    delay(AREA_SETTLE_MS)
+                    tellSize((height / cell.height.coerceAtLeast(1)).coerceAtLeast(1), (roomWidth / cell.width.coerceAtLeast(1)).coerceAtLeast(1))
+                }
             }
 
             // Nothing yet while its history is read: the circle over the screen says so.
-            if (!session.loaded) return@BoxWithConstraints
+            if (!session.loaded) return@Box
 
-            // An empty chat greets the same way in either view.
-            if (session.blocks.isEmpty()) {
-                EmptyGreeting(animated = greetingAnimated, modifier = Modifier.align(Alignment.Center))
-                return@BoxWithConstraints
-            }
+            // An empty chat greets, the same way in either view: the screen draws that (see EmptyGreeting).
+            if (session.blocks.isEmpty()) return@Box
 
             // The raw stream is the same blocks as the chat, shown as one plain text: every answer
             // open and in pieces, no bubbles, no footers. So it loads, scrolls and searches the same way.
@@ -245,10 +243,10 @@ fun TranscriptView(
             // Sized on the screen, not on the room the chat has: that changes on every frame of the
             // keyboard sliding in or out, and every long message was cut up again on each.
             val screenHeightPx = with(density) { androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp.roundToPx() }
-            val viewportChunkSize = remember(screenHeightPx, constraints.maxWidth, cellStyle) {
+            val viewportChunkSize = remember(screenHeightPx, roomWidth, cellStyle) {
                 val charLayout = measurer.measure(AnnotatedString("M"), cellStyle)
                 val rows = (screenHeightPx / charLayout.size.height.coerceAtLeast(1)).coerceAtLeast(20)
-                val cols = (constraints.maxWidth / charLayout.size.width.coerceAtLeast(1)).coerceAtLeast(40)
+                val cols = (roomWidth / charLayout.size.width.coerceAtLeast(1)).coerceAtLeast(40)
                 (rows * cols).coerceIn(Ui.chunkSize / 2, Ui.chunkSize * 2)
             }
             // Architectural: huge fully-expanded output is split into multiple outer
@@ -395,40 +393,51 @@ fun TranscriptView(
                     }
             }
             // A message opened or folded by hand keeps its top where it is, on screen or above it, and
-            // what is below it moves. Shown whole, its item does that itself (see foldGlide). A huge
-            // one is shown in pieces when open, so opening or folding it replaces its items with
-            // others; the list, holding the item at its bottom in place, held the message's end
-            // there, its start carried off the top. So the item just above the message (there is
-            // always one: an older message, the circle of history still to read, or the edge at the
-            // very top) is held where it was instead, once the new items are in.
+            // what is below it moves. The item just above the message (there is always one: an older
+            // message, the circle of history still to read, or the edge at the very top) is held
+            // where it was: once when the message's items are replaced (a huge one is shown in
+            // pieces when open), and on every frame of a glide (see foldGlide). Scrolling the list by
+            // what the message grew did not hold it: near either end of the chat the list had no
+            // room to scroll yet, and the top jumped.
             val itemHeights = remember(session.id) { HashMap<Any, Int>() }
-            val keepTop = remember { arrayOfNulls<KeptTop>(1) }
+            val keepTop = remember(session.id) { arrayOfNulls<KeptTop>(1) }
+            // Room above the oldest message, for one opened in a chat too short to fill the screen:
+            // as much as was empty there. Without it the list, always filling itself to the top, had
+            // to carry the message up. It goes as soon as it is off the screen.
+            val topRoom = remember(session.id) { mutableIntStateOf(0) }
+            val itemsHeld by rememberUpdatedState(listItems)
+            val holdTop: () -> Unit = {
+                val kept = keepTop[0]
+                val at = if (kept == null || dragged) -1 else itemsHeld.indexOfLast { it.holds(kept.blockId) }
+                if (at >= 0) listState.requestScrollToItem(at + 1, -kept!!.top)
+            }
             keepTop[0]?.let { kept ->
-                val holding = listItems.filter { it.holds(kept.blockId) }
-                val openNow = holding.any { it is DisplayItem.Chunk } ||
-                    holding.any { it is DisplayItem.Block && !it.view.collapsed }
-                if (holding.isNotEmpty() && openNow != kept.wasOpen) {
-                    keepTop[0] = null
-                    if (holding.size != kept.items) {
-                        val above = if (kept.aboveKey == EARLIER_KEY || kept.aboveKey == TOP_EDGE_KEY) {
-                            listItems.size
-                        } else {
-                            listItems.indexOfFirst { listKeyOf(it) == kept.aboveKey }
-                        }
-                        if (above >= 0) {
-                            listState.requestScrollToItem(above, -kept.top)
-                            // Not at the end any more, whatever was below now further down.
-                            stickToBottom = false
-                        }
+                if (kept.swapped) return@let
+                val holding = listItems.count { it.holds(kept.blockId) }
+                val openNow = listItems.any { it.holds(kept.blockId) && it.isOpen(raw = false) }
+                if (holding > 0 && openNow != kept.wasOpen) {
+                    kept.swapped = true
+                    // Not at the end any more, whatever was below now further down.
+                    if (openNow) stickToBottom = false
+                    if (holding != kept.items) {
+                        listState.requestScrollToItem(listItems.indexOfLast { it.holds(kept.blockId) } + 1, -kept.top)
                     }
                 }
+            }
+            LaunchedEffect(listState, topRoom) {
+                snapshotFlow {
+                    topRoom.intValue > 0 && listState.layoutInfo.visibleItemsInfo.let { seen ->
+                        seen.isNotEmpty() && seen.last().key != TOP_EDGE_KEY
+                    }
+                }.collect { unseen -> if (unseen) topRoom.intValue = 0 }
             }
             val toggleKeepingTop: (String) -> Unit = { blockId ->
                 val items = listItems
                 val holding = items.indices.filter { items[it].holds(blockId) }
                 // The block's top: from the highest of its items in view, and the heights of any of
                 // its items above that, out of view.
-                val seen = listState.layoutInfo.visibleItemsInfo
+                val info = listState.layoutInfo
+                val seen = info.visibleItemsInfo
                     .filter { it.index in holding }
                     .maxByOrNull { it.index }
                 keepTop[0] = if (holding.isEmpty() || seen == null) {
@@ -439,12 +448,13 @@ fun TranscriptView(
                     val guess = if (known.isEmpty()) seen.size else known.sum() / known.size
                     var top = seen.offset + seen.size
                     for (i in seen.index + 1..topIndex) top += itemHeights[listKeyOf(items[i])] ?: guess
+                    val highest = info.visibleItemsInfo.last()
+                    val empty = info.viewportEndOffset - info.afterContentPadding - (highest.offset + highest.size)
+                    if (highest.key == TOP_EDGE_KEY && empty > 0) topRoom.intValue += empty
                     KeptTop(
                         blockId = blockId,
-                        wasOpen = holding.any { items[it] is DisplayItem.Chunk } ||
-                            holding.any { (items[it] as? DisplayItem.Block)?.view?.collapsed == false },
+                        wasOpen = holding.any { items[it].isOpen(raw = false) },
                         items = holding.size,
-                        aboveKey = if (topIndex + 1 < items.size) listKeyOf(items[topIndex + 1]) else TOP_EDGE_KEY,
                         top = top,
                     )
                 }
@@ -607,16 +617,8 @@ fun TranscriptView(
             val currentHit = search?.current
             val currentMatchId = currentHit?.blockId
 
-            if (views.isEmpty()) {
-                EmptyGreeting(animated = greetingAnimated, modifier = Modifier.align(Alignment.Center))
-                return@BoxWithConstraints
-            }
-
-            // An item folded or opened by hand keeps its top where it is: the list scrolls by what
-            // it grows, so its bottom moves instead (the list is laid out from the bottom up).
-            val foldFollow = remember(listState) {
-                FoldFollow(scrollBy = { listState.dispatchRawDelta(it) })
-            }
+            val holdTopNow by rememberUpdatedState(holdTop)
+            val foldFollow = remember { FoldFollow(holdTop = { holdTopNow() }) }
             // The height each piece of a large open output last had, so the output, folded into one
             // piece, glides down from that height instead of snapping to its folded size.
             val pieceHeights = remember(session.id) { HashMap<String, HashMap<Int, Int>>() }
@@ -682,6 +684,7 @@ fun TranscriptView(
                                             previewLines = previewLines,
                                             jumpToBottom = jumpToBottom,
                                             glideFrom = { pieceHeights.remove(block.id)?.values?.sum() },
+                                            foldedByHand = { keepTop[0]?.let { it.blockId == block.id && it.wasOpen } == true },
                                             onToggle = { toggleKeepingTop(block.id) },
                                             onCopy = onCopyOutput,
                                         )
@@ -753,6 +756,9 @@ fun TranscriptView(
                     }
                     // The circle at the top while there is more above; the list being laid out from the
                     // bottom up, the last item is the topmost.
+                    // Not before the chat is there: the list keeps to the item it first showed, and
+                    // with this one alone in it, a chat then opened at its top instead of its end.
+                    if (listItems.isEmpty()) return@LazyColumn
                     if (hasEarlier) {
                         item(key = EARLIER_KEY) {
                             Box(Modifier.fillMaxWidth().padding(vertical = Ui.spaceM), contentAlignment = Alignment.Center) {
@@ -766,7 +772,9 @@ fun TranscriptView(
                     } else {
                         // The very top: something above the oldest message for a message opened or
                         // folded at the top to be held by (see keepTop).
-                        item(key = TOP_EDGE_KEY) { Box(Modifier.fillMaxWidth().height(1.dp)) }
+                        item(key = TOP_EDGE_KEY) {
+                            Box(Modifier.fillMaxWidth().height(1.dp + with(density) { topRoom.intValue.toDp() }))
+                        }
                     }
                 }
             }
@@ -806,29 +814,6 @@ private fun RawText(text: String, query: String?) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = Ui.outputPaddingH),
         )
     }
-}
-
-@Composable
-internal fun BlinkingCursor() {
-    val transition = rememberInfiniteTransition(label = "cursor")
-    val alpha = transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.1f,
-        animationSpec = infiniteRepeatable(
-            tween(600, easing = LinearEasing),
-            RepeatMode.Reverse,
-        ),
-        label = "cursorAlpha",
-    )
-    Text(
-        text = "▊",
-        style = codeStyle(),
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier
-            // Read while drawing, so the blink repaints without recomposing.
-            .graphicsLayer { this.alpha = alpha.value }
-            .padding(top = Ui.keyRowPaddingV),
-    )
 }
 
 /** Fades the last [height] of the content out to transparent: what is behind shows through, untouched. */
@@ -918,16 +903,18 @@ internal class ChatRise(
     }
 }
 
-/** A message opened or folded by hand: the item above it, and where it was, to hold it there. */
+/** A message opened or folded by hand, and where its top was, to hold it there. */
 private class KeptTop(
     val blockId: String,
     val wasOpen: Boolean,
+    /** How many of the list's items it was. */
     val items: Int,
-    /** The item above the message; [TOP_EDGE_KEY] for the topmost item, whichever it is. */
-    val aboveKey: Any,
     /** Where the message's top was, up from the list's bottom: where the item above is held. */
     val top: Int,
-)
+) {
+    /** Its new items are in the list. */
+    var swapped = false
+}
 
 /** The item at the very top of the chat, above its oldest message, when no history is left to read. */
 private const val TOP_EDGE_KEY = "top-edge"

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Before packages are installed: stops while there is still room to finish what was begun.
+avail_kb=$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 65536 ]; then
+    echo "Ayana: low storage ($avail_kb KB free); free space before installing packages." >&2
+    exit 1
+fi
+exit 0

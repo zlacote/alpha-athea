@@ -21,10 +21,11 @@ import kotlin.math.roundToInt
 
 /**
  * A list whose items grow from their bottom (one laid out from the bottom up, as the chat is)
- * tells [foldGlide] how to keep an item's top in place instead: it scrolls the list by what the
- * item grows, in the same frame. That holds wherever the item is, at the top of the screen too.
+ * tells [foldGlide] how to keep an item's top in place instead: [holdTop] is called on every frame
+ * of a glide by hand, and puts the top back where it was as the hand touched it, whatever the
+ * item's height is now.
  */
-class FoldFollow(val scrollBy: (Float) -> Unit)
+class FoldFollow(val holdTop: () -> Unit)
 
 val LocalFoldFollow = staticCompositionLocalOf<FoldFollow?> { null }
 
@@ -57,9 +58,8 @@ fun Modifier.foldGlide(
                 targetValue = job.to.toFloat(),
                 animationSpec = if (job.byHand) HAND_GLIDE else SEND_GLIDE,
             ) { value, _ ->
-                val before = glide.shown
                 glide.shown = value.roundToInt()
-                if (keepTop) follow?.scrollBy((glide.shown - before).toFloat())
+                if (keepTop) follow?.holdTop()
             }
             glide.job = null
             settled()

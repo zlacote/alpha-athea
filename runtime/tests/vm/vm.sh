@@ -11,7 +11,7 @@ echo 1 > /proc/sys/debug/exception-trace
 cat > $W/env.sh <<'X'
 W=/tmp/w; R=/rootfs
 start_keeper() { # [keeper options]
-  /ov/keeper --lock $W/k.lock --state $W/state --sock @ak --root $R --container-id 7 "$@" > $W/k.log 2>&1 &
+  /ov/keeper --lock $W/k.lock --state $W/state --sock @ak --root $R --container-id 7 "$@" < ${KEEPER_IN:-/dev/null} > $W/k.log 2>&1 &
   KEEPER=$!
   n=0; while ! grep -q '@ak' /proc/net/unix && [ $n -lt 100 ]; do n=$((n+1)); usleep 50000; done
 }

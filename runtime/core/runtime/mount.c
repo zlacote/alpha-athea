@@ -5,18 +5,7 @@
  */
 #include "ayana/mount.h"
 #include "ayana/util.h"
-
-#define E_NOENT       2
-#define E_BADF        9
-#define E_NOMEM       12
-#define E_ACCES       13
-#define E_BUSY        16
-#define E_EXDEV       18
-#define E_INVAL       22
-#define E_ROFS        30
-#define E_NAMETOOLONG 36
-#define E_NOSYS       38
-#define E_LOOP        40
+#include "ayana/errno.h"
 
 #define AT_FDCWD_V     -100L
 #define AT_FDCWD_I32   (-100)
@@ -730,7 +719,7 @@ long ayana_mount_open(const struct ayana_mount_table *mt,
     long fd = gate(nrs->nr_openat2, (long)m.dir_fd, (long)(uintptr_t)rel,
                    (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);
     if (fd >= 0) return fd;
-    if (fd != -E_NOSYS && fd != -E_NOENT && fd != -E_ACCES && fd != -E_EXDEV && fd != -E_INVAL) {
+    if (fd != -E_NOSYS && fd != -E_NOENT && fd != -E_ACCES && fd != -E_XDEV && fd != -E_INVAL) {
       return fd;
     }
   }

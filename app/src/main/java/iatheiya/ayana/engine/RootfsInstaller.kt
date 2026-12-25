@@ -52,10 +52,7 @@ internal class RootfsInstaller(private val context: Context) {
         }
         ensureWorldReadable(File(rootfsDir, "etc/hosts"))
         ensureWorldReadable(File(rootfsDir, "etc/resolv.conf"))
-        syncBashrc()
-        syncAptSpaceHook()
-        syncAyanaCtl()
-        syncAndroidBridge()
+        syncAyanaFiles()
     }
 
     fun writeResolvConf(nameserverIp: String) {
@@ -88,188 +85,20 @@ internal class RootfsInstaller(private val context: Context) {
         runCatching { Os.chmod(File(rootfsDir, "dev/shm").path, 0x3ff) } // 01777
     }
 
-    private fun syncBashrc() {
-        val bytes = context.assets.open(BASHRC_ASSET).use { it.readBytes() }
-        val target = File(rootfsDir, "etc/ayana/bashrc")
-        writeBytesIfChanged(target, bytes, 0x1a4) // 0644
-    }
-
-    /**
-     * Installs an apt pre-invoke storage guard (execution-model section 6)
-     * without modifying any Debian package file.
-     */
-    /**
-     * Installs the in-container /usr/local/bin/ayanactl CLI that talks to the
-     * keeper via the generated /proc/ayana/ctl VFD without exposing /.ayana/.
-     */
-    private fun syncAyanaCtl() {
-        val script = (
-            "#!/bin/sh\n" +
-                "set -eu\n" +
-                "CTL=\"/proc/ayana/ctl\"\n" +
-                "if [ \$# -eq 0 ] || [ \"\$1\" = \"help\" ] || [ \"\$1\" = \"-h\" ] || [ \"\$1\" = \"--help\" ]; then\n" +
-                "  printf 'Usage: ayanactl <command> [args...]\\n'\n" +
-                "  printf '  status                    Show keeper, tables, cache, and snapshot telemetry\\n'\n" +
-                "  printf '  cache stats               Show persistent patch cache file count and bytes\\n'\n" +
-                "  printf '  cache clear               Clear cached .sites files from the hidden cache\\n'\n" +
-                "  printf '  snapshot save [full|inc]  Save a container snapshot (default: full)\\n'\n" +
-                "  printf '  snapshot list             List saved container snapshots\\n'\n" +
-                "  printf '  snapshot verify <gen>     Verify header, RLE, and 64-bit page hashes\\n'\n" +
-                "  printf '  snapshot plan <gen>       Show which processes a restore would resume, and why not\\n'\n" +
-                "  printf '  snapshot enable|disable   Let new sessions be resumed after the app was killed\\n'\n" +
-                "  printf '  snapshot delete <gen|all> Delete a saved snapshot generation or all\\n'\n" +
-                "  printf '  pageout                   Ring doorbell pageout across container processes\\n'\n" +
-                "  printf '  boundary stop [pid]       Arm stop boundary on container process(es) (skips caller chain)\\n'\n" +
-                "  printf '  boundary resume [pid]     Clear stop boundary on container process(es)\\n'\n" +
-                "  exit 0\n" +
-                "fi\n" +
-                "if [ \"\$1\" = \"status\" ] && [ \$# -eq 1 ]; then\n" +
-                "  exec cat \"\$CTL\"\n" +
-                "fi\n" +
-                "cmd=\"\$*\"\n" +
-                "exec 3<>\"\$CTL\"\n" +
-                "if printf '%s\\n' \"\$cmd\" >&3 2>/dev/null; then\n" +
-                "  cat <&3\n" +
-                "  exec 3<&-\n" +
-                "else\n" +
-                "  cat <&3 >&2\n" +
-                "  exec 3<&-\n" +
-                "  exit 1\n" +
-                "fi\n"
-            ).toByteArray(StandardCharsets.UTF_8)
-        val ctlFile = File(rootfsDir, "usr/local/bin/ayanactl")
-        writeBytesIfChanged(ctlFile, script, 0x1ed) // 0755
-    }
-
-
-    /**
-     * Installs /usr/local/bin/android to invoke Android system commands and
-     * platform probes (`android info`) through the authenticated Android app
-     * loopback bridge (with direct execution fallback when no bridge is configured).
-     */
-    private fun syncAndroidBridge() {
-        val script = (
-            "#!/bin/bash\n" +
-                "set -eu\n" +
-                "ANDROID_PATH=\"/system/bin:/system/xbin:/vendor/bin:/product/bin:/system_ext/bin\"\n" +
-                "if [ \$# -eq 0 ] || [ \"\$1\" = \"-h\" ] || [ \"\$1\" = \"--help\" ]; then\n" +
-                "  printf 'Usage: android <command> [args...]\\n'\n" +
-                "  printf '       android info\\n'\n" +
-                "  printf '       android --list\\n'\n" +
-                "  printf 'Run an Android system command or query Android host info.\\n'\n" +
-                "  exit 0\n" +
-                "fi\n" +
-                "BRIDGE_PORT=\"\${AYANA_BRIDGE_PORT:-}\"\n" +
-                "BRIDGE_TOKEN=\"\${AYANA_BRIDGE_TOKEN:-}\"\n" +
-                "if [ -z \"\$BRIDGE_PORT\" ] || [ -z \"\$BRIDGE_TOKEN\" ]; then\n" +
-                "  if [ -r /etc/ayana/bridge ]; then\n" +
-                "    {\n" +
-                "      IFS= read -r BRIDGE_PORT || true\n" +
-                "      IFS= read -r BRIDGE_TOKEN || true\n" +
-                "    } < /etc/ayana/bridge\n" +
-                "  fi\n" +
-                "fi\n" +
-                "if [ -n \"\$BRIDGE_PORT\" ] && [ -n \"\$BRIDGE_TOKEN\" ]; then\n" +
-                "  exec 4>&2 2>/dev/null\n" +
-                "  if ! exec 3<>/dev/tcp/127.0.0.1/\"\$BRIDGE_PORT\"; then\n" +
-                "    exec 2>&4 4>&-\n" +
-                "    printf 'android: bridge unavailable on 127.0.0.1:%s\\n' \"\$BRIDGE_PORT\" >&2\n" +
-                "    exit 126\n" +
-                "  fi\n" +
-                "  exec 2>&4 4>&-\n" +
-                "  printf 'AYANA-BRIDGE 1 %s\\nCMD %d\\n' \"\$BRIDGE_TOKEN\" \"\$#\" >&3\n" +
-                "  for arg in \"\$@\"; do\n" +
-                "    printf '%s' \"\$arg\" | base64 -w0 >&3\n" +
-                "    printf '\\n' >&3\n" +
-                "  done\n" +
-                "  rc=1\n" +
-                "  got_x=0\n" +
-                "  while IFS=' ' read -r tag payload <&3; do\n" +
-                "    case \"\$tag\" in\n" +
-                "      O)\n" +
-                "        if [ -n \"\${payload:-}\" ]; then\n" +
-                "          printf '%s' \"\$payload\" | base64 -d\n" +
-                "        fi\n" +
-                "        ;;\n" +
-                "      E)\n" +
-                "        if [ -n \"\${payload:-}\" ]; then\n" +
-                "          printf '%s' \"\$payload\" | base64 -d >&2\n" +
-                "        fi\n" +
-                "        ;;\n" +
-                "      X)\n" +
-                "        rc=\"\${payload:-1}\"\n" +
-                "        got_x=1\n" +
-                "        break\n" +
-                "        ;;\n" +
-                "    esac\n" +
-                "  done\n" +
-                "  exec 3<&-\n" +
-                "  if [ \"\$got_x\" -eq 0 ]; then\n" +
-                "    printf 'android: bridge closed without result\\n' >&2\n" +
-                "    exit 126\n" +
-                "  fi\n" +
-                "  exit \"\$rc\"\n" +
-                "fi\n" +
-                "if [ \"\$1\" = \"--list\" ] && [ \$# -eq 1 ]; then\n" +
-                "  for d in /system/bin /system/xbin /vendor/bin /product/bin /system_ext/bin; do\n" +
-                "    if [ -d \"\$d\" ] && [ -r \"\$d\" ]; then\n" +
-                "      for f in \"\$d\"/*; do\n" +
-                "        if [ -x \"\$f\" ] && [ ! -d \"\$f\" ]; then\n" +
-                "          printf '%s\\n' \"\${f##*/}\"\n" +
-                "        fi\n" +
-                "      done\n" +
-                "    fi\n" +
-                "  done | sort -u\n" +
-                "  exit 0\n" +
-                "fi\n" +
-                "cmd=\"\$1\"\n" +
-                "shift\n" +
-                "target=\"\"\n" +
-                "case \"\$cmd\" in\n" +
-                "  */*)\n" +
-                "    if [ -x \"\$cmd\" ] && [ ! -d \"\$cmd\" ]; then\n" +
-                "      target=\"\$cmd\"\n" +
-                "    fi\n" +
-                "    ;;\n" +
-                "  *)\n" +
-                "    for d in /system/bin /system/xbin /vendor/bin /product/bin /system_ext/bin; do\n" +
-                "      if [ -x \"\$d/\$cmd\" ] && [ ! -d \"\$d/\$cmd\" ]; then\n" +
-                "        target=\"\$d/\$cmd\"\n" +
-                "        break\n" +
-                "      fi\n" +
-                "    done\n" +
-                "    ;;\n" +
-                "esac\n" +
-                "if [ -z \"\$target\" ]; then\n" +
-                "  printf 'android: %s: not found in %s\\n' \"\$cmd\" \"\$ANDROID_PATH\" >&2\n" +
-                "  exit 127\n" +
-                "fi\n" +
-                "unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT\n" +
-                "export ANDROID_ROOT=\"/system\" ANDROID_DATA=\"/data\" ANDROID_STORAGE=\"/storage\"\n" +
-                "export PATH=\"\$ANDROID_PATH\"\n" +
-                "exec \"\$target\" \"\$@\"\n"
-            ).toByteArray(StandardCharsets.UTF_8)
-        val bridgeFile = File(rootfsDir, "usr/local/bin/android")
-        writeBytesIfChanged(bridgeFile, script, 0x1ed) // 0755
-    }
-
-    private fun syncAptSpaceHook() {
-        val hookScript = (
-            "#!/bin/sh\n" +
-                "avail_kb=\$(df -Pk / 2>/dev/null | awk 'NR==2 {print \$4}')\n" +
-                "if [ -n \"\$avail_kb\" ] && [ \"\$avail_kb\" -lt 65536 ]; then\n" +
-                "  echo \"Ayana: low storage (\${avail_kb} KB free); free space before installing packages.\" >&2\n" +
-                "  exit 1\n" +
-                "fi\n" +
-                "exit 0\n"
-            ).toByteArray(StandardCharsets.UTF_8)
-        val scriptFile = File(rootfsDir, "usr/local/libexec/ayana-space-check")
-        writeBytesIfChanged(scriptFile, hookScript, 0x1ed) // 0755
-
-        val conf = "DPkg::Pre-Invoke { \"/usr/local/libexec/ayana-space-check\"; };\n"
-            .toByteArray(StandardCharsets.UTF_8)
-        val confFile = File(rootfsDir, "etc/apt/apt.conf.d/99ayana-space")
-        writeBytesIfChanged(confFile, conf, 0x1a4) // 0644
+    /** The files Ayana adds to the container, each kept as the app has it. */
+    private fun syncAyanaFiles() {
+        for ((asset, path, mode) in AYANA_FILES) {
+            val bytes = context.assets.open(asset).use { it.readBytes() }
+            writeBytesIfChanged(File(rootfsDir, path), bytes, mode)
+        }
+        val apt = "DPkg::Pre-Invoke { \"/usr/local/libexec/ayana-space-check\"; };\n" +
+            "APT::Update::Pre-Invoke { \"/usr/local/libexec/ayana-apt-lists\"; };\n"
+        writeBytesIfChanged(File(rootfsDir, "etc/apt/apt.conf.d/99ayana"), apt.toByteArray(), MODE_0644)
+        // What earlier versions added under other names. A file of the user's own by that name stays.
+        for ((path, mark) in FORMER_FILES) {
+            val file = File(rootfsDir, path)
+            if (file.isFile && runCatching { mark in file.readText() }.getOrDefault(false)) file.delete()
+        }
     }
 
     private fun writeBytesIfChanged(target: File, bytes: ByteArray, mode: Int) {
@@ -549,10 +378,25 @@ internal class RootfsInstaller(private val context: Context) {
 
     private companion object {
         const val ROOTFS_ASSET = "rootfs.tar"
-        const val BASHRC_ASSET = "ayana-bashrc"
         const val MARKER_NAME = "rootfs-trixie-v1.ok"
         const val IO_BUFFER_SIZE = 65536
         const val MODE_0644 = 0x1a4
         const val MODE_0600 = 0x180
+        const val MODE_0755 = 0x1ed
+
+        /** Asset, place in the container, and rights. */
+        val AYANA_FILES = listOf(
+            Triple("ayana-bashrc", "etc/ayana/bashrc", MODE_0644),
+            Triple("ayana", "usr/local/bin/ayana", MODE_0755),
+            Triple("ayana-space-check", "usr/local/libexec/ayana-space-check", MODE_0755),
+            Triple("ayana-apt-lists", "usr/local/libexec/ayana-apt-lists", MODE_0755),
+        )
+
+        /** Place, and words only Ayana's own file has. */
+        val FORMER_FILES = listOf(
+            "usr/local/bin/ayanactl" to "/proc/ayana/ctl",
+            "usr/local/bin/android" to "AYANA-BRIDGE",
+            "etc/apt/apt.conf.d/99ayana-space" to "ayana-space-check",
+        )
     }
 }

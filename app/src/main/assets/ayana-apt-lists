@@ -1,0 +1,14 @@
+#!/bin/sh
+# Before `apt update`: a package index that has expired is asked for anew, whole. apt would only ask
+# whether it has changed, and where the answer is a wrong "no" (a cache on the way, a mirror behind),
+# it refuses the expired one, on every try, until the lists are deleted by hand. The old index stays
+# in place in case there is no network; with its time gone, apt has nothing to ask "since" of.
+now=$(date +%s)
+for list in /var/lib/apt/lists/*_InRelease /var/lib/apt/lists/*_Release; do
+    [ -f "$list" ] || continue
+    until=$(sed -n '/^\(MD5Sum\|SHA256\):/q; s/^Valid-Until: *//p' "$list")
+    [ -n "$until" ] || continue
+    until=$(date -d "$until" +%s 2>/dev/null) || continue
+    [ "$until" -gt "$now" ] || touch -d @0 "$list"
+done
+exit 0

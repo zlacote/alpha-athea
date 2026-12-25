@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -88,6 +91,34 @@ static pid_t spawn_keeper(const char *kbin, const char *lock_p, const char *stat
   return spawn_keeper_ex(kbin, lock_p, state_p, sock_p, nonblock, NULL);
 }
 
+/* A keeper that starts to listen after a number of attempts. */
+static int g_refuse, g_refusal, g_connects;
+static long g_slept_ms, g_last_ms;
+
+static long late_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  if (nr == __NR_socket) return 77;
+  if (nr == __NR_nanosleep) {
+    const struct timespec *ts = (const struct timespec *)(uintptr_t)a0;
+    g_last_ms = ts->tv_nsec / 1000000L;
+    g_slept_ms += ts->tv_sec * 1000L + g_last_ms;
+  }
+  if (nr != __NR_connect) return 0;
+  g_connects++;
+  return (g_refuse-- > 0) ? -g_refusal : 0;
+}
+
+static long late_connect(int refuse, int refusal, const struct ayana_keeper_syscalls *knrs) {
+  struct ayana_keeper_conn c;
+  ayana_keeper_conn_init(&c);
+  g_refuse = refuse;
+  g_refusal = refusal;
+  g_connects = 0;
+  g_slept_ms = g_last_ms = 0L;
+  long r = ayana_keeper_conn_connect_wait(&c, "/k", 3u, late_gate, knrs, __NR_nanosleep);
+  return (r == 0 && c.fd != 77) ? 1 : r;
+}
+
 static int connect_with_retry(struct ayana_keeper_conn *c, const char *sock_abs, uint32_t slen,
                               const struct ayana_keeper_syscalls *knrs, int tries) {
   for (int i = 0; i < tries; i++) {
@@ -128,6 +159,13 @@ int main(void) {
   struct ayana_vfd_syscalls vnrs = {
       __NR_getsockopt, __NR_fstat, __NR_sendmsg, __NR_recvmsg,
   };
+
+  check("client: a keeper that comes late is waited for", late_connect(3, ECONNREFUSED, &knrs) == 0 &&
+        g_connects == 4 && g_slept_ms == 7L);
+  check("client: and one whose queue is full", late_connect(1, EAGAIN, &knrs) == 0 && g_connects == 2);
+  check("client: with longer pauses, not for ever", late_connect(1000, ECONNREFUSED, &knrs) == -ECONNREFUSED &&
+        g_connects == 9 && g_slept_ms == 255L && g_last_ms == 128L);
+  check("client: another error is final", late_connect(1000, ENOENT, &knrs) == -ENOENT && g_connects == 1);
 
   /* 1. Start active keeper #1 and verify nonblock contender fails immediately. */
   pid_t k1 = spawn_keeper_ex(kbin, lock_p, state_p, sock_arg, 0, tmpdir);
@@ -492,6 +530,23 @@ int main(void) {
   ayana_keeper_conn_close(&kc, host_gate, __NR_close);
   ayana_shstate_detach(&view, host_gate, &snrs);
   close(sfd);
+  /* A keeper that does not run for a moment must not lose anybody. */
+  static int storm[300];
+  int queued = 0;
+  struct sockaddr_un ksa;
+  memset(&ksa, 0, sizeof(ksa));
+  ksa.sun_family = AF_UNIX;
+  memcpy(ksa.sun_path, sock_wire, sock_len);
+  kill(k2, SIGSTOP);
+  waitpid(k2, NULL, WUNTRACED);
+  for (int i = 0; i < 300; i++) {
+    storm[i] = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (connect(storm[i], (struct sockaddr *)&ksa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sock_len)) == 0) queued++;
+  }
+  kill(k2, SIGCONT);
+  check("keeper: 300 connections wait for a busy keeper", queued == 300);
+  for (int i = 0; i < 300; i++) close(storm[i]);
+
   kill(k2, SIGTERM);
   waitpid(k2, NULL, 0);
   unlink(lock_p);

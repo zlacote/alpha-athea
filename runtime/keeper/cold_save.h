@@ -1,9 +1,10 @@
 /*
  * Save side of a cold restore (execution-model section 9): collects what a
- * stopped process tree needs to come back and appends it to a full snapshot.
+ * stopped process tree needs to come back and writes it to the snapshot file.
  *
  * Called from the keeper's request loop only. It never calls ptrace itself:
- * registers come through a callback that asks the tracer thread.
+ * processes are stopped, let go and read through callbacks that ask the tracer
+ * thread (hold.h), so the stop is the invisible one of the cgroup freezer.
  */
 #ifndef AYANA_KEEPER_COLD_SAVE_H
 #define AYANA_KEEPER_COLD_SAVE_H
@@ -31,50 +32,65 @@ struct keeper_cold_regs {
   uint32_t sve_active; /* vector state wider than 128 bits */
 };
 
-/* Fill *out for a stopped thread; 0 or a negative errno. */
-typedef int (*keeper_cold_regs_fn)(void *arg, uint32_t tid, struct keeper_cold_regs *out);
+struct keeper_cold_ops {
+  void *ud;
+  /* Begin and end the stop of a whole process; 0 or a negative errno. */
+  int  (*hold)(void *ud, uint32_t rpid, uint64_t starttime);
+  void (*unhold)(void *ud, uint32_t rpid);
+  int  (*held)(void *ud, uint32_t rpid);                /* as hold_state() */
+  /* Registers of a held process; -EBUSY when it has a tracer of its own. */
+  int  (*regs)(void *ud, uint32_t rpid, struct keeper_cold_regs *out);
+};
 
 struct keeper_cold;
 
+/* Finds out what the system allows. It forks: call it once, before any thread
+ * exists and before anybody waits for children. */
+void keeper_cold_probe(void);
+
 struct keeper_cold *keeper_cold_begin(const char *root_real, int state_fd, uint32_t gen,
-                                      keeper_cold_regs_fn regs, void *regs_arg);
+                                      const struct keeper_cold_ops *ops);
 int  keeper_cold_add(struct keeper_cold *cs, const struct keeper_cold_row *row);
 
-/* After every process was sent SIGSTOP: give threads that were caught in the
- * middle of a call a short run to the next boundary, with a bounded number of
- * rounds. Returns 1 if all of them stand still afterwards. */
+/* Stop every process but the caller. Returns 1 if all of them stand still. */
+int  keeper_cold_freeze(struct keeper_cold *cs);
+
+/* Give threads that were caught in the middle of a call a short run to the next
+ * boundary, with a bounded number of rounds. Returns 1 if all processes stand
+ * still afterwards. */
 int  keeper_cold_settle(struct keeper_cold *cs);
 
 /* Processes keeper_cold_settle() would let run; their (pid, start time) must be
  * on disk before it is called, so that a crash cannot leave them parked. */
 uint32_t keeper_cold_unsettled(struct keeper_cold *cs, pid_t *pids, uint64_t *starts, uint32_t cap);
 
-/* A page whose content the snapshot body already holds at file_off. */
-void keeper_cold_note_page(struct keeper_cold *cs, uint32_t vpid,
-                           const struct ayana_snap_page_desc *pd, uint64_t file_off);
+/* Append everything after the header, and enter in *h what that amounts to
+ * (h->page_size is the caller's). 0 or a negative errno. */
+int  keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h);
 
-/* Append the section at the end of fd. 0 or a negative errno. */
-int  keeper_cold_write(struct keeper_cold *cs, int fd, uint32_t page_size);
-
-/* Last step while everything still stands: from now on the first disk change
- * of a saved process is recorded. Also releases parked threads; returns 1 if
- * there were any. */
+/* From now on the first disk change of a saved process is recorded. Then lets
+ * every process go on, parked threads too; returns 1 if there were any. */
 int  keeper_cold_release(struct keeper_cold *cs, int saved);
 void keeper_cold_end(struct keeper_cold *cs);
 
 /* Read side, for `snapshot verify` and `snapshot plan`: load and check the
- * section of an open snapshot. *meta is malloc'ed. */
+ * metadata of an open snapshot. *meta is malloc'ed. */
 int  keeper_cold_load(int fd, uint32_t page_size, uint8_t **meta, uint64_t *meta_len);
-/* As above, plus the content of every page and pipe the section points to.
- * raw and tmp are page_size bytes each. */
-int  keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp);
+/* As above, plus the content of every page and pipe it points to. raw and
+ * tmp are page_size bytes each; *pages is the number of pages. */
+int  keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, uint64_t *pages);
 int  keeper_cold_format_plan(const uint8_t *meta, uint64_t meta_len, char *out, size_t cap);
 
-/* Remove changed_<gen>_* records (gen 0: all). */
-void keeper_cold_drop_records(const char *root_real, uint32_t gen);
+/* Remove all changed_<gen>_* records. */
+void keeper_cold_drop_records(const char *root_real);
 /* From now on only this generation may be resumed. Must be on disk before the
  * processes run on, see AYANA_COLD_CURRENT_NAME. */
-int  keeper_cold_set_current(const char *root_real, uint32_t gen);
+int  keeper_cold_set_current(const char *root_real, uint32_t gen, const char *tabs);
 int  keeper_cold_is_enabled(const char *root_real);
+
+/* The numbers in the snapshot that a restart would resume: they are kept for its
+ * trees until those are back. *out is an array of (number, number of the first
+ * process of its tree), to be freed. 0 entries when nothing can come back. */
+uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]);
 
 #endif /* AYANA_KEEPER_COLD_SAVE_H */

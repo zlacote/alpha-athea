@@ -7,13 +7,7 @@
 #include "ayana/keeper_ipc.h"
 #include "ayana/uaccess.h"
 #include "ayana/util.h"
-
-#define E_PERM  1
-#define E_AGAIN 11
-#define E_INTR  4
-#define E_NOMEM 12
-#define E_FAULT 14
-#define E_INVAL 22
+#include "ayana/errno.h"
 
 static inline void sig_lock(struct ayana_sig_table *tbl) {
   while (__atomic_exchange_n(&tbl->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {

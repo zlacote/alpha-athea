@@ -31,6 +31,17 @@ data class SessionMeta(
     val draft: String = "",
     /** Last working directory reported by OSC 7, restored on the next launch. */
     val lastDir: String? = null,
+    /** What ran in it when the last snapshot was taken. */
+    val atSnapshot: RunningState? = null,
+)
+
+/** What the app has to know of the programs in a chat's shell to show them when they come back. */
+@Serializable
+data class RunningState(
+    /** A command had not ended. */
+    val working: Boolean = false,
+    /** What makes the terminal's screen the full-screen program's again; null when there was none. */
+    val screen: String? = null,
 )
 
 @Serializable
@@ -72,6 +83,10 @@ const val FONT_CUSTOM = "custom"
 /** Default rows and columns of the key grid above the composer. */
 const val DEFAULT_KEY_ROWS = 2
 const val DEFAULT_KEY_COLS = 7
+
+/** The smallest and largest text a full-screen program is shown in. */
+const val MIN_PROGRAM_FONT_SP = 4f
+const val MAX_PROGRAM_FONT_SP = 22f
 
 @Serializable
 data class AyanaSettings(
@@ -123,6 +138,8 @@ data class AyanaSettings(
     /** How much the wallpaper is blurred, in dp; 0 keeps it sharp. */
     val wallpaperBlurDp: Int = 0,
     val outputFontSizeSp: Int = 13,
+    /** The text size full-screen programs are shown in; 0 for one that fits enough columns. */
+    val programFontSizeSp: Float = 0f,
     val previewLines: Int = PREVIEW_LINES,
     val bubbleFontSizeSp: Int = 16,
     val autocompleteEnabled: Boolean = true,

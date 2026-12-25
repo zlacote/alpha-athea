@@ -1,12 +1,11 @@
 package iatheiya.ayana.ui.common
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -16,17 +15,20 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
 import iatheiya.ayana.ui.liquid.liquidGlass
 import iatheiya.ayana.ui.theme.Ui
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /** Half the control height: the lens hugs a fully round outline. */
 private val ROUND_RADIUS = Ui.topButtonSize * 0.5f
@@ -52,7 +54,7 @@ fun AyanaRoundButton(
             Modifier
                 .size(Ui.topButtonSize)
                 .clip(CircleShape)
-                .background(pressWash(source))
+                .pressWash(source)
                 .clickable(interactionSource = source, indication = null, role = Role.Button, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
@@ -98,7 +100,7 @@ fun AyanaPillIcon(
         modifier
             .size(Ui.topButtonSize)
             .clip(CircleShape)
-            .background(pressWash(source))
+            .pressWash(source)
             .clickable(
                 interactionSource = source,
                 indication = null,
@@ -117,16 +119,39 @@ fun AyanaPillIcon(
 }
 
 /**
- * Press feedback for the glass controls: a soft wash that fades in while the control is held
- * and out again on release.
+ * Press feedback for the glass controls: a soft wash that comes in as the control is touched and
+ * goes out on release. It always comes in whole first: a quick tap is over within a frame or two,
+ * and a wash that followed the finger exactly was never seen for one. A press that turns into a
+ * scroll goes out from where it is.
  */
 @Composable
-fun pressWash(source: InteractionSource): Color {
-    val pressed by source.collectIsPressedAsState()
-    val alpha by animateFloatAsState(
-        targetValue = if (pressed) Ui.pressWashAlpha else 0f,
-        animationSpec = tween(durationMillis = 90),
-        label = "pressWash",
-    )
-    return MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
+fun Modifier.pressWash(source: InteractionSource): Modifier {
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(source) {
+        var rising: Job? = null
+        var held = 0
+        source.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    held++
+                    rising = launch { alpha.animateTo(Ui.pressWashAlpha, tween(PRESS_WASH_IN_MS)) }
+                }
+                is PressInteraction.Release, is PressInteraction.Cancel -> {
+                    held--
+                    val up = rising
+                    launch {
+                        if (interaction is PressInteraction.Release) up?.join()
+                        // Pressed again meanwhile: the wash stays for that press.
+                        if (held <= 0) alpha.animateTo(0f, tween(PRESS_WASH_OUT_MS))
+                    }
+                }
+            }
+        }
+    }
+    val ink = MaterialTheme.colorScheme.onSurface
+    // Read while drawing, so the wash repaints the control without composing it again.
+    return drawBehind { if (alpha.value > 0f) drawRect(ink, alpha = alpha.value) }
 }
+
+private const val PRESS_WASH_IN_MS = 90
+private const val PRESS_WASH_OUT_MS = 180
