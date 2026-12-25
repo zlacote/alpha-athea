@@ -281,14 +281,20 @@ static void forker(long limit) {
   int first = 1;
   for (;;) {
     ayana_keeper_conn_init(&kc);
-    if (ayana_keeper_conn_connect(&kc, g_sock, (uint32_t)strlen(g_sock), translated_gate, &g_knrs) != 0) _exit(1);
+    if (ayana_keeper_conn_connect(&kc, g_sock, (uint32_t)strlen(g_sock), translated_gate, &g_knrs) != 0) {
+      __atomic_fetch_add(&g_sh->n[3], 1u, __ATOMIC_RELAXED);
+      _exit(1);
+    }
     struct ayana_keeper_req rq;
     struct ayana_keeper_rep rp;
     if (!first) {
       memset(&rq, 0, sizeof(rq));
       rq.op = AYANA_KOP_PROC_FORK; rq.pid_real = rq.tid_real = (uint32_t)getpid();
       rq.pid_virt = 20000u + idx; rq.arg0 = vpid; rq.arg1 = g_sh->tok[idx];
-      if (ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &g_knrs) != 0) _exit(1);
+      if (ayana_keeper_conn_rpc(&kc, &rq, &rp, translated_gate, &g_knrs) != 0) {
+        __atomic_fetch_add(&g_sh->n[4], 1u, __ATOMIC_RELAXED);
+        _exit(1);
+      }
       vpid = 20000u + idx;
       __atomic_fetch_add(&g_sh->n[1], 1u, __ATOMIC_RELAXED);
     } else {
@@ -893,6 +899,20 @@ static void end_forkers(void) {
   }
 }
 
+/* The numbers behind a failed check. */
+static void storm_detail(const char *when) {
+  char ev[128] = "", *nl;
+  int fd = open(CG "/r/cgroup.events", O_RDONLY | O_CLOEXEC);
+  ssize_t n = (fd >= 0) ? read(fd, ev, sizeof(ev) - 1u) : 0;
+  if (fd >= 0) close(fd);
+  ev[n > 0 ? n : 0] = '\0';
+  while ((nl = strchr(ev, '\n')) != NULL) *nl = ' ';
+  fprintf(stderr, "    %s: forks %llu registered %llu refused %llu no-connection %llu no-row %llu left %d current %ld %s\n",
+          when, (unsigned long long)g_sh->n[0], (unsigned long long)g_sh->n[1], (unsigned long long)g_sh->n[2],
+          (unsigned long long)g_sh->n[3], (unsigned long long)g_sh->n[4], forkers_left(),
+          num(CG "/r/pids.current", NULL), ev);
+}
+
 static pid_t start_forker(const char *cg, long limit, uint32_t vpid) {
   memset(g_sh, 0, sizeof(*g_sh));
   pid_t c = spawn_in(K_FORKER, limit, vpid, cg);
@@ -912,7 +932,8 @@ static void suite_races(void) {
     ok &= has_within(CG "/r/cgroup.events", "populated 0\n", 3000);
     for (int i = 0; i < 100 && forkers_left() != 0; i++) usleep(5000);
     made += (int)g_sh->n[1];
-    if (forkers_left() != 0) { fprintf(stderr, "    %d survived\n", forkers_left()); ok = 0; }
+    if (forkers_left() != 0) ok = 0;
+    if (!ok || made < 10 * (round + 1)) storm_detail("round");
     end_forkers();
   }
   check("race: one cgroup.kill ends a fork storm, 6 rounds", ok && made > 60);
@@ -923,6 +944,7 @@ static void suite_races(void) {
   int fz = has_within(CG "/r/cgroup.events", "frozen 1\n", 5000);
   uint64_t n0 = g_sh->n[0], n1 = g_sh->n[1];
   usleep(100000);
+  if (!fz) storm_detail("freeze");
   check("race: a fork storm can be frozen", fz && n1 > 5u && g_sh->n[0] == n0 && g_sh->n[1] == n1);
   (void)wr(CG "/r/cgroup.freeze", "0");
   usleep(50000);
@@ -941,6 +963,7 @@ static void suite_races(void) {
     if (n > top) top = n;
     usleep(3000);
   }
+  if (top != 10) storm_detail("limit");
   check("race: pids.max holds against a fork storm", top == 10 && g_sh->n[2] > 0u && num(CG "/r/pids.current", NULL) == 10);
   (void)wr(CG "/r/cgroup.kill", "1");
   (void)died_by(c, SIGKILL, 2000);
