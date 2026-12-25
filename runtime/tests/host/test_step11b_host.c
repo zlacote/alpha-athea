@@ -590,11 +590,19 @@ static void run_step11b_suite(void) {
         _exit(127);
       }
       int cst = 0;
-      int w_ok = (cp > 0 && waitpid_bounded(cp, &cst, 5000) == 0);
+      /* census takes about 3 s here; its worst case is 32 batches of ~1 s alarm waits, so bound at 60 s */
+      int w_ok = (cp > 0 && waitpid_bounded(cp, &cst, 60000) == 0);
       struct stat st0, st2;
+      memset(&st0, 0, sizeof(st0));
+      memset(&st2, 0, sizeof(st2));
       if (w_ok && fstat(cfd0, &st0) == 0 && fstat(cfd2, &st2) == 0 &&
           WIFEXITED(cst) && WEXITSTATUS(cst) == 0) {
         s5_ok = ((st0.st_mode & 0777) == 0666 && (st2.st_mode & 0777) == 0666 && st2.st_size == 0);
+      }
+      if (s5_ok != 1) {
+        printf("  s11b-5 detail: waited=%d exited=%d exit_status=%d stdin_mode=%o stderr_mode=%o stderr_size=%lld\n",
+               w_ok, WIFEXITED(cst) ? 1 : 0, WIFEXITED(cst) ? WEXITSTATUS(cst) : -1,
+               (unsigned)(st0.st_mode & 0777), (unsigned)(st2.st_mode & 0777), (long long)st2.st_size);
       }
     }
     if (cfd0 >= 0) close(cfd0);
