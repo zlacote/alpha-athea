@@ -266,6 +266,11 @@ static void *spin_thread(void *arg) {
   return NULL;
 }
 
+/* Yama does not pass this on to a child, so the runtime says it after every fork. */
+static void allow_tracer(void) {
+  (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+}
+
 enum { K_SLEEP, K_SPIN, K_SPIN3, K_MEM, K_FORKER, K_HALF, K_VFORK };
 
 /* A program that forks as fast as it can, each copy with its own connection to
@@ -304,14 +309,14 @@ static void forker(long limit) {
       }
       g_sh->tok[i] = rp.val0;
       pid_t p = (pid_t)syscall(__NR_clone, SIGCHLD, 0L, 0L, 0L, 0L);
-      if (p == 0) { child = 1; idx = i; close(kc.fd); }
+      if (p == 0) { allow_tracer(); child = 1; idx = i; close(kc.fd); }
       else if (p > 0) g_sh->real[i] = (uint32_t)p;
     }
   }
 }
 
 static void child_main(int kind, long arg) {
-  (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+  allow_tracer();
   (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
   if (kind == K_SPIN) spin_thread((void *)&g_sh->n[arg]);
   if (kind == K_SPIN3) {
@@ -331,7 +336,7 @@ static void child_main(int kind, long arg) {
   if (kind == K_HALF) {
     while (!g_sh->go) (*(volatile uint64_t *)&g_sh->n[0])++;
     pid_t p = fork();
-    if (p == 0) { g_sh->pids[1] = (uint32_t)getpid(); spin_thread((void *)&g_sh->n[1]); }
+    if (p == 0) { allow_tracer(); g_sh->pids[1] = (uint32_t)getpid(); spin_thread((void *)&g_sh->n[1]); }
     spin_thread((void *)&g_sh->n[0]);
   }
   if (kind == K_VFORK) {
