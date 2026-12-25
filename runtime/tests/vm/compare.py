@@ -22,7 +22,9 @@ def sections(part):
         if line.startswith("== "):
             name = line[3:]
             continue
-        if re.match(r"p\d+ (enter|leave) 293\b", line):  # rseq is refused on purpose
+        # rseq (293) is refused on purpose. Whether malloc asks for huge pages (madvise,
+        # 233) depends on where the random heap address lies.
+        if re.match(r"p\d+ (enter|leave) (293|233)\b", line):
             continue
         m = re.match(r"p\d+ ", line)
         key = m.group(0).strip() if m else ""

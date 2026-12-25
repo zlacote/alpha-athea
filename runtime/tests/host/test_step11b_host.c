@@ -5,12 +5,14 @@
  */
 #define _GNU_SOURCE
 #include <elf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -74,25 +76,77 @@ static int mock_patch_write_cb(uint64_t page_addr, uint64_t page_size,
 }
 
 static const char *g_last_check = "the start";
+static char g_trail[4096];
+static size_t g_trail_len;
 
-/* run.sh ends a hanging suite with SIGTERM: say where it stands. */
-static void on_timeout(int sig) {
-  char cmd[512];
+/* What the current scenario saw, printed only when the suite hangs. */
+static void trail(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(g_trail + g_trail_len, sizeof(g_trail) - g_trail_len, fmt, ap);
+  va_end(ap);
+  if (n > 0 && g_trail_len + (size_t)n < sizeof(g_trail)) g_trail_len += (size_t)n;
+}
+
+static void show_file(int pid, int tid, const char *leaf) {
+  char path[96], buf[2048];
+  snprintf(path, sizeof(path), "/proc/%d/task/%d/%s", pid, tid, leaf);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  ssize_t n = (fd >= 0) ? read(fd, buf, sizeof(buf) - 1u) : -1;
+  if (fd >= 0) close(fd);
+  if (n <= 0) return;
+  buf[n] = '\0';
+  for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
+    if (strcmp(leaf, "status") != 0 || strncmp(l, "State", 5) == 0 || strncmp(l, "TracerPid", 9) == 0 ||
+        strncmp(l, "SigPnd", 6) == 0 || strncmp(l, "ShdPnd", 6) == 0 || strncmp(l, "SigBlk", 6) == 0) {
+      fprintf(stderr, "    %d/%d %s: %s\n", pid, tid, leaf, l);
+    }
+  }
+}
+
+/* The suite needs a few seconds. When it hangs, say where, while every process
+ * still stands as it hung (alarms are not inherited, so only the suite itself
+ * gets here). */
+static void on_hang(int sig) {
+  static const char *const leaves[] = { "status", "wchan", "syscall" };
   (void)sig;
-  fprintf(stderr, "  timed out after: %s\n", g_last_check);
-  snprintf(cmd, sizeof(cmd),
-           "ps -eLo pid,ppid,lwp,stat,wchan:32,args | grep -E 'PID|[s]tep11b|[a]yana-' >&2; "
-           "grep -HE '^(TracerPid|SigPnd|ShdPnd|SigBlk)' /proc/[0-9]*/status 2>/dev/null | "
-           "grep -E '^/proc/(%d|%d|%d|%d|%d|%d)/' >&2",
-           (int)getpid(), (int)getpid() + 1, (int)getpid() + 2, (int)getpid() + 3, (int)getpid() + 4,
-           (int)getpid() + 5);
-  if (system(cmd) != 0) fprintf(stderr, "  no process list\n");
+  int kids[64], nkids = 0;
+  fprintf(stderr, "  hangs after: %s\n  seen since then: %s\n", g_last_check, g_trail);
+  DIR *d = opendir("/proc");
+  for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+    char path[300], buf[512], comm[64] = "", *cl;
+    int pid = atoi(e->d_name), ppid = 0;
+    if (pid <= 0) continue;
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "re");
+    if (!f) continue;
+    if (fgets(buf, sizeof(buf), f) && (cl = strrchr(buf, ')')) != NULL) {
+      sscanf(cl + 1, " %*c %d", &ppid);
+      sscanf(buf, "%*d (%63[^)]", comm);
+    }
+    fclose(f);
+    if (pid != getpid() && ppid != getpid()) continue;
+    if (pid != getpid() && nkids < 64) kids[nkids++] = pid;
+    fprintf(stderr, "  process %d (%s)\n", pid, comm);
+    snprintf(path, sizeof(path), "/proc/%d/task", pid);
+    DIR *td = opendir(path);
+    for (struct dirent *te; td && (te = readdir(td)) != NULL;) {
+      for (size_t i = 0; atoi(te->d_name) > 0 && i < sizeof(leaves) / sizeof(leaves[0]); i++) {
+        show_file(pid, atoi(te->d_name), leaves[i]);
+      }
+    }
+    if (td) closedir(td);
+  }
+  if (d) closedir(d);
+  while (nkids > 0) kill(kids[--nkids], SIGKILL); /* they would hold the output open */
   _exit(1);
 }
 
 static void check(const char *name, int cond) {
   g_checks++;
   g_last_check = name;
+  g_trail_len = 0u;
+  g_trail[0] = '\0';
   if (!cond) {
     g_failures++;
     fprintf(stderr, "  FAIL %s\n", name);
@@ -416,6 +470,7 @@ static void run_step11b_suite(void) {
         for (int iter = 0; r_res == 0 && iter < 40; iter++) {
           int wst = 0;
           long wp = ayana_engine_syscall(&t_tracer, 260, (long[6]){220, (long)(uintptr_t)&wst, 0, 0, 0, 0}, 0);
+          trail(" [%ld %x", wp, (unsigned)wst);
           if (wp <= 0) break;
           if (WIFEXITED(wst) || WIFSIGNALED(wst)) break;
           if (!WIFSTOPPED(wst)) break;
@@ -424,6 +479,7 @@ static void run_step11b_suite(void) {
           if (sig == (SIGTRAP | 0x80)) {
             uint64_t nr = 0, rv = 0;
             if (read_prstatus(&t_tracer, 220, &nr, &rv, NULL, NULL, 0u, NULL) == 0) {
+              trail(" nr %ld ret %ld", (long)nr, (long)rv);
               if ((long)nr == __NR_getpid) saw_getpid = 1;
               if ((long)nr == __NR_rt_sigreturn) saw_sigret = 1;
               if ((long)nr == __NR_getuid) {
@@ -442,6 +498,7 @@ static void run_step11b_suite(void) {
             }
           }
           r_res = ayana_engine_syscall(&t_tracer, 117, (long[6]){24, 220, 0, 0, 0, 0}, 0);
+          trail(" go %ld]", r_res);
         }
         long child_u = -1;
         (void)read_bounded(p[0], &child_u, sizeof(child_u), 2000);
@@ -836,7 +893,8 @@ static void run_step11b_suite(void) {
 }
 
 int main(void) {
-  signal(SIGTERM, on_timeout);
+  signal(SIGALRM, on_hang);
+  alarm(40);
   run_step11b_suite();
   printf("  step11b_host: %d checks, %d failures\n", g_checks, g_failures);
   if (g_failures != 0) {
