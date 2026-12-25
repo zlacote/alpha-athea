@@ -189,6 +189,11 @@ static void test_user_creds_and_dac(void) {
         out_u == 1000u && out_g == 0u && out_m == 0100440u);
 }
 
+static long getpgid_5021_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return (nr == 155 && a0 == 5021) ? 6666 : -ESRCH;
+}
+
 static void test_pid_ns_and_kill_scoping(void) {
   int fd = (int)syscall(__NR_memfd_create, "ayana-pid-test", 0);
   check("pid: memfd", fd >= 0);
@@ -225,16 +230,26 @@ static void test_pid_ns_and_kill_scoping(void) {
 
   g_kill_count = 0;
   check("pid: kill(-1) signals ONLY sibling 5020 (skips init=1, self=5010, ns2=5030)",
-        ayana_pid_kill(&tk, &ps, &view, -1, 15, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, &view, -1, 15, 0u, 0u, 1, 129) == 0 &&
         g_kill_count == 1 && g_kill_targets[0] == 5020L);
 
   g_kill_count = 0;
   check("pid: kill(-5010) signals pgid 5010 in ns 1 only (5010, 5020)",
-        ayana_pid_kill(&tk, &ps, &view, -5010, 15, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, &view, -5010, 15, 0u, 0u, 1, 129) == 0 &&
         g_kill_count == 2 && g_kill_targets[0] == 5010L && g_kill_targets[1] == 5020L);
 
   check("pid: kill(5030 in other ns) -> ESRCH",
-        ayana_pid_kill(&tk, &ps, &view, 5030, 15, 0u, 1, 129) == -ESRCH);
+        ayana_pid_kill(&tk, &ps, &view, 5030, 15, 0u, 0u, 1, 129) == -ESRCH);
+
+  /* Group 5555: its leader is gone and has no row, member 5021 is left. */
+  p = (struct ayana_sh_proc *)ayana_shstate_writer_begin_draft(rw, sz, AYANA_TBL_PROCS, &drf);
+  memset(p, 0, sizeof(*p));
+  p[0].pid_virt = 5021u; p[0].pid_real = 5021u; p[0].pgid_virt = 5555u; p[0].ns_pid = 1u;
+  p[0].flags = AYANA_SHPROC_F_ALIVE;
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_PROCS, drf, 1u);
+  check("pid: a group without its leader resolves through a member",
+        ayana_pid_pgid_v2r(&ps, &view, 5555u, getpgid_5021_gate, 155) == 6666u &&
+        ayana_pid_pgid_v2r(&ps, &view, 5556u, getpgid_5021_gate, 155) == 0u);
 
   munmap(rw, sz);
   close(fd);
@@ -352,13 +367,13 @@ static void test_step3b_anomalies_ab(void) {
   tk.ops = &g_kill_ops;
   g_kill_count = 0;
   check("fixA: standalone kill(foreign pid 99999) -> ESRCH (0 gate calls)",
-        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, 0u, 1, 129) == -ESRCH && g_kill_count == 0);
+        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, 0u, 0u, 1, 129) == -ESRCH && g_kill_count == 0);
   check("fixA: standalone kill(local child 1001) -> 0",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 0u, 1, 129) == 0 &&
         g_kill_count == 1 && g_kill_targets[0] == 1001L);
   ayana_pid_forget_local_child(&ps, 1001u);
   check("fixA: forgotten child kill -> ESRCH",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 1, 129) == -ESRCH);
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 0u, 1, 129) == -ESRCH);
 
   /* Anomaly B: xattr write failures must NOT return silent 0, and mknodat must unlink. */
   static uint8_t pbuf[262144] __attribute__((aligned(16)));
@@ -427,10 +442,13 @@ static void test_step3b_anomalies_ab(void) {
   pcfg.sid_virt = 1u;
   ayana_min_engine_setup(&tp, &pcfg);
   long a_w4pg[6] = { -1, 0, 0, 0, 0, 0 }; /* -1 is ANY, stays -1; test 0 and -pgid! */
-  a_w4pg[0] = 0; /* wait4(0) -> caller's real pgid (-4200) */
-  g_last_wait4_pid = 0;
+  a_w4pg[0] = 0; /* wait4(0): the kernel resolves the caller's own group */
+  g_last_wait4_pid = 99;
   ayana_engine_syscall(&tp, 260, a_w4pg, 0);
-  check("fix3: wait4(0) translates virtual pgid 1 -> -4200", g_last_wait4_pid == -4200L);
+  check("fix3: wait4(0) waits for the caller's own real group", g_last_wait4_pid == 0L);
+  a_w4pg[0] = -1;
+  ayana_engine_syscall(&tp, 260, a_w4pg, 0);
+  check("fix3: wait4(-1) stays -1", g_last_wait4_pid == -1L);
   long a_widpg[6] = { 2 /* P_PGID */, 1, (long)(uintptr_t)fake_si, 4, 0, 0 };
   g_last_waitid_id = 0;
   ayana_engine_syscall(&tp, 95, a_widpg, 0);

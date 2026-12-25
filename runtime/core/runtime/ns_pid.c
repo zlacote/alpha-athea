@@ -10,6 +10,8 @@
 #define E_SRCH  3
 #define E_INVAL 22
 
+#define SIGCONT_V 18
+
 #define PR_SET_CHILD_SUBREAPER_OP 36L
 
 static inline void pid_lock(struct ayana_pid_state *ps) {
@@ -111,12 +113,50 @@ uint32_t ayana_pid_v2r(const struct ayana_pid_state *ps,
   if (sh && sh->base) {
     struct ayana_sh_proc p;
     if (ayana_shstate_find_proc_by_vpid(sh, vpid, &p)) {
-      if (!ps || p.ns_pid == ps->ns_id) return p.pid_real;
+      return (!ps || p.ns_pid == ps->ns_id) ? p.pid_real : 0u;
     }
-    return 0u;
+    /* A child that has not registered its row yet is still our own child. */
   }
   if (is_local_child(ps, vpid)) return vpid;
   return 0u;
+}
+
+uint32_t ayana_pid_own_pgid(const struct ayana_pid_state *ps,
+                            const struct ayana_shstate_view *sh) {
+  if (!ps) return 0u;
+  if (sh && sh->base) {
+    struct ayana_sh_proc p;
+    if (ayana_shstate_find_proc_by_vpid(sh, ps->pid_virt, &p) &&
+        p.pid_real == ps->pid_real && p.ns_pid == ps->ns_id && p.pgid_virt != 0u) {
+      return p.pgid_virt;
+    }
+  }
+  return ps->pgid_virt;
+}
+
+uint32_t ayana_pid_pgid_v2r(const struct ayana_pid_state *ps,
+                            const struct ayana_shstate_view *sh,
+                            uint32_t vpgid,
+                            ayana_gate_fn gate,
+                            long nr_getpgid) {
+  if (!ps || vpgid == 0u) return 0u;
+  uint32_t leader = ayana_pid_v2r(ps, sh, vpgid);
+  if (leader != 0u || !gate) return leader;
+  if (vpgid == ayana_pid_own_pgid(ps, sh)) {
+    long own = gate(nr_getpgid, 0, 0, 0, 0, 0, 0);
+    return (own > 0) ? (uint32_t)own : 0u;
+  }
+  if (!sh || !sh->base) return 0u;
+  for (uint32_t i = 0;; i++) {
+    struct ayana_sh_proc p;
+    if (ayana_shstate_read_cell(sh, AYANA_TBL_PROCS, i, &p, sizeof(p)) <= 0) return 0u;
+    if ((p.flags & AYANA_SHPROC_F_ALIVE) == 0u || p.ns_pid != ps->ns_id ||
+        p.pgid_virt != vpgid) {
+      continue;
+    }
+    long r = gate(nr_getpgid, (long)p.pid_real, 0, 0, 0, 0, 0);
+    if (r > 0) return (uint32_t)r;
+  }
 }
 
 uint32_t ayana_pid_r2v(const struct ayana_pid_state *ps,
@@ -139,13 +179,12 @@ long ayana_pid_getpgid(const struct ayana_pid_state *ps,
                        ayana_gate_fn gate,
                        long nr_getpgid) {
   if (!ps) return -E_INVAL;
-  if (vpid == 0u || vpid == ps->pid_virt) return (long)ps->pgid_virt;
+  if (vpid == 0u || vpid == ps->pid_virt) return (long)ayana_pid_own_pgid(ps, sh);
   if (sh && sh->base) {
     struct ayana_sh_proc p;
     if (ayana_shstate_find_proc_by_vpid(sh, vpid, &p) && p.ns_pid == ps->ns_id) {
       return (long)p.pgid_virt;
     }
-    return -E_SRCH;
   }
   uint32_t rpid = ayana_pid_v2r(ps, sh, vpid);
   if (rpid == 0u || !gate) return -E_SRCH;
@@ -157,24 +196,30 @@ long ayana_pid_setpgid(struct ayana_pid_state *ps,
                        const struct ayana_shstate_view *sh,
                        uint32_t vpid, uint32_t vpgid,
                        ayana_gate_fn gate,
-                       long nr_setpgid) {
-  if (!ps) return -E_INVAL;
+                       long nr_setpgid, long nr_getpgid,
+                       uint32_t *out_rpid, uint32_t *out_vpgid) {
+  if (!ps || !gate || (int32_t)vpgid < 0) return -E_INVAL;
   uint32_t target = (vpid == 0u) ? ps->pid_virt : vpid;
   uint32_t new_pg = (vpgid == 0u) ? target : vpgid;
-  if (target == ps->pid_virt) {
-    if (ps->sid_virt == ps->pid_virt && new_pg != ps->pid_virt) return -E_PERM;
-    ps->pgid_virt = new_pg;
-    if (gate && !ps->is_translated) {
-      uint32_t rpg = ayana_pid_v2r(ps, sh, new_pg);
-      if (rpg != 0u) gate(nr_setpgid, 0, (long)rpg, 0, 0, 0, 0);
-    }
-    return 0;
-  }
-  if (!gate) return -E_SRCH;
+  int self = (target == ps->pid_virt);
+  if (self && ps->sid_virt == ps->pid_virt && new_pg != ps->pid_virt) return -E_PERM;
+
   uint32_t rpid = ayana_pid_v2r(ps, sh, target);
-  uint32_t rpgid = ayana_pid_v2r(ps, sh, new_pg);
-  if (rpid == 0u || rpgid == 0u) return -E_SRCH;
-  return gate(nr_setpgid, (long)rpid, (long)rpgid, 0, 0, 0, 0);
+  if (rpid == 0u) return -E_SRCH;
+  uint32_t rpgid = 0u; /* 0: the target leads its own group */
+  if (new_pg != target) {
+    rpgid = ayana_pid_pgid_v2r(ps, sh, new_pg, gate, nr_getpgid);
+    /* Without a shared table a sibling's id is unknown here, and real and
+     * virtual ids are equal; the kernel only accepts groups of this session. */
+    if (rpgid == 0u && (!sh || !sh->base) && !ps->is_translated) rpgid = new_pg;
+    if (rpgid == 0u) return -E_PERM;
+  }
+  long r = gate(nr_setpgid, self ? 0L : (long)rpid, (long)rpgid, 0, 0, 0, 0);
+  if (r < 0) return r;
+  if (self) ps->pgid_virt = new_pg;
+  if (out_rpid) *out_rpid = rpid;
+  if (out_vpgid) *out_vpgid = new_pg;
+  return 0;
 }
 
 long ayana_pid_getsid(const struct ayana_pid_state *ps,
@@ -189,7 +234,6 @@ long ayana_pid_getsid(const struct ayana_pid_state *ps,
     if (ayana_shstate_find_proc_by_vpid(sh, vpid, &p) && p.ns_pid == ps->ns_id) {
       return (long)p.sid_virt;
     }
-    return -E_SRCH;
   }
   uint32_t rpid = ayana_pid_v2r(ps, sh, vpid);
   if (rpid == 0u || !gate) return -E_SRCH;
@@ -210,11 +254,19 @@ long ayana_pid_setsid(struct ayana_pid_state *ps,
   return (long)ps->sid_virt;
 }
 
+static int kill_permitted(const struct ayana_pid_state *ps, const struct ayana_sh_proc *p,
+                          int sig, uint32_t ruid, uint32_t euid, int has_cap_kill) {
+  if (has_cap_kill || euid == p->uid || euid == p->suid || ruid == p->uid || ruid == p->suid) {
+    return 1;
+  }
+  return sig == SIGCONT_V && p->sid_virt == ps->sid_virt;
+}
+
 long ayana_pid_kill(struct ayana_thread *t,
                     const struct ayana_pid_state *ps,
                     const struct ayana_shstate_view *sh,
                     int32_t pid_arg, int sig,
-                    uint32_t caller_uid, int has_cap_kill,
+                    uint32_t caller_ruid, uint32_t caller_euid, int has_cap_kill,
                     long nr_kill) {
   if (!t || !ps || !t->ops || !t->ops->gate) return -E_INVAL;
   if (sig < 0 || sig > 64) return -E_INVAL;
@@ -227,11 +279,11 @@ long ayana_pid_kill(struct ayana_thread *t,
     }
     if (sh && sh->base) {
       struct ayana_sh_proc p;
-      if (!ayana_shstate_find_proc_by_vpid(sh, vpid, &p) || p.ns_pid != ps->ns_id) {
-        return -E_SRCH;
+      if (ayana_shstate_find_proc_by_vpid(sh, vpid, &p)) {
+        if (p.ns_pid != ps->ns_id) return -E_SRCH;
+        if (!kill_permitted(ps, &p, sig, caller_ruid, caller_euid, has_cap_kill)) return -E_PERM;
+        return t->ops->gate(nr_kill, (long)p.pid_real, sig, 0, 0, 0, 0);
       }
-      if (!has_cap_kill && caller_uid != p.uid) return -E_PERM;
-      return t->ops->gate(nr_kill, (long)p.pid_real, sig, 0, 0, 0, 0);
     }
     if (is_local_child(ps, vpid)) {
       return t->ops->gate(nr_kill, (long)vpid, sig, 0, 0, 0, 0);
@@ -241,7 +293,7 @@ long ayana_pid_kill(struct ayana_thread *t,
 
   /* Multi-process forms: pid == -1, pid == 0, pid < -1. */
   int is_all = (pid_arg == -1);
-  uint32_t want_pgid = (pid_arg == 0) ? ps->pgid_virt : (uint32_t)(-(int64_t)pid_arg);
+  uint32_t want_pgid = (pid_arg == 0) ? ayana_pid_own_pgid(ps, sh) : (uint32_t)(-(int64_t)pid_arg);
 
   if (sh && sh->base) {
     int matched = 0;
@@ -259,7 +311,7 @@ long ayana_pid_kill(struct ayana_thread *t,
         if (p.pgid_virt != want_pgid) continue;
       }
       matched++;
-      if (!has_cap_kill && caller_uid != p.uid) {
+      if (!kill_permitted(ps, &p, sig, caller_ruid, caller_euid, has_cap_kill)) {
         last_err = -E_PERM;
         continue;
       }
@@ -267,7 +319,13 @@ long ayana_pid_kill(struct ayana_thread *t,
       long kr = t->ops->gate(nr_kill, (long)p.pid_real, sig, 0, 0, 0, 0);
       if (kr < 0) last_err = kr;
     }
-    if (matched == 0) return -E_SRCH;
+    if (matched == 0) {
+      /* A child that leads a new group but has not registered its row yet. */
+      if (!is_all && is_local_child(ps, want_pgid)) {
+        return t->ops->gate(nr_kill, -(long)want_pgid, sig, 0, 0, 0, 0);
+      }
+      return -E_SRCH;
+    }
     return (permitted > 0) ? 0 : (last_err ? last_err : -E_PERM);
   }
 

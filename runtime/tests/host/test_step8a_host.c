@@ -434,7 +434,7 @@ int main(void) {
     static uint8_t eap_mem[524288];
     ayana_alloc_pool_init(&eap, eap_mem, sizeof(eap_mem));
     ayana_arena_init(&ear, &eap);
-    struct ayana_runtime_ops eops = { host_gate, NULL, NULL, NULL };
+    struct ayana_runtime_ops eops = { host_gate, NULL, NULL, NULL, NULL };
     struct ayana_thread et;
     memset(&et, 0, sizeof(et));
     et.ops = &eops;
@@ -520,7 +520,7 @@ int main(void) {
       /* First: fail-closed -ENOMEM when patch_restore_range == NULL. */
       struct ayana_thread et_fc;
       memset(&et_fc, 0, sizeof(et_fc));
-      struct ayana_runtime_ops eops_mr = { host_mremap_gate, NULL, NULL, NULL };
+      struct ayana_runtime_ops eops_mr = { host_mremap_gate, NULL, NULL, NULL, NULL };
       et_fc.ops = &eops_mr; et_fc.header = &ehdr; et_fc.arena = &ear; et_fc.page_size = (uint32_t)ps;
       struct ayana_min_setup_cfg ecfg_fc;
       memset(&ecfg_fc, 0, sizeof(ecfg_fc));

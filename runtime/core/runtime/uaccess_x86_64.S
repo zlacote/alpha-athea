@@ -59,4 +59,29 @@ ayana_uaccess_fault:
   movq $-14, %rax   /* -EFAULT */
   ret
 
+/* long ayana_wait_gate(uint32_t *word, long nr, long a0, .., long a5) */
+.balign 16
+.globl ayana_wait_gate
+.globl ayana_wait_gate_begin
+.globl ayana_wait_gate_end
+.globl ayana_wait_gate_kicked
+ayana_wait_gate:
+  movq %rsi, %rax
+  movq %rdi, %r11
+  movq %rdx, %rdi
+  movq %rcx, %rsi
+  movq %r8, %rdx
+  movq %r9, %r10
+  movq 8(%rsp), %r8
+  movq 16(%rsp), %r9
+ayana_wait_gate_begin:
+  cmpl $2, (%r11)          /* AYANA_WAIT_KICKED */
+  je ayana_wait_gate_kicked
+  syscall
+ayana_wait_gate_end:
+  ret
+ayana_wait_gate_kicked:
+  movq $-513, %rax         /* -AYANA_E_RESTART */
+  ret
+
 .section .note.GNU-stack,"",@progbits

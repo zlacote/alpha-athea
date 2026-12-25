@@ -8,9 +8,18 @@
 #include "ayana/alloc.h"
 #include "ayana/dispatch.h"
 #include "ayana/engine.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/ns_pid.h"
+#include "ayana/ns_user.h"
 #include "ayana/prog_seccomp.h"
 #include "ayana/patch.h"
 #include "ayana/signals.h"
+
+/* Credentials and process ids of a vfork child between vfork and exec. */
+struct ayana_vfork_ident {
+  struct ayana_creds creds;
+  struct ayana_pid_state pid_ns;
+};
 
 struct ayana_min_setup_cfg {
   struct ayana_alloc_pool *pool;
@@ -40,7 +49,9 @@ struct ayana_min_setup_cfg {
   uint32_t has_tok_creds;
   uint32_t ruid, euid, suid, fsuid;
   uint32_t rgid, egid, sgid, fsgid;
-  uint64_t cap_eff, cap_prm, cap_inh;
+  uint64_t cap_eff, cap_prm, cap_inh, cap_bnd, cap_amb;
+  const uint32_t *groups;
+  uint32_t ngroups;
   uint32_t ppid_virt;
   uint32_t pgid_virt;
   uint32_t sid_virt;
@@ -61,10 +72,16 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
 void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
-uint32_t ayana_min_get_ppid_virt(struct ayana_thread *t);
+/* Request and payload that register this process with the keeper
+ * (AYANA_KOP_PROC_FORK / AYANA_KOP_PROC_EXEC). */
+void ayana_min_build_proc_req(struct ayana_thread *t, uint32_t op, uint64_t reserve_tok,
+                              struct ayana_keeper_req *req,
+                              struct ayana_keeper_ident *ident);
 void ayana_min_set_vfd_active(struct ayana_thread *t);
 void ayana_min_sync_vfd_cond(struct ayana_thread *t);
-void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out);
+void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out,
+                                 struct ayana_vfork_ident *ident);
+void ayana_min_vfork_child_ids(struct ayana_thread *t);
 int  ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_size);
 struct ayana_sig_table *ayana_min_get_sig_table(struct ayana_thread *t);
 const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_thread *t);
@@ -75,6 +92,10 @@ const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_t
 void ayana_robust_list_exit(struct ayana_thread *t, long nr_futex);
 void ayana_min_exit_robust_list(struct ayana_thread *t);
 void ayana_min_wait_stop_boundary(struct ayana_thread *t);
+
+/* Who sent a signal, in the container's own numbers (si_pid, si_uid). */
+struct ayana_siginfo_raw;
+void ayana_min_siginfo_to_virt(struct ayana_thread *t, struct ayana_siginfo_raw *info);
 long ayana_min_prog_seccomp_trace(struct ayana_thread *t, uint32_t data);
 
 #endif /* AYANA_ENGINE_MIN_H */

@@ -300,7 +300,7 @@ static void test_s10b_1_to_3_and_5_keeper(void) {
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
 
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
@@ -405,7 +405,7 @@ static void test_s10b_4_engine_restore(void) {
   char tmpdir[] = "/tmp/ayana-s10b-rst-XXXXXX";
   check("s10b-4: mkdtemp", mkdtemp(tmpdir) != NULL);
 
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, guarded_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, guarded_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, tmpdir);
@@ -692,7 +692,7 @@ static void test_s10c_1_caller_not_stopped_and_2_crash_recovery(void) {
   struct ayana_arena ar;
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
@@ -889,7 +889,7 @@ static void test_s10c_3_stop_boundary_and_stoppable_wait(void) {
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
 
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, "/tmp");
@@ -916,7 +916,7 @@ static void test_s10c_3_stop_boundary_and_stoppable_wait(void) {
                     sbc.rc == 100 && __atomic_load_n(&hdr.parked_threads, __ATOMIC_ACQUIRE) == 0ULL);
 
   /* 3c: Real -EINTR in nanosleep is NEVER swallowed: returns -EINTR + rem both WITHOUT and WITH STOP_BOUNDARY */
-  struct ayana_runtime_ops mock_ops = { stoppable_sleep_mock_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops mock_ops = { stoppable_sleep_mock_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   t.ops = &mock_ops;
   g_ns_hdr = &hdr;
 
@@ -1104,7 +1104,7 @@ static void test_s10e_1_to_3_race_ancestor_and_boundary_recovery(void) {
   struct ayana_alloc_pool pool; struct ayana_arena ar;
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr; struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
   t.keeper_conn = &kc;
@@ -1360,7 +1360,7 @@ static void test_s10f_1_to_3_merge_error_and_version(void) {
   struct ayana_alloc_pool pool; struct ayana_arena ar;
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr; struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
   t.keeper_conn = &kc;
@@ -1591,7 +1591,7 @@ static void test_s10g_1_to_3_proc_state_prune_and_android_mounts(void) {
   struct ayana_alloc_pool pool; struct ayana_arena ar;
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr; struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
   t.keeper_conn = &kc;
@@ -1811,7 +1811,7 @@ static void test_s10h_1_to_2_recovery_preserve_and_unknown_state(void) {
   struct ayana_alloc_pool pool; struct ayana_arena ar;
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr; struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);
   t.keeper_conn = &kc;

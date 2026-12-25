@@ -4,6 +4,8 @@
  * Built with zero libc, zero external symbols, and stack frames <= 512 B.
  */
 #include "ayana/signals.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/uaccess.h"
 #include "ayana/util.h"
 
 #define E_PERM  1
@@ -41,6 +43,32 @@ void ayana_sig_thread_init(struct ayana_thread_sig_state *ts) {
 int ayana_sig_default_ignored(int sig) {
   return (sig == AYANA_SIGCHLD || sig == AYANA_SIGURG ||
           sig == AYANA_SIGWINCH || sig == AYANA_SIGCONT) ? 1 : 0;
+}
+
+int ayana_sig_from_keeper(const struct ayana_siginfo_raw *info, uint32_t *out_low) {
+  uint64_t v = 0ULL;
+  if (!info || info->si_code != -1 /* SI_QUEUE */) return 0;
+  ayana_memcpy(&v, &info->fields[8], sizeof(v));
+  if ((uint32_t)(v >> 32) != AYANA_KEEPER_SIG_MAGIC) return 0;
+  if (out_low) *out_low = (uint32_t)v;
+  return 1;
+}
+
+int ayana_sig_trace_stop_info(struct ayana_sig_table *tbl, struct ayana_siginfo_raw *info) {
+  uint32_t status = 0u;
+  if (!tbl || !ayana_sig_from_keeper(info, &status)) return 0;
+  int32_t code = 4; /* CLD_TRAPPED */
+  if ((status & AYANA_KEEPER_CHLD_EXITED) != 0u) {
+    status &= 0xffffu;
+    code = ayana_wait_status_info(&status);
+  } else if ((__atomic_load_n(&tbl->actions[AYANA_SIGCHLD - 1].flags, __ATOMIC_RELAXED) &
+       AYANA_SA_NOCLDSTOP) != 0ULL) {
+    return -1;
+  }
+  info->si_code = code;
+  ayana_memset(&info->fields[8], 0, 24u);
+  ayana_memcpy(&info->fields[8], &status, sizeof(status));
+  return 0;
 }
 
 static inline int is_protected_sig(int sig) {
@@ -201,6 +229,25 @@ long ayana_sig_rt_sigpending(struct ayana_thread *t,
   return t->ops->copy_to_user(user_set, &pend, sizeof(pend));
 }
 
+long ayana_sig_program_gate(struct ayana_thread *t, long nr, long a0, long a1, long a2,
+                            long a3, long a4, long a5) {
+  const struct ayana_thread_sig_state *ts = (const struct ayana_thread_sig_state *)t->sig_state;
+  if (!t->ops->wait_gate || !ts) return t->ops->gate(nr, a0, a1, a2, a3, a4, a5);
+  long r;
+  uint32_t st;
+  do {
+    __atomic_store_n(&t->wait_word, AYANA_WAIT_CALL, __ATOMIC_SEQ_CST);
+    r = -(long)AYANA_E_RESTART;
+    if (__atomic_load_n(&ts->deferred_count, __ATOMIC_ACQUIRE) == 0u) {
+      r = t->ops->wait_gate(&t->wait_word, nr, a0, a1, a2, a3, a4, a5);
+    }
+    st = __atomic_exchange_n(&t->wait_word, AYANA_WAIT_IDLE, __ATOMIC_ACQ_REL);
+    /* Disturbed without a signal: a late wakeup of an earlier wait. */
+  } while ((r == -(long)AYANA_E_RESTART || (r == -E_INTR && st == AYANA_WAIT_KICKED)) &&
+           __atomic_load_n(&ts->deferred_count, __ATOMIC_ACQUIRE) == 0u);
+  return r;
+}
+
 long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
                              struct ayana_thread_sig_state *ts,
                              const void *user_set,
@@ -227,7 +274,8 @@ long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
   }
 
   uint64_t real_mask = temp_virt & ~AYANA_SIG_PROTECTED_MASK;
-  return t->ops->gate(nr_rt_sigsuspend, (long)(uintptr_t)&real_mask, 8, 0, 0, 0, 0);
+  long r = ayana_sig_program_gate(t, nr_rt_sigsuspend, (long)(uintptr_t)&real_mask, 8, 0, 0, 0, 0);
+  return (r == -(long)AYANA_E_RESTART) ? -E_INTR : r;
 }
 
 int ayana_sig_finish_saved_mask(struct ayana_thread *t,
@@ -366,7 +414,7 @@ int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
   for (uint32_t i = 0; i < cnt; i++) {
     uint32_t idx = (ts->deferred_head + i) % AYANA_DEFERRED_CAP;
     int sig = ts->deferred[idx].sig;
-    if ((ts->virt_mask & ayana_sig_bit(sig)) == 0ULL) {
+    if ((ts->virt_mask & ayana_sig_bit(sig)) == 0ULL || ts->deliver_all != 0u) {
       *out = ts->deferred[idx];
       /* Compact queue preserving arrival order. */
       for (uint32_t j = i; j + 1u < cnt; j++) {

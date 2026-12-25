@@ -16,6 +16,8 @@
  * and without PAC return-address signing (decision B26, section 4.3).
  */
 
+#include "../include/ayana/stacks.h"
+
 .section .note.gnu.property,"a",%note
 .balign 8
   .long 4                 /* n_namesz */
@@ -83,6 +85,35 @@ ayana_clone_thread_gate:
 ayana_gettid_leaf:
   mov x8, #178            /* __NR_gettid */
   svc #0
+  ret
+
+/* long ayana_wait_gate(uint32_t *word, long nr, long a0, .., long a5): a
+ * syscall the keeper can cancel up to the svc itself (ayana/uaccess.h). */
+.balign 16
+.globl ayana_wait_gate
+.globl ayana_wait_gate_begin
+.globl ayana_wait_gate_end
+.globl ayana_wait_gate_kicked
+.type ayana_wait_gate, %function
+ayana_wait_gate:
+  hint #34                /* bti c */
+  mov x9, x0
+  mov x8, x1
+  mov x0, x2
+  mov x1, x3
+  mov x2, x4
+  mov x3, x5
+  mov x4, x6
+  mov x5, x7
+ayana_wait_gate_begin:
+  ldr w10, [x9]
+  tbnz w10, #1, ayana_wait_gate_kicked   /* AYANA_WAIT_KICKED */
+  svc #0
+ayana_wait_gate_end:
+  ret
+ayana_wait_gate_kicked:
+  hint #38                /* bti jc */
+  mov x0, #-513           /* -AYANA_E_RESTART */
   ret
 ayana_gate_end:
 
@@ -246,11 +277,10 @@ ayana_jump_to_program:
   hint #34                /* bti c */
   mov sp, x0
   mov x17, x1
-  mov x0, xzr
-  mov x1, xzr
-  mov x2, xzr
-  mov x29, xzr
-  mov x30, xzr
+  /* Linux starts a program with every register zero; x17 has to carry the entry. */
+  .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,30
+  mov x\r, xzr
+  .endr
   br x17
 
 /*
@@ -444,7 +474,7 @@ ayana_stub_c_trampoline:
   add  x6, x5, #0x0c            /* &slot->in_use */
   ldar w6, [x6]
   cbz  w6, .Lstub_slot_next
-  ldr  w6, [x5, #8908]          /* slot->thread.tid_real */
+  ldr  w6, [x5, #AYANA_SLOT_TID_REAL_OFF]          /* slot->thread.tid_real */
   cmp  w6, w0
   b.eq .Lstub_slot_found
 .Lstub_slot_next:
@@ -473,7 +503,7 @@ ayana_stub_c_trampoline:
   /* If a shared syscall() site invoked a trap-only syscall (clone/exit/etc.),
    * dispatch restored `svc #0` at site_pc and installed a 5-insn retry tail
    * in the stub block whose address is in slot->saved_ret_pc. */
-  ldr  x9, [x21, #9096]
+  ldr  x9, [x21, #AYANA_SLOT_SAVED_RET_PC_OFF]
   cbnz x9, .Lstub_retry_site
 
   mov  sp, x19
@@ -496,14 +526,32 @@ ayana_stub_c_trampoline:
   ldp x2,  x3,  [sp, #0x10]
   ldr x1,       [sp, #0x08]
   add sp, sp, #0xc0
+
+  /* Everything but x16/x17/x30 (the stub restores those) is the program's again.
+   * If a signal is waiting, fault: ayana_sigfault_c delivers it like any trap
+   * exit does. The signal trampoline moves a pc in [check, check_end) back to
+   * the check, so a signal that arrives at the last moment is not missed. */
+.globl ayana_stub_exit_check
+.globl ayana_stub_exit_check_end
+.globl ayana_stub_exit_fault
+ayana_stub_exit_check:
+  movz x16, #0x0080, lsl #16    /* AYANA_HEADER_ADDR_64 */
+  movk x16, #0x007f, lsl #32
+  ldr  x16, [x16, #0x20]        /* pending_exit_work */
+  cbnz x16, 3f
   ret
+ayana_stub_exit_check_end:
+3:
+  mov  x16, xzr
+ayana_stub_exit_fault:
+  ldr  x16, [x16]
 
 .Lstub_retry_site:
   /* Unwind trampoline frame (0xc0), restore ALL saved regs (including x0),
    * and jump via BTI-safe `ret x17` to the 5-insn retry tail in the stub block.
    * The retry tail restores original guest x16, x17, x30 from the 160 B stub
    * frame, releases sp (+160), and executes direct `b <site_pc>` -> ZERO regs lost. */
-  str xzr, [x21, #9096]
+  str xzr, [x21, #AYANA_SLOT_SAVED_RET_PC_OFF]
   mov sp, x19
   mov x17, x9
   ldp x21, x22, [sp, #0xb0]

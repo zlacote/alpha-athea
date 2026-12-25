@@ -31,14 +31,22 @@ struct ayana_runtime_ops {
   long (*copy_from_user)(void *dst, const void *src, uint64_t len);
   long (*copy_to_user)(void *dst, const void *src, uint64_t len);
   long (*copy_str_from_user)(char *dst, const char *src, uint64_t max_len);
+  /* Blocking syscall that the keeper can interrupt (ayana/uaccess.h). NULL:
+   * plain gate, which a keeper event does not wake. */
+  long (*wait_gate)(uint32_t *word, long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 };
 
 /* Per-vfork-child shadow state kept separate from parent until exec (4.5). */
+struct ayana_vfork_ident; /* engine_min.h */
+
+/* A vfork child runs in its parent's memory: everything a process may change
+ * about itself before exec lives here, not in the shared engine context. */
 struct ayana_vfork_shadow {
   uint32_t virt_no_new_privs;
   uint32_t virt_dumpable;
   uint64_t rlimit_nofile_cur;
   uint64_t rlimit_nofile_max;
+  struct ayana_vfork_ident *ident;
 };
 
 struct ayana_thread {
@@ -65,6 +73,9 @@ struct ayana_thread {
   void *engine_ctx;
   uint64_t robust_list_head;
   uint64_t robust_list_len;
+  uint32_t wait_word; /* AYANA_WAIT_*: this thread's state for the keeper */
+  uint32_t wait_word_pad;
+  uint64_t trap_regs; /* the program's registers while the runtime serves its syscall (keeper reads it) */
 };
 
 struct ayana_mem {

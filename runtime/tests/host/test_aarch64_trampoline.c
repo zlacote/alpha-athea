@@ -8,12 +8,14 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "ayana/abi.h"
@@ -27,6 +29,7 @@
 
 extern void ayana_stub_engine_entry(void);
 extern void ayana_stub_gate_entry(void);
+extern const char ayana_stub_exit_check[], ayana_stub_exit_check_end[], ayana_stub_exit_fault[];
 extern void ayana_dcache_clean_pou(const void *start, uint64_t len);
 extern void ayana_icache_inv_pou(const void *start, uint64_t len);
 
@@ -262,6 +265,21 @@ static void fill_canaries(struct reg_frame *f, long nr, uint64_t nzcv) {
   f->nzcv = nzcv;
 }
 
+/* The place of ayana_sigfault_c: a waiting signal makes the stub's exit fault. */
+static struct reg_frame g_exit_regs;
+static int g_exit_faults;
+
+static void on_exit_fault(int sig, siginfo_t *si, void *uc_v) {
+  (void)sig; (void)si;
+  ucontext_t *uc = (ucontext_t *)uc_v;
+  if (uc->uc_mcontext.pc != (uint64_t)(uintptr_t)ayana_stub_exit_fault) _exit(86);
+  for (int i = 0; i < 31; i++) g_exit_regs.x[i] = uc->uc_mcontext.regs[i];
+  g_exit_regs.sp = uc->uc_mcontext.sp;
+  g_exit_regs.nzcv = uc->uc_mcontext.pstate & 0xf0000000ULL;
+  g_exit_faults++;
+  uc->uc_mcontext.pc = uc->uc_mcontext.regs[30]; /* on to the end of the stub */
+}
+
 int main(void) {
   /* 1. Map fixed AYANA_HEADER_ADDR_64 (0x7f00800000) and dispatch table. */
   void *hdr_mem = mmap((void *)(uintptr_t)AYANA_HEADER_ADDR_64, 65536u,
@@ -391,6 +409,36 @@ int main(void) {
         g_disp_calls == 1 && g_disp_retry_installed == 1 && g_disp_sp_in_rt_stack == 1 &&
         slot0->saved_ret_pc == 0ULL && retry_regs_ok &&
         out2.sp == g_probe_expected_sp && out2.nzcv == in2.nzcv);
+
+  /* ---- Test 2b: a signal is waiting: fault at the exit check, program state complete ---- */
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = on_exit_fault;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &sa, NULL);
+  struct reg_frame in4, out4;
+  fill_canaries(&in4, 172, 0xa0000000ULL);
+  memset(&out4, 0, sizeof(out4));
+  hdr->pending_exit_work = AYANA_EXIT_DEFERRED_SIG;
+  run_trampoline_probe(entry1_pc, &in4, &out4);
+  hdr->pending_exit_work = 0ULL;
+  int fault_regs_ok = (g_exit_regs.x[0] == SENTINEL_RET && g_exit_regs.x[17] == 0ULL);
+  int back_regs_ok = (out4.x[0] == SENTINEL_RET);
+  for (int i = 1; i < 30; i++) {
+    if (i != 16 && i != 17 && g_exit_regs.x[i] != in4.x[i]) fault_regs_ok = 0;
+    if (out4.x[i] != in4.x[i]) back_regs_ok = 0;
+  }
+  check("qemu: a waiting signal faults at the stub's exit, all program registers in place",
+        g_exit_faults == 1 && fault_regs_ok && g_exit_regs.nzcv == in4.nzcv &&
+        g_exit_regs.sp == g_probe_expected_sp - AYANA_PATCH_STUB_FRAME_SZ);
+  uint32_t tail_insn = 0u;
+  memcpy(&tail_insn, (const void *)(uintptr_t)(g_exit_regs.x[30] + 12ULL), sizeof(tail_insn));
+  check("qemu: x30 is the stub's tail, its fourth instruction the branch back",
+        (tail_insn >> 26) == 0x05u && back_regs_ok && out4.sp == g_probe_expected_sp && out4.nzcv == in4.nzcv);
+  check("qemu: the exit check is restartable (its range ends before the fault)",
+        &ayana_stub_exit_check[0] < &ayana_stub_exit_check_end[0] &&
+        &ayana_stub_exit_check_end[0] <= &ayana_stub_exit_fault[0]);
+  signal(SIGSEGV, SIG_DFL);
 
   /* ---- Test 3: Bad guest SP inside [0x7f00000000, 0x7f40000000) returns -EFAULT ---- */
   g_disp_calls = 0;

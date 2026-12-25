@@ -1,9 +1,19 @@
 #!/bin/bash
 # Build Ayana's arm64 native runtime executables into app/src/main/jniLibs/arm64-v8a/
 # so Android's package installer extracts them to nativeLibraryDir (useLegacyPackaging).
+# With AYANA_CROSS_OUT=<dir> the same objects are built with the system's clang and lld for a
+# plain arm64 Linux (tests/vm); the keeper is then a static glibc executable.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+PAGE="-Wl,-z,max-page-size=16384"
+if [ -n "${AYANA_CROSS_OUT:-}" ]; then
+OUT="$AYANA_CROSS_OUT"
+CC=clang
+NM=$(command -v llvm-nm || ls /usr/bin/llvm-nm-* | sort -V | tail -1)
+TGT="--target=aarch64-linux-gnu -fuse-ld=lld -Wno-unused-command-line-argument"
+HOSTED="-static"
+else
 NDK="${NDK_HOME:-}"
 [ -z "$NDK" ] && [ -n "${NDK_VERSION:-}" ] && NDK="${ANDROID_HOME:-}/ndk/$NDK_VERSION"
 [ -d "$NDK" ] || NDK="${ANDROID_NDK_LATEST_HOME:-}"
@@ -11,12 +21,12 @@ NDK="${NDK_HOME:-}"
 echo "Using NDK: $NDK"
 
 OUT="app/src/main/jniLibs/arm64-v8a"
-mkdir -p "$OUT" runtime/build/gen runtime/build/obj-arm64
-
 CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
 NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
 TGT="--target=aarch64-linux-android31"
-PAGE="-Wl,-z,max-page-size=16384"
+HOSTED="-fPIE -pie"
+fi
+mkdir -p "$OUT" runtime/build/gen runtime/build/obj-arm64
 
 python3 runtime/tools/gen-syscalls.py --arch aarch64 --out-dir runtime/build/gen
 
@@ -61,15 +71,15 @@ if [ -n "$undef_rt" ]; then
 fi
 
 # 2. Container keeper daemon (shared state, VFD server, ptrace cleanup, pidfd watcher).
-"$CC" $TGT -std=c11 -O2 -fPIE -pie -pthread -Wall -Wextra -Werror $PAGE \
+"$CC" $TGT -std=c11 -O2 $HOSTED -pthread -Wall -Wextra -Werror $PAGE \
   -Iruntime/core/include -Iruntime/keeper \
   -o "$OUT/libayanakeeper.so" \
   runtime/keeper/keeper.c runtime/keeper/keeper_main.c \
   runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/snapshot.o runtime/build/obj-arm64/util.o
 
 # 3. Per-device platform seccomp census helper.
-"$CC" $TGT -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror $PAGE \
+"$CC" $TGT -std=c11 -O2 $HOSTED -Wall -Wextra -Werror $PAGE \
   -o "$OUT/libayanacensus.so" runtime/census/ayana_census.c
 
-echo "Built Android arm64 runtime binaries:"
+echo "Built arm64 runtime binaries:"
 ls -lh "$OUT/libayanart.so" "$OUT/libayanakeeper.so" "$OUT/libayanacensus.so"

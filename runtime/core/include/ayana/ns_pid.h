@@ -52,6 +52,19 @@ uint32_t ayana_pid_v2r(const struct ayana_pid_state *ps,
                        const struct ayana_shstate_view *sh,
                        uint32_t vpid);
 
+/* The process group is shared state: a parent may move its child, so the row in
+ * the shared table wins over the process-local copy. */
+uint32_t ayana_pid_own_pgid(const struct ayana_pid_state *ps,
+                            const struct ayana_shstate_view *sh);
+
+/* Real process group behind a virtual one, also when the group leader is gone
+ * and only members are left. Returns 0 if the group is not in the container. */
+uint32_t ayana_pid_pgid_v2r(const struct ayana_pid_state *ps,
+                            const struct ayana_shstate_view *sh,
+                            uint32_t vpgid,
+                            ayana_gate_fn gate,
+                            long nr_getpgid);
+
 uint32_t ayana_pid_r2v(const struct ayana_pid_state *ps,
                        const struct ayana_shstate_view *sh,
                        uint32_t rpid);
@@ -62,11 +75,14 @@ long ayana_pid_getpgid(const struct ayana_pid_state *ps,
                        ayana_gate_fn gate,
                        long nr_getpgid);
 
+/* On success *out_rpid / *out_vpgid name the real process that moved and its new
+ * virtual group, for the shared process table. */
 long ayana_pid_setpgid(struct ayana_pid_state *ps,
                        const struct ayana_shstate_view *sh,
                        uint32_t vpid, uint32_t vpgid,
                        ayana_gate_fn gate,
-                       long nr_setpgid);
+                       long nr_setpgid, long nr_getpgid,
+                       uint32_t *out_rpid, uint32_t *out_vpgid);
 
 long ayana_pid_getsid(const struct ayana_pid_state *ps,
                       const struct ayana_shstate_view *sh,
@@ -82,7 +98,7 @@ long ayana_pid_kill(struct ayana_thread *t,
                     const struct ayana_pid_state *ps,
                     const struct ayana_shstate_view *sh,
                     int32_t pid_arg, int sig,
-                    uint32_t caller_uid, int has_cap_kill,
+                    uint32_t caller_ruid, uint32_t caller_euid, int has_cap_kill,
                     long nr_kill);
 
 #endif /* AYANA_NS_PID_H */

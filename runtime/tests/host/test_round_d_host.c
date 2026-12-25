@@ -131,7 +131,7 @@ static long d1b_mock_gate(long nr, long a0, long a1, long a2, long a3, long a4, 
 }
 
 static void test_d1b_sig_overflow_requeue(void) {
-  struct ayana_runtime_ops ops = { d1b_mock_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { d1b_mock_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_thread t;
   memset(&t, 0, sizeof(t));
   t.ops = &ops; t.pid_real = 4242u; t.tid_real = 4243u;
@@ -233,7 +233,7 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   mkdir(sub_a, 0700);
   mkdir(sub_b, 0700);
 
-  struct ayana_runtime_ops ops = { raw_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { raw_host_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   memset(&hdr, 0, sizeof(hdr));
   struct ayana_thread t;
@@ -458,7 +458,7 @@ static void *d7_robust_waiter_fn(void *arg) {
 }
 
 static void test_d7_robust_list_exit_walk(void) {
-  struct ayana_runtime_ops ops = { raw_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { raw_host_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
 
   /* Part A: Synthetic robust_list with owned node + non-owned node + list_op_pending + live FUTEX_WAIT waiter */
   struct {
@@ -598,7 +598,7 @@ static long d7e_mock_exit_gate(long nr, long a0, long a1, long a2, long a3, long
 }
 
 static void test_d7e_exit_syscall_wiring(void) {
-  struct ayana_runtime_ops mock_ops = { d7e_mock_exit_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops mock_ops = { d7e_mock_exit_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct { uint64_t next; uint32_t futex_word; uint32_t pad; } n1, n2;
   struct { uint64_t next; int64_t futex_offset; uint64_t list_op_pending; } h1, h2;
 

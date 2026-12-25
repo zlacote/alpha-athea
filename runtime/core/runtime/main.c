@@ -95,6 +95,8 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_CONNECT        203
 #define NR_SENDTO         206
 #define NR_RECVFROM       207
+#define NR_SENDMSG        211
+#define NR_RECVMSG        212
 #define NR_GETPID         172
 #define NR_GETUID         174
 #define NR_GETGID         176
@@ -265,15 +267,12 @@ int rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op,
   if (op != 0u) {
     struct ayana_keeper_req req;
     struct ayana_keeper_rep rep;
-    ayana_memset(&req, 0, sizeof(req));
+    struct ayana_keeper_ident ident;
     ayana_memset(&rep, 0, sizeof(rep));
-    req.op = op;
-    req.pid_real = slot->thread.pid_real;
-    req.tid_real = slot->thread.tid_real;
-    req.pid_virt = slot->thread.pid_virt;
-    req.arg0 = (uint64_t)ayana_min_get_ppid_virt(&slot->thread);
-    req.arg1 = reserve_tok;
-    long rrc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+    ayana_min_build_proc_req(&slot->thread, op, reserve_tok, &req, &ident);
+    struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+    long rrc = ayana_keeper_conn_rpc_io(&slot->keeper, &req, &ident, (uint32_t)sizeof(ident), &rep,
+                                        NULL, 0u, NULL, NULL, ayana_gate, &mnrs);
     if (rrc < 0) {
       ayana_keeper_conn_close(&slot->keeper, ayana_gate, NR_CLOSE);
       slot->thread.keeper_conn = NULL;
@@ -297,6 +296,7 @@ static const struct ayana_runtime_ops g_runtime_ops = {
     .copy_from_user = ayana_uaccess_copy_from_user,
     .copy_to_user = ayana_uaccess_copy_to_user,
     .copy_str_from_user = ayana_uaccess_copy_str_from_user,
+    .wait_gate = ayana_wait_gate,
 };
 
 static const struct ayana_elf_syscalls g_elf_nrs = {
@@ -809,6 +809,9 @@ void rt_log_patch_stats_if_enabled(void) {
   ayana_gate(NR_WRITE, 2L, (long)(uintptr_t)buf, (long)pos, 0, 0, 0);
 }
 
+extern const char ayana_stub_exit_check[], ayana_stub_exit_check_end[], ayana_stub_exit_fault[];
+static void rt_stub_exit(struct ayana_thread_slot *slot, ucontext_t *uc);
+
 /* SIGSEGV / SIGBUS handler on the 128 KB signal/runtime stack. */
 __attribute__((used))
 void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
@@ -816,6 +819,10 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
   uint64_t pc = (uint64_t)uc->uc_mcontext.pc;
   if (ayana_uaccess_recover(&pc)) {
     uc->uc_mcontext.pc = pc;
+    return;
+  }
+  if (pc == (uint64_t)(uintptr_t)ayana_stub_exit_fault) {
+    rt_stub_exit(slot, uc);
     return;
   }
 
@@ -863,6 +870,11 @@ __attribute__((used))
 void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
   struct ayana_thread *t = &slot->thread;
+  if (sig == AYANA_SIGCHLD &&
+      ayana_sig_trace_stop_info(ayana_min_get_sig_table(t), (struct ayana_siginfo_raw *)si) < 0) {
+    return;
+  }
+  ayana_min_siginfo_to_virt(t, (struct ayana_siginfo_raw *)si);
 
   /* Defer asynchronous signals arriving while inside the runtime -- including
    * the SIGSYS/SIGFAULT entry prologues before in_runtime=1 and return stub. */
@@ -880,6 +892,13 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
           rt_write_err("ayana-rt: deferred RT signal queue full and requeue failed\n");
         }
       }
+    }
+    uint64_t wpc = (uint64_t)uc->uc_mcontext.pc;
+    (void)ayana_wait_kick(&t->wait_word, &wpc);
+    uc->uc_mcontext.pc = wpc;
+    if ((uint64_t)uc->uc_mcontext.pc >= (uint64_t)(uintptr_t)ayana_stub_exit_check &&
+        (uint64_t)uc->uc_mcontext.pc < (uint64_t)(uintptr_t)ayana_stub_exit_check_end) {
+      uc->uc_mcontext.pc = (uint64_t)(uintptr_t)ayana_stub_exit_check;
     }
     return;
   }
@@ -912,6 +931,7 @@ uint64_t ayana_thread_child_start(struct ayana_thread_slot *slot) {
   if (t->is_vfork_child) {
     t->pid_real = (uint32_t)ayana_gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
     t->pid_virt = t->pid_real;
+    ayana_min_vfork_child_ids(t);
   }
 
   /* Register this thread's real 128 KB sigaltstack (decision B6). */
@@ -988,8 +1008,9 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     cslot->thread.sig_state = &cslot->sig;
     cslot->thread.arena = &cslot->arena;
     cslot->thread.lock_depth = 0u;
+    cslot->thread.trap_regs = 0ULL;
     cslot->thread.is_vfork_child = (uint32_t)is_vfork;
-    if (is_vfork) ayana_min_init_vfork_shadow(t, &cslot->thread.vfork);
+    if (is_vfork) ayana_min_init_vfork_shadow(t, &cslot->thread.vfork, &cslot->vfork_ident);
     cslot->sig.virt_mask = slot->sig.virt_mask;
     __atomic_store_n(&cslot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
 
@@ -1059,7 +1080,6 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     t->pid_virt = t->pid_real;
     t->tid_real = (uint32_t)t->ops->gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
     t->tid_virt = t->tid_real;
-    t->is_vfork_child = 0u;
     ayana_min_post_fork(t, t->tid_real);
     ayana_patch_table_post_fork(&g_patch_table);
     ayana_alloc_pool_post_fork(&g_alloc_pool);
@@ -1072,10 +1092,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
           ps, t->dispatch_table);
       ayana_min_set_disp_rw(t, child_rw);
     }
-    if (g_init_keeper_sock_len > 0u) {
-      int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
-      if (krc < 0) rt_die("keeper fork registration failed");
-    }
+    /* Before registration: the keeper may set debug_active for a followed child. */
     slot->sig.deferred_head = 0u;
     slot->sig.deferred_tail = 0u;
     slot->sig.deferred_count = 0u;
@@ -1086,7 +1103,12 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     __atomic_store_n(&t->header->pageout_req, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->pageout_ack, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&t->header->debug_active, 0ULL, __ATOMIC_RELEASE);
+    /* Also before: whoever waits for this child to attach to it may be next. */
     (void)ayana_gate(NR_PRCTL, 0x59616d61L /* PR_SET_PTRACER */, -1L /* ANY */, 0, 0, 0, 0);
+    if (g_init_keeper_sock_len > 0u) {
+      int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
+      if (krc < 0) rt_die("keeper fork registration failed");
+    }
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }
@@ -1101,6 +1123,8 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
                                 long nr, long ret, long arg0,
                                 unsigned long site, uint64_t stub_addr) {
   struct ayana_thread *t = &slot->thread;
+  int requeued = 0;
+  slot->sig.deliver_all = (uint32_t)ayana_sig_waits_with_mask(nr);
   while (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
     if ((__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL) {
       ayana_min_wait_stop_boundary(t);
@@ -1112,13 +1136,31 @@ int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
       uc->uc_mcontext.regs[0] = (uint64_t)arg0;
       uc->uc_mcontext.pc = (uint64_t)site;
     }
+    if (__atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) != 0ULL) {
+      /* A tracer must see the signal first: let the kernel deliver it again, now
+       * at the program's own instruction. Signals stay blocked until the return. */
+      uint64_t held = 0ULL;
+      if (ayana_sig_requeue_overflow(t, def.sig, &def.info, &held, NR_RT_TGSIGQUEUE, NR_TGKILL) >= 0) {
+        requeued = 2;
+        continue;
+      }
+    }
     int dr = ayana_sig_deliver_aarch64(t, tbl, &slot->sig, slot, def.sig,
                                        &def.info, uc, stub_addr, NR_RT_SIGACTION);
+    if (dr != 0) slot->sig.deliver_all = 0u;
     if (dr == 1) return 1;
     if (dr == -2) rt_die_signal(AYANA_SIGSEGV);
     if (dr < 0) rt_die_signal(def.sig);
   }
-  return 0;
+  /* Blocked since it arrived: from here on it is the kernel's to keep. */
+  struct ayana_deferred_sig rest;
+  slot->sig.deliver_all = 1u;
+  while (ayana_sig_defer_pop_unblocked(&slot->sig, t->header, &rest)) {
+    uint64_t held = 0ULL;
+    (void)ayana_sig_requeue_overflow(t, rest.sig, &rest.info, &held, NR_RT_TGSIGQUEUE, NR_TGKILL);
+  }
+  slot->sig.deliver_all = 0u;
+  return requeued;
 }
 
 /* C body of SIGSYS handler on the thread's 128 KB signal/runtime stack. */
@@ -1148,22 +1190,18 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
 }
 
 /* C entry reached from ayana_stub_c_trampoline on the thread's 128 KB runtime
- * stack (execution-model 4.8). Masks async signals across runtime execution,
- * enforces guest seccomp on all entries when active, and re-verifies policy
+ * stack (execution-model 4.8). Signals stay open, so they interrupt a blocking
+ * call; they are deferred and the exit check in start_aarch64.S delivers them.
+ * Enforces guest seccomp on all entries when active, and re-verifies policy
  * before any raw gate call. */
 long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
                            uint64_t stub_ret_pc, uint64_t kind, uint64_t orig_user_sp) {
   if (!slot) return -38L;
   struct ayana_thread *t = &slot->thread;
 
-  int mask_async = (t->pub_state &&
-                    __atomic_load_n(&t->pub_state->sig_caught, __ATOMIC_ACQUIRE) != 0ULL) ? 1 : 0;
-  if (mask_async) {
-    uint64_t blk_async = ~AYANA_SIG_PROTECTED_MASK;
-    ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&blk_async, 0, 8, 0, 0);
-  }
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = orig_user_sp;
+  slot->stub_arg0 = (uint64_t)args6[0];
   if (g_patch_stats) {
     __atomic_fetch_add(&g_patch_table.stub_calls, 1ULL, __ATOMIC_RELAXED);
   }
@@ -1182,18 +1220,10 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     if (retry_pc != 0ULL) {
       slot->saved_ret_pc = retry_pc;
       __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
-      if (mask_async) {
-        uint64_t restore_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
-        ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&restore_mask, 0, 8, 0, 0);
-      }
       return 0;
     }
     if (nr == NR_CLONE || nr == 435 /* clone3 */) {
       __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
-      if (mask_async) {
-        uint64_t restore_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
-        ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&restore_mask, 0, 8, 0, 0);
-      }
       return -38L; /* never fall through to untracked clone */
     }
   }
@@ -1266,7 +1296,7 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
                  (ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
                   AYANA_DISP_DIRECT);
     if (raw_ok) {
-      ret = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+      ret = ayana_sig_program_gate(t, nr, args[0], args[1], args[2], args[3], args[4], args[5]);
     } else {
       ret = ayana_engine_syscall(t, nr, args, (unsigned long)stub_ret_pc);
     }
@@ -1278,16 +1308,89 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
     ayana_min_wait_stop_boundary(t);
   }
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
-  if (mask_async) {
-    uint64_t restore_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
-    ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&restore_mask, 0, 8, 0, 0);
-  }
   return ret;
+}
+
+/* Way back to the program at the end of a trap: masks, stops, deferred signals. */
+static __attribute__((noinline))
+void rt_finish_trap(struct ayana_thread_slot *slot, ucontext_t *uc, long nr, long ret,
+                    long arg0, unsigned long site) {
+  struct ayana_thread *t = &slot->thread;
+  if (ret == -(long)AYANA_E_RESTART) {
+    uc->uc_mcontext.regs[0] = (uint64_t)arg0;
+    uc->uc_mcontext.pc = (uint64_t)site;
+  }
+  if (t->header &&
+      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
+       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
+    ayana_min_wait_stop_boundary(t);
+  }
+
+  /* Mask async signals before leaving in_runtime when the program catches any
+   * signal (or has deferred work / saved sigsuspend mask) so no trampoline can
+   * fire while sp is still on our 128 KB runtime stack. Kernel rt_sigreturn
+   * atomically switches sp/pc back to program space and restores uc->uc_sigmask. */
+  if ((t->pub_state && __atomic_load_n(&t->pub_state->sig_caught, __ATOMIC_ACQUIRE) != 0ULL) ||
+      __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL ||
+      slot->sig.has_saved_mask != 0u) {
+    uint64_t blk_async = ~AYANA_SIG_PROTECTED_MASK;
+    ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&blk_async, 0, 8, 0, 0);
+  }
+
+  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27).
+   * Check before restoring any saved rt_sigsuspend mask so signals unblocked only
+   * by the suspend mask are popped and delivered with the prior mask saved in
+   * their signal frame (exact Linux TIF_RESTORE_SIGMASK semantics). */
+  __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+  struct ayana_sig_table *tbl = ayana_min_get_sig_table(t);
+  int entered_handler = 0;
+  if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
+    entered_handler = rt_deliver_deferred_on_exit(slot, tbl, uc, nr, ret, arg0, site,
+                                                 (uint64_t)(uintptr_t)ayana_sig_return_stub);
+  }
+  if (entered_handler != 1) {
+    /* A requeued signal ends rt_sigsuspend itself, with the mask it waited under. */
+    if (slot->sig.has_saved_mask != 0u && entered_handler == 0) {
+      ayana_sig_finish_saved_mask(t, &slot->sig);
+    }
+    uint64_t real_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
+    ayana_memcpy(&uc->uc_sigmask, &real_mask, sizeof(real_mask));
+  }
+}
+
+/* A patched site's syscall is over and a signal is waiting (ayana_stub_exit_check):
+ * undo the stub, so that the program stands right behind its syscall. */
+static __attribute__((noinline))
+void rt_stub_exit(struct ayana_thread_slot *slot, ucontext_t *uc) {
+  long nr = (long)uc->uc_mcontext.regs[8];
+  uint64_t tail = (uint64_t)uc->uc_mcontext.regs[30]; /* ldp, ldr, add, b <site + 4> */
+  uint32_t b = 0u;
+  uint64_t saved[3]; /* x16, x17, x30 */
+  __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
+  if (ayana_uaccess_copy_from_user(&b, (const void *)(uintptr_t)(tail + 12ULL), sizeof(b)) != 0 ||
+      (b >> 26) != 0x05u ||
+      ayana_uaccess_copy_from_user(saved, (const void *)(uintptr_t)uc->uc_mcontext.sp, sizeof(saved)) != 0) {
+    rt_die_signal(AYANA_SIGSEGV);
+  }
+  uint64_t next = tail + 12ULL + (uint64_t)((int64_t)((uint64_t)b << 38) >> 36);
+  uc->uc_mcontext.regs[16] = saved[0];
+  uc->uc_mcontext.regs[17] = saved[1];
+  uc->uc_mcontext.regs[30] = saved[2];
+  uc->uc_mcontext.sp += AYANA_PATCH_STUB_FRAME_SZ;
+  uc->uc_mcontext.pc = next;
+  rt_finish_trap(slot, uc, nr, (long)uc->uc_mcontext.regs[0], (long)slot->stub_arg0,
+                 (unsigned long)(next - 4ULL));
 }
 
 void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   (void)sig;
   ucontext_t *uc = (ucontext_t *)uctx_v;
+  if (ayana_sig_from_keeper((const struct ayana_siginfo_raw *)si, NULL)) {
+    uint64_t wpc = (uint64_t)uc->uc_mcontext.pc;
+    (void)ayana_wait_kick(&slot->thread.wait_word, &wpc);
+    uc->uc_mcontext.pc = wpc;
+    return;
+  }
   long nr = (long)si->si_syscall;
   uint32_t tag = (uint32_t)si->si_errno;
   long args[6];
@@ -1313,6 +1416,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
 
   __atomic_store_n(&slot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
   t->user_sp = (uint64_t)uc->uc_mcontext.sp;
+  __atomic_store_n(&t->trap_regs, (uint64_t)(uintptr_t)&uc->uc_mcontext.regs[0], __ATOMIC_RELEASE);
 
   uint64_t *disp_tbl = (uint64_t *)(uintptr_t)__atomic_load_n(&t->header->dispatch_table, __ATOMIC_ACQUIRE);
   uint64_t target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
@@ -1398,7 +1502,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     } else if (target == t->header->gate_entry &&
                ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
                    AYANA_DISP_DIRECT) {
-      ret = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+      ret = ayana_sig_program_gate(t, nr, args[0], args[1], args[2], args[3], args[4], args[5]);
     } else {
       ret = ayana_engine_syscall(t, nr, args, site);
     }
@@ -1426,39 +1530,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     }
   }
 
-  if (t->header &&
-      (__atomic_load_n(&t->header->stop_state, __ATOMIC_ACQUIRE) != 0ULL ||
-       (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) & AYANA_EXIT_STOP_BOUNDARY) != 0ULL)) {
-    ayana_min_wait_stop_boundary(t);
-  }
-
-  /* Mask async signals before leaving in_runtime when the program catches any
-   * signal (or has deferred work / saved sigsuspend mask) so no trampoline can
-   * fire while sp is still on our 128 KB runtime stack. Kernel rt_sigreturn
-   * atomically switches sp/pc back to program space and restores uc->uc_sigmask. */
-  if ((t->pub_state && __atomic_load_n(&t->pub_state->sig_caught, __ATOMIC_ACQUIRE) != 0ULL) ||
-      __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL ||
-      slot->sig.has_saved_mask != 0u) {
-    uint64_t blk_async = ~AYANA_SIG_PROTECTED_MASK;
-    ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&blk_async, 0, 8, 0, 0);
-  }
-
-  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27).
-   * Check before restoring any saved rt_sigsuspend mask so signals unblocked only
-   * by the suspend mask are popped and delivered with the prior mask saved in
-   * their signal frame (exact Linux TIF_RESTORE_SIGMASK semantics). */
-  __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
-  int entered_handler = 0;
-  if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
-    entered_handler = rt_deliver_deferred_on_exit(slot, tbl, uc, nr, ret, args[0], site, stub_addr);
-  }
-  if (!entered_handler) {
-    if (slot->sig.has_saved_mask != 0u) {
-      ayana_sig_finish_saved_mask(t, &slot->sig);
-    }
-    uint64_t real_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
-    ayana_memcpy(&uc->uc_sigmask, &real_mask, sizeof(real_mask));
-  }
+  rt_finish_trap(slot, uc, nr, ret, args[0], site);
 }
 
 static void parse_census_csv(const char *s, struct ayana_syscall_mask *m) {
@@ -1485,7 +1557,7 @@ static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayan
   struct ayana_ksigaction sa;
   ayana_memset(&sa, 0, sizeof(sa));
   sa.handler = (uint64_t)(uintptr_t)ayana_sigfault_entry;
-  sa.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER;
+  sa.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER | AYANA_SA_RESTART;
   if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSEGV, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0 ||
       ayana_gate(NR_RT_SIGACTION, AYANA_SIGBUS,  (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
     rt_die("fault handler install failed");
@@ -1898,6 +1970,10 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_init_scfg.cap_eff = from_token ? g_init_tok.cap_eff : 0ULL;
   g_init_scfg.cap_prm = from_token ? g_init_tok.cap_prm : 0ULL;
   g_init_scfg.cap_inh = from_token ? g_init_tok.cap_inh : 0ULL;
+  g_init_scfg.cap_bnd = from_token ? g_init_tok.cap_bnd : 0ULL;
+  g_init_scfg.cap_amb = from_token ? g_init_tok.cap_amb : 0ULL;
+  g_init_scfg.groups = from_token ? g_init_tok.groups : NULL;
+  g_init_scfg.ngroups = from_token ? g_init_tok.ngroups : 0u;
   g_init_scfg.ppid_virt = from_token ? g_init_tok.ppid_virt : 0u;
   g_init_scfg.pgid_virt = from_token ? g_init_tok.pgid_virt : t->pid_virt;
   g_init_scfg.sid_virt = from_token ? g_init_tok.sid_virt : t->pid_virt;
@@ -1945,5 +2021,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
                                        &g_init_elf_info, at_base, set_sec, 1);
   if (!new_sp) rt_die("initial stack build failed");
 
+  if (__atomic_load_n(&hdr->debug_active, __ATOMIC_ACQUIRE) != 0ULL) {
+    (void)ayana_gate(NR_GETPID, (long)AYANA_KEEPER_SIG_MAGIC, 0, 0, 0, 0, 0);
+  }
   ayana_jump_to_program(new_sp, (void *)(uintptr_t)jump_entry);
 }

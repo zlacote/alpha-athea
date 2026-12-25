@@ -88,27 +88,16 @@ static int g_inj_recv_cnt = 0;
 static int g_inj_saw_spin = 0;
 
 static long waitid_inject_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
-  if (nr == 211 /* NR_SENDMSG */ && g_inj_mode != 0 && g_inj_recv_cnt >= 1) {
+  if (nr == 211 /* NR_SENDMSG */ && g_inj_mode != 0) {
     return (long)sizeof(struct ayana_keeper_req);
   }
   if (nr == 212 /* NR_RECVMSG */ && g_inj_mode != 0) {
     g_inj_recv_cnt++;
-    if (g_inj_recv_cnt >= 2) {
-      if (g_inj_mode == 1) {
-        if (g_inj_recv_cnt > 8) {
-          g_inj_saw_spin = 1;
-          return -ECHILD;
-        }
-        return -EIO;
-      }
-      if (g_inj_mode == 2) {
-        if (g_inj_recv_cnt > 80) {
-          g_inj_saw_spin = 1;
-          return -ECHILD;
-        }
-        return -EAGAIN;
-      }
+    if (g_inj_recv_cnt > 80) {
+      g_inj_saw_spin = 1;
+      return -ECHILD;
     }
+    return (g_inj_mode == 1) ? -EIO : -EAGAIN;
   }
   if (nr == 101 /* NR_NANOSLEEP */ && g_inj_mode != 0) {
     return 0;
@@ -138,6 +127,7 @@ static long host_nr_from_a64(long a64_nr) {
     case 78:  return __NR_readlinkat;
     case 79:  return __NR_newfstatat;
     case 80:  return __NR_fstat;
+    case 73:  return __NR_ppoll;
     case 95:  return __NR_waitid;
     case 101: return __NR_nanosleep;
     case 198: return __NR_socket;
@@ -156,6 +146,9 @@ static long host_nr_from_a64(long a64_nr) {
   }
 #endif
 }
+
+#define WAIT_GATE_NR(nr) host_nr_from_a64(nr)
+#include "wait_gate_host.h"
 
 static long translated_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   long r = syscall(host_nr_from_a64(nr), a0, a1, a2, a3, a4, a5);
@@ -341,7 +334,8 @@ static void run_step11a_suite(void) {
   ayana_alloc_pool_init(&pool2, p2, sizeof(p2)); ayana_arena_init(&ar2, &pool2);
   ayana_alloc_pool_init(&pool3, p3, sizeof(p3)); ayana_arena_init(&ar3, &pool3);
   ayana_alloc_pool_init(&pool4, p4, sizeof(p4)); ayana_arena_init(&ar4, &pool4);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  wait_gate_install();
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, host_wait_gate };
   struct ayana_header_page h1, h2, h3, h4;
   struct ayana_thread t_tracer, t_other, t_tracee, t_tr2;
   uint32_t self_rpid = (uint32_t)getpid();
@@ -731,8 +725,9 @@ static void run_step11a_suite(void) {
   check("s11a-8: PID-reuse starttime mismatch rejects PEEKDATA/CONT(SIGUSR1)/GETREGSET with -ESRCH (no stray signal) and fail-closed ATTACH rejects dead rpid",
         s8_ok == 1);
 
-  /* S11a-9: Blocking handle_waitid exits immediately on fatal RPC error (-EIO)
-   * and caps repeated -EAGAIN retries at 64 instead of spinning infinitely (kills X3). */
+  /* S11a-9: A blocking waitid / wait4 that loses the keeper (-EIO at once, or -EAGAIN
+   * 64 times in a row) continues as a plain kernel wait. The tracee is not a child of
+   * this process, so that wait answers -ECHILD; -EIO and -EAGAIN are not wait errors. */
   int s9_ok = 0;
   {
     int gp9[2] = {-1, -1};
@@ -771,45 +766,45 @@ static void run_step11a_suite(void) {
       if (gc9 > 0) {
         register_proc(&kc, (uint32_t)gc9, 285u, 1u, 0u);
         long sz9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206 /* SEIZE */, 285, 0, 0, 0, 0}, 0);
-        struct ayana_runtime_ops inj_ops = { waitid_inject_gate, host_copy_from, host_copy_to, host_copy_str };
+        struct ayana_runtime_ops inj_ops = { waitid_inject_gate, host_copy_from, host_copy_to, host_copy_str, host_wait_gate };
         uint8_t si9[128];
         memset(si9, 0, sizeof(si9));
 
-        struct ayana_keeper_conn kc_inj1, kc_inj2;
-        ayana_keeper_conn_init(&kc_inj1);
-        ayana_keeper_conn_init(&kc_inj2);
-        int ki1 = (ayana_keeper_conn_connect(&kc_inj1, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
-        int ki2 = (ayana_keeper_conn_connect(&kc_inj2, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
-        struct ayana_thread t_inj = t_tracer;
-        t_inj.ops = &inj_ops;
-
-        t_inj.keeper_conn = &kc_inj1;
-        g_inj_mode = 1; g_inj_recv_cnt = 0; g_inj_saw_spin = 0;
-        long r_eio = ki1 ? ayana_engine_syscall(&t_inj, 95 /* waitid */, (long[6]){1, 285, (long)(uintptr_t)si9, 2 /* WSTOPPED */, 0, 0}, 0) : -1;
-        int spin_eio = g_inj_saw_spin;
-        int cnt_eio = g_inj_recv_cnt;
-        g_inj_mode = 0;
-        ayana_keeper_conn_close(&kc_inj1, translated_gate, 57);
-
-        t_inj.keeper_conn = &kc_inj2;
-        g_inj_mode = 2; g_inj_recv_cnt = 0; g_inj_saw_spin = 0;
-        long r_eag = ki2 ? ayana_engine_syscall(&t_inj, 95 /* waitid */, (long[6]){1, 285, (long)(uintptr_t)si9, 2 /* WSTOPPED */, 0, 0}, 0) : -1;
-        int spin_eag = g_inj_saw_spin;
-        int cnt_eag = g_inj_recv_cnt;
-        g_inj_mode = 0;
-        ayana_keeper_conn_close(&kc_inj2, translated_gate, 57);
+        long nr9[2] = { 95 /* waitid */, 260 /* wait4 */ };
+        long arg9[2][6] = { { 1 /* P_PID */, 285, (long)(uintptr_t)si9, 2 /* WSTOPPED */, 0, 0 },
+                            { 285, (long)(uintptr_t)si9, 0, 0, 0, 0 } };
+        int inj_ok = 1;
+        for (int n = 0; n < 2; n++) {
+          for (int mode = 1; mode <= 2; mode++) {
+            struct ayana_keeper_conn kc_inj;
+            ayana_keeper_conn_init(&kc_inj);
+            int ki = (ayana_keeper_conn_connect(&kc_inj, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0);
+            struct ayana_thread t_inj = t_tracer;
+            t_inj.ops = &inj_ops;
+            t_inj.keeper_conn = &kc_inj;
+            g_inj_mode = mode; g_inj_recv_cnt = 0; g_inj_saw_spin = 0;
+            long r9 = ki ? ayana_engine_syscall(&t_inj, nr9[n], arg9[n], 0) : -1;
+            g_inj_mode = 0;
+            ayana_keeper_conn_close(&kc_inj, translated_gate, 57);
+            int want_cnt = (mode == 1) ? 1 : 64;
+            if (r9 != -ECHILD || g_inj_saw_spin != 0 || g_inj_recv_cnt != want_cnt) {
+              printf("  s11a-9 detail: nr=%ld mode=%d r=%ld spin=%d polls=%d\n", nr9[n], mode, r9,
+                     g_inj_saw_spin, g_inj_recv_cnt);
+              inj_ok = 0;
+            }
+          }
+        }
 
         long ir9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4207 /* INTERRUPT */, 285, 0, 0, 0, 0}, 0);
         int ws9 = 0;
         (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){285, (long)(uintptr_t)&ws9, 0, 0, 0, 0}, 0);
         long d9 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 285, 0, 0, 0, 0}, 0);
         kill(gc9, SIGKILL);
-        s9_ok = (sz9 == 0 && r_eio == -EIO && spin_eio == 0 && cnt_eio == 2 &&
-                 r_eag == -EAGAIN && spin_eag == 0 && cnt_eag == 65 && ir9 == 0 && d9 == 0);
+        s9_ok = (sz9 == 0 && inj_ok && ir9 == 0 && d9 == 0);
       }
     }
   }
-  check("s11a-9: blocking handle_waitid returns fatal RPC error (-EIO) immediately and caps repeated -EAGAIN at 64",
+  check("s11a-9: blocking waitid and wait4 fall back to the kernel wait when the keeper fails (-EIO, 64 x -EAGAIN)",
         s9_ok == 1);
 
   /* S11a-10: Fail-closed TCMD_VATTACH rollback (VP_TEST_FAIL_VATTACH -> ATTACH fails with -EPERM,
@@ -824,6 +819,8 @@ static void run_step11a_suite(void) {
       char st10[1024];
       long rs10 = vfd_read_path(&t_tracer, "/proc/286/status", st10, sizeof(st10));
       long a_ok = ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, 286, 0, 0, 0, 0}, 0);
+      int ws10 = 0; /* the attach stop is asynchronous and DETACH needs it */
+      (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){286, (long)(uintptr_t)&ws10, 0, 0, 0, 0}, 0);
       long d10 = ayana_engine_syscall(&t_tracer, 117, (long[6]){17, 286, 0, 0, 0, 0}, 0);
       kill(c10, SIGKILL); (void)waitpid_bounded(c10, NULL, 2000);
       s10_ok = (arm == 0 && a_fail == -EPERM && rs10 > 0 &&
@@ -832,6 +829,189 @@ static void run_step11a_suite(void) {
   }
   check("s11a-10: failed TCMD_VATTACH rolls back virtual entry (-EPERM, TracerPid: 0) and allows clean retry",
         s10_ok == 1);
+
+  /* S11a-10b: the same rollback for SEIZE, and for TRACEME sent by the tracee itself. */
+  for (int me = 0; me < 2; me++) {
+    int ok = 0;
+    pid_t c = spawn_sleeper_ptraceable();
+    if (c > 0) {
+      uint32_t v = 287u + (uint32_t)me;
+      char path[64], st[1024];
+      snprintf(path, sizeof(path), "/proc/%u/status", v);
+      register_proc(&kc, (uint32_t)c, v, 100u, 0u);
+      struct ayana_thread t_me = t_tracer; /* the request carries the tracee's ids */
+      static struct ayana_vfork_ident me_ident;
+      t_me.pid_real = t_me.tid_real = (uint32_t)c;
+      t_me.pid_virt = t_me.tid_virt = v;
+      ayana_min_init_vfork_shadow(&t_tracer, &t_me.vfork, &me_ident);
+      t_me.is_vfork_child = 1u;
+      ayana_min_vfork_child_ids(&t_me);
+      struct ayana_thread *who = me ? &t_me : &t_tracer;
+      long req[6] = { me ? 0 /* TRACEME */ : 0x4206 /* SEIZE */, me ? 0 : (long)v, 0, 0, 0, 0 };
+      long arm = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x7f02L, (long)v, 0, 0, 0, 0}, 0);
+      long r_fail = ayana_engine_syscall(who, 117, req, 0);
+      long rs = vfd_read_path(&t_tracer, path, st, sizeof(st));
+      int clean = (rs > 0 && strstr(st, "TracerPid:\t0\n") != NULL);
+      long r_ok = ayana_engine_syscall(who, 117, req, 0);
+      rs = vfd_read_path(&t_tracer, path, st, sizeof(st));
+      int traced = (rs > 0 && strstr(st, "TracerPid:\t100\n") != NULL);
+      kill(c, SIGKILL); (void)waitpid_bounded(c, NULL, 2000);
+      ok = (arm == 0 && r_fail == -EPERM && clean && r_ok == 0 && traced);
+      if (!ok) printf("  s11a-10b detail: me=%d arm=%ld fail=%ld clean=%d ok=%ld traced=%d\n", me, arm, r_fail, clean, r_ok, traced);
+    }
+    check(me ? "s11a-10b: failed TRACEME leaves no tracer behind and a retry works"
+             : "s11a-10b: failed SEIZE leaves no tracer behind and a retry works", ok);
+  }
+
+  /* S11a-11: following forks. 0: SEIZE with TRACEFORK, 1: ATTACH + SETOPTIONS(TRACEFORK),
+   * 2: SEIZE without it. The tracee forks a child that exits 7 and passes that code on. */
+  for (int m = 0; m < 3; m++) {
+    int ok = 0;
+    long ev_st = 0, msg = 0, ch_st = 0, r_att = -1, r_opt = 0, r_w = -1, r_cw = -1, r_wall = 0;
+    int exit_code = -1;
+    int go[2] = {-1, -1}, up[2] = {-1, -1};
+    if (pipe(go) != 0 || pipe(up) != 0) { check("s11a-11: pipes", 0); break; }
+    pid_t c = fork();
+    if (c == 0) {
+      close(go[1]); close(up[0]);
+      (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+      char b = 'R';
+      ssize_t _w = write(up[1], &b, 1); (void)_w;
+      while (read(go[0], &b, 1) < 0 && errno == EINTR) { }
+      pid_t g = fork();
+      if (g == 0) _exit(7);
+      int gs = 0;
+      while (waitpid(g, &gs, 0) < 0 && errno == EINTR) { }
+      _exit(WIFEXITED(gs) ? WEXITSTATUS(gs) : 99);
+    }
+    close(go[0]); close(up[1]);
+    char b = 0;
+    uint32_t v = 290u + (uint32_t)m;
+    if (c > 0 && read_bounded(up[0], &b, 1, 2000) == 0) {
+      register_proc(&kc, (uint32_t)c, v, 100u, 0u);
+      if (m == 1) {
+        int ast = 0;
+        r_att = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, (long)v, 0, 0, 0, 0}, 0);
+        (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)v, (long)(uintptr_t)&ast, 0, 0, 0, 0}, 0);
+        r_opt = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4200, (long)v, 0, 2, 0, 0}, 0);
+        (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){7 /* CONT */, (long)v, 0, 0, 0, 0}, 0);
+      } else {
+        r_att = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206, (long)v, 0, (m == 0) ? 2 : 0, 0, 0}, 0);
+      }
+      ssize_t _w = write(go[1], &b, 1); (void)_w;
+      if (m < 2) {
+        int st = 0;
+        r_w = ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)v, (long)(uintptr_t)&st, 0, 0, 0, 0}, 0);
+        ev_st = st;
+        (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4201, (long)v, 0, (long)(uintptr_t)&msg, 0, 0}, 0);
+        /* The child is a tracee of the same debugger and has not run yet. */
+        st = 0;
+        r_cw = (msg > 0) ? ayana_engine_syscall(&t_tracer, 260, (long[6]){msg, (long)(uintptr_t)&st, 0x40000000L, 0, 0, 0}, 0) : -1;
+        ch_st = st;
+        r_wall = ayana_engine_syscall(&t_tracer, 117, (long[6]){7, msg, 0, 0, 0, 0}, 0);
+        (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){7, (long)v, 0, 0, 0, 0}, 0);
+      }
+      /* SIGCHLD stops a traced parent like any other signal: hand it over. */
+      int sst = 0;
+      long r_s = ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)v, (long)(uintptr_t)&sst, 0, 0, 0, 0}, 0);
+      if (r_s == (long)v && WIFSTOPPED(sst)) {
+        (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){7, (long)v, 0, (long)WSTOPSIG(sst), 0, 0}, 0);
+      }
+      int st = 0;
+      if (waitpid_bounded(c, &st, 3000) == 0 && WIFEXITED(st)) exit_code = WEXITSTATUS(st);
+      long want_ch = (m == 0) ? ((128L << 16) | (SIGTRAP << 8) | 0x7f) : ((SIGSTOP << 8) | 0x7f);
+      ok = (r_att == 0 && r_opt == 0 && exit_code == 7 && sst == ((SIGCHLD << 8) | 0x7f) &&
+            (m == 2 || (r_w == (long)v && ev_st == ((1L << 16) | (SIGTRAP << 8) | 0x7f) &&
+                        msg > 0 && r_cw == msg && ch_st == want_ch && r_wall == 0)));
+    }
+    if (!ok) {
+      printf("  s11a-11 detail: m=%d att=%ld opt=%ld w=%ld ev=%lx msg=%ld cw=%ld ch=%lx cont=%ld exit=%d\n",
+             m, r_att, r_opt, r_w, ev_st, msg, r_cw, ch_st, r_wall, exit_code);
+      if (c > 0) { kill(c, SIGKILL); (void)waitpid_bounded(c, NULL, 2000); }
+    }
+    close(go[1]); close(up[0]);
+    check(m == 0 ? "s11a-11: SEIZE + TRACEFORK reports the fork and the new child stops for the debugger"
+          : m == 1 ? "s11a-11: ATTACH + SETOPTIONS(TRACEFORK) follows a fork, first child stop is SIGSTOP"
+                   : "s11a-11: without TRACEFORK a fork is not reported and the child runs", ok);
+  }
+
+  /* S11a-12: the end of a tracee that is not the tracer's child. The kernel tells only
+   * its parent, so wait4 (0: exit 3) and waitid (1: killed by SIGTERM) get it from the
+   * keeper, once. */
+  for (int m = 0; m < 2; m++) {
+    int ok = 0;
+    int go[2] = {-1, -1};
+    int up[2] = {-1, -1};
+    if (pipe(go) != 0 || pipe(up) != 0) { check("s11a-12: pipes", 0); break; }
+    pid_t mid = fork();
+    if (mid == 0) {
+      pid_t c = fork();
+      if (c != 0) _exit(0);
+      close(go[1]);
+      (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+      c = getpid();
+      if (write(up[1], &c, sizeof(c)) != (ssize_t)sizeof(c)) _exit(98);
+      char b;
+      while (read(go[0], &b, 1) < 0 && errno == EINTR) { }
+      _exit(3);
+    }
+    close(go[0]); close(up[1]);
+    pid_t c = -1;
+    (void)read_bounded(up[0], &c, sizeof(c), 2000);
+    close(up[0]);
+    if (mid > 0) (void)waitpid_bounded(mid, NULL, 2000);
+    uint32_t v = 293u + (uint32_t)m;
+    if (c > 0) {
+      register_proc(&kc, (uint32_t)c, v, 1u, 0u);
+      long rs = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4206, (long)v, 0, 0, 0, 0}, 0);
+      if (m == 0) {
+        close(go[1]);
+        go[1] = -1;
+        int st = 0;
+        long r = ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)v, (long)(uintptr_t)&st, 0x40000000L, 0, 0, 0}, 0);
+        ok = (rs == 0 && r == (long)v && WIFEXITED(st) && WEXITSTATUS(st) == 3);
+      } else {
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        int sg = kill(c, SIGTERM);
+        int sst = 0;
+        long r = ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)v, (long)(uintptr_t)&sst, 0, 0, 0, 0}, 0);
+        int stopped = (r == (long)v && WIFSTOPPED(sst) && WSTOPSIG(sst) == SIGTERM);
+        (void)ayana_engine_syscall(&t_tracer, 117, (long[6]){7, (long)v, 0, SIGTERM, 0, 0}, 0);
+        r = ayana_engine_syscall(&t_tracer, 95, (long[6]){P_PID, (long)v, (long)(uintptr_t)&si, WEXITED, 0, 0}, 0);
+        ok = (rs == 0 && sg == 0 && stopped && r == 0 && si.si_pid == (pid_t)v && si.si_signo == SIGCHLD &&
+              si.si_code == CLD_KILLED && si.si_status == SIGTERM);
+      }
+      if (!ok) kill(c, SIGKILL);
+    }
+    if (go[1] >= 0) close(go[1]);
+    check(m == 0 ? "s11a-12: wait4 gives a tracer the exit status of somebody else's child"
+                 : "s11a-12: waitid gives a tracer the fatal signal of somebody else's child", ok);
+  }
+
+  /* S11a-13: a child is attached to right after fork, before it has registered. */
+  {
+    pid_t c = spawn_sleeper_ptraceable();
+    pid_t helper = fork();
+    if (helper == 0) {
+      struct ayana_keeper_conn hk;
+      ayana_keeper_conn_init(&hk);
+      usleep(150000);
+      _exit(ayana_keeper_conn_connect(&hk, sock_p, (uint32_t)strlen(sock_p), translated_gate, &knrs) == 0 &&
+            register_proc(&hk, (uint32_t)c, (uint32_t)c, 100u, 0u) ? 0 : 1);
+    }
+    long r = ayana_engine_syscall(&t_tracer, 117, (long[6]){16 /* ATTACH */, (long)c, 0, 0, 0, 0}, 0);
+    int st = 0;
+    long w = ayana_engine_syscall(&t_tracer, 260, (long[6]){(long)c, (long)(uintptr_t)&st, 0, 0, 0, 0}, 0);
+    int hs = 1;
+    (void)waitpid_bounded(helper, &hs, 2000);
+    check("s11a-13: ATTACH waits for a new child to register instead of failing with ESRCH",
+          r == 0 && w == (long)c && st == ((SIGSTOP << 8) | 0x7f) && hs == 0);
+    long none = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 4000000, 0, 0, 0, 0}, 0);
+    check("s11a-13: ATTACH to a pid that nobody has fails at once", none == -ESRCH);
+    kill(c, SIGKILL);
+    (void)waitpid_bounded(c, NULL, 2000);
+  }
 
   /* S11a-5: Tracer death cleanup */
   pid_t c_norm = spawn_sleeper_ptraceable();
@@ -842,6 +1022,8 @@ static void run_step11a_suite(void) {
     register_proc(&kc, (uint32_t)c_kill, 302u, 100u, 0u);
     long a1 = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 301, 0, 0, 0, 0}, 0);
     long a2 = ayana_engine_syscall(&t_tracer, 117, (long[6]){16, 302, 0, 0, 0, 0}, 0);
+    /* The attach stop is asynchronous: options need a stopped process. */
+    (void)ayana_engine_syscall(&t_tracer, 260, (long[6]){302, 0, 0, 0, 0, 0}, 0);
     long o2 = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x4200, 302, 0, 0x00100000L, 0, 0}, 0);
 
     struct ayana_keeper_req exq; struct ayana_keeper_rep exr;

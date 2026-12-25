@@ -153,7 +153,7 @@ static void test_unit1_pid_translation(void) {
   pc[1].ns_pid = 1u; pc[1].flags = AYANA_SHPROC_F_ALIVE | AYANA_SHPROC_F_TRANSLATED;
   ayana_shstate_writer_commit_draft(shh, AYANA_TBL_PROCS, drf, 2u);
 
-  struct ayana_runtime_ops ops = { spy_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { spy_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   memset(&hdr, 0, sizeof(hdr));
   struct ayana_thread t;
@@ -346,7 +346,7 @@ static void test_unit4_getdents_and_dir_tracking(void) {
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
 
-  struct ayana_runtime_ops ops = { spy_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { spy_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   memset(&hdr, 0, sizeof(hdr));
   struct ayana_thread t;

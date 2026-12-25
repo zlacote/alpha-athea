@@ -364,6 +364,9 @@ int main(void) {
     vf.is_vfork_child = 1u;
     vf.pid_real = 55555u;
     vf.pid_virt = 55555u;
+    static struct ayana_vfork_ident vf_ident;
+    ayana_min_init_vfork_shadow(&t, &vf.vfork, &vf_ident);
+    ayana_min_vfork_child_ids(&vf);
     long z0[6] = {0};
     check("vfork: child getpid==55555, getppid==1, parent still pid==1",
           ayana_engine_syscall(&vf, 172, z0, 0) == 55555 &&

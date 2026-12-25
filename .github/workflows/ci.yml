@@ -188,10 +188,25 @@ jobs:
           QEMU=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
           "$QEMU" runtime/build/bin-qemu/test_aarch64_trampoline
 
+  arm64-vm:
+    name: arm64-vm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the cross toolchain and the system emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-system-arm cpio
+
+      - name: Runtime on a real arm64 kernel, compared with native runs
+        run: bash runtime/tests/vm/run.sh
+
   release:
     name: release
     runs-on: ubuntu-latest
-    needs: [build, aarch64-qemu]
+    needs: [build, aarch64-qemu, arm64-vm]
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     permissions:
       contents: write

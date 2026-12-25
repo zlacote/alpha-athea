@@ -218,7 +218,8 @@ static void test_vfork_shadow(void) {
 
   struct ayana_thread child = parent;
   child.is_vfork_child = 1u;
-  ayana_min_init_vfork_shadow(&parent, &child.vfork);
+  static struct ayana_vfork_ident child_ident;
+  ayana_min_init_vfork_shadow(&parent, &child.vfork, &child_ident);
 
   long a_set_nnp[6] = {38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0};
   long a_get_nnp[6] = {39 /* PR_GET_NO_NEW_PRIVS */, 0, 0, 0, 0, 0};

@@ -54,8 +54,8 @@ struct ayana_sh_proc {
   uint32_t ns_uts;
   uint32_t ns_ipc;
   uint32_t ns_net;
-  int32_t  exit_status;
-  uint32_t pad;
+  uint32_t euid;
+  uint32_t suid;
 };
 
 struct ayana_sh_mount {

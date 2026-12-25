@@ -45,6 +45,7 @@ enum ayana_keeper_op {
   AYANA_KOP_PTRACE_OP    = 25,
   AYANA_KOP_PTRACE_WAIT  = 26,
   AYANA_KOP_PTRACE_EVENT = 27,
+  AYANA_KOP_PROC_SETCRED = 40,
 };
 
 struct ayana_keeper_req {
@@ -60,6 +61,28 @@ struct ayana_keeper_req {
   uint64_t arg1;
   uint64_t arg2;
   uint64_t arg3;
+};
+
+/* Process identity that other processes act on (execution-model 4.5). Sent as
+ * the payload of PROC_FORK, PROC_EXEC and PROC_SETCRED. */
+/* AYANA_KOP_PTRACE_WAIT flags. */
+#define AYANA_KWAIT_F_WAITID   1u
+#define AYANA_KWAIT_F_BLOCK    2u  /* arg2: address of the caller's armed wait word */
+
+/* Signals queued by the keeper (si_code SI_QUEUE) carry this in the high half
+ * of si_value. SIGSYS: look at your wait word. SIGCHLD: a traced process
+ * (si_pid) stopped, the low half is its wait status code, or it ended, the low
+ * half is AYANA_KEEPER_CHLD_EXITED and its wait4() status. The magic number is
+ * also the argument of the runtime's last syscall before it starts a program
+ * that is being traced. */
+#define AYANA_KEEPER_SIG_MAGIC  0x41594b57u
+#define AYANA_KEEPER_CHLD_EXITED 0x10000u
+
+struct ayana_keeper_ident {
+  uint32_t uid, euid, suid, fsuid;
+  uint32_t gid, egid, sgid, fsgid;
+  uint32_t pgid_virt;
+  uint32_t sid_virt;
 };
 
 struct ayana_keeper_rep {
@@ -93,6 +116,7 @@ struct ayana_keeper_msg_syscalls {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ayana_keeper_req) == 64, "keeper_req size");
 _Static_assert(sizeof(struct ayana_keeper_rep) == 40, "keeper_rep size");
+_Static_assert(sizeof(struct ayana_keeper_ident) == 40, "keeper_ident size");
 #endif
 
 void ayana_keeper_conn_init(struct ayana_keeper_conn *c);

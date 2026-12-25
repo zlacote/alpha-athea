@@ -12,9 +12,10 @@
 #include <stdint.h>
 #include "ayana/abi.h"
 #include "ayana/brk.h"
+#include "ayana/ns_user.h"
 
 #define AYANA_TOKEN_MAGIC      0x4159544bu /* "AYTK" */
-#define AYANA_TOKEN_VERSION    1u
+#define AYANA_TOKEN_VERSION    2u
 
 #define AYANA_TOKEN_PATH_MAX   512u
 #define AYANA_TOKEN_SOCK_MAX   108u
@@ -76,6 +77,10 @@ struct ayana_state_token {
   uint64_t cap_eff;
   uint64_t cap_prm;
   uint64_t cap_inh;
+  uint64_t cap_bnd;
+  uint64_t cap_amb;
+  uint32_t ngroups;
+  uint32_t groups[AYANA_MAX_GROUPS];
 
   uint32_t virt_no_new_privs;
   uint32_t virt_dumpable;

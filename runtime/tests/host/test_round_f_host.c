@@ -179,7 +179,7 @@ static void test_f1_to_f5_syscalls(void) {
   if (c1 >= 0) close(c1);
   if (c2 >= 0) close(c2);
 
-  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, tmpdir);
@@ -459,7 +459,7 @@ static void test_f6_dev_kmsg_and_sysctl_keeper(void) {
   ayana_alloc_pool_init(&pool, pool_mem, sizeof(pool_mem));
   ayana_arena_init(&ar, &pool);
 
-  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_host_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr;
   struct ayana_thread t;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base);

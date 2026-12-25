@@ -146,6 +146,8 @@ struct ayana_thread_sig_state {
   uint64_t saved_virt_mask;
   uint32_t has_saved_mask;
   uint32_t dropped_rt_count;
+  uint32_t deliver_all;      /* the exit path pops blocked signals too */
+  uint32_t deliver_pad;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -161,6 +163,22 @@ void ayana_sig_thread_init(struct ayana_thread_sig_state *ts);
 
 /* Returns 1 if default action for `sig` is to ignore (SIGCHLD, SIGURG, SIGWINCH). */
 int ayana_sig_default_ignored(int sig);
+
+/* Returns 1 if the keeper queued this signal; *out_low gets the low half of
+ * its value. */
+int ayana_sig_from_keeper(const struct ayana_siginfo_raw *info, uint32_t *out_low);
+
+/* wait4() status of an ended process -> si_code (CLD_*) and si_status. */
+static inline int32_t ayana_wait_status_info(uint32_t *status) {
+  uint32_t st = *status, sig = st & 0x7fu;
+  *status = (sig == 0u) ? ((st >> 8) & 0xffu) : sig;
+  return (sig == 0u) ? 1 /* CLD_EXITED */ : ((st & 0x80u) != 0u ? 3 /* CLD_DUMPED */ : 2 /* CLD_KILLED */);
+}
+
+/* SIGCHLD for a stop of a traced process: rewrites the keeper's siginfo into
+ * the one Linux gives (CLD_TRAPPED). Returns -1 if the program does not want
+ * stop notifications (SA_NOCLDSTOP), 0 otherwise. */
+int ayana_sig_trace_stop_info(struct ayana_sig_table *tbl, struct ayana_siginfo_raw *info);
 
 /* Virtual rt_sigaction(sig, act, oact, sigsetsize).
  * `trampoline_addr` is installed in the real kernel for non-protected signals
@@ -246,6 +264,18 @@ long ayana_sig_requeue_overflow(struct ayana_thread *t,
                                 uint64_t *uc_sigmask,
                                 long nr_rt_tgsigqueueinfo,
                                 long nr_tgkill);
+
+/* Syscalls that wait under a signal mask of their own (ppoll, pselect6,
+ * epoll_pwait, epoll_pwait2): what the kernel delivered meanwhile is deliverable
+ * even if the program's ordinary mask blocks it. */
+static inline int ayana_sig_waits_with_mask(long nr) {
+  return (nr == 22 || nr == 72 || nr == 73 || nr == 441) ? 1 : 0;
+}
+
+/* Make a syscall of the program that may block. -AYANA_E_RESTART: a signal came
+ * before the syscall ran; deliver it, then make the program issue it again. */
+long ayana_sig_program_gate(struct ayana_thread *t, long nr, long a0, long a1, long a2,
+                            long a3, long a4, long a5);
 
 int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
                                   struct ayana_header_page *hdr,

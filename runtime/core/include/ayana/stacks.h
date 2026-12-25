@@ -11,10 +11,18 @@
 #ifndef AYANA_STACKS_H
 #define AYANA_STACKS_H
 
+/* Slot fields that start_aarch64.S reads and writes; checked against the
+ * structure below, so the assembly cannot drift from the C layout. */
+#define AYANA_SLOT_TID_REAL_OFF      8916
+#define AYANA_SLOT_SAVED_RET_PC_OFF  9128
+
+#ifndef __ASSEMBLER__
+
 #include <stddef.h>
 #include <stdint.h>
 #include "ayana/alloc.h"
 #include "ayana/engine.h"
+#include "ayana/engine_min.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/signals.h"
 
@@ -46,9 +54,10 @@ struct ayana_thread_slot {
   struct ayana_keeper_conn keeper;
   uint64_t child_entry_frame;
   uint64_t saved_ret_pc;
-  uint64_t saved_ret_sp;
+  uint64_t stub_arg0;        /* x0 of the syscall a patched site makes, for a restart */
   int32_t  keeper_rfd;
   int32_t  keeper_rfd_pad;
+  struct ayana_vfork_ident vfork_ident;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -56,14 +65,12 @@ _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_base) == 0x18, "slot
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_size) == 0x20, "slot alt_stack_size offset");
 _Static_assert(offsetof(struct ayana_thread_slot, in_use)         == 0x0c, "slot in_use offset");
 _Static_assert(offsetof(struct ayana_thread_slot, rt_stack_top)   == 0x28, "slot rt_stack_top offset");
-#define AYANA_SLOT_TID_REAL_OFF 8908u
 _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayana_thread, tid_real) == AYANA_SLOT_TID_REAL_OFF, "slot tid_real offset");
-#define AYANA_SLOT_SAVED_RET_PC_OFF 9096u
 _Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
-_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9112u, "slot keeper_rfd offset");
-_Static_assert(sizeof(struct ayana_thread_slot) == 9120u, "slot exact size");
+_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9144u, "slot keeper_rfd offset");
+_Static_assert(sizeof(struct ayana_thread_slot) == 9152u + sizeof(struct ayana_vfork_ident), "slot exact size");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");
 #endif
 
@@ -98,4 +105,5 @@ struct ayana_thread_slot *ayana_stacks_find_by_tid(const struct ayana_stack_pool
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
                             struct ayana_thread_slot *keep_slot);
 
+#endif /* __ASSEMBLER__ */
 #endif /* AYANA_STACKS_H */

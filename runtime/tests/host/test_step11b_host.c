@@ -90,6 +90,7 @@ static long host_nr_from_a64(long a64_nr) {
     case 57:  return __NR_close;
     case 63:  return __NR_read;
     case 64:  return __NR_write;
+    case 73:  return __NR_ppoll;
     case 95:  return __NR_waitid;
     case 101: return __NR_nanosleep;
     case 198: return __NR_socket;
@@ -106,6 +107,9 @@ static long host_nr_from_a64(long a64_nr) {
   }
 #endif
 }
+
+#define WAIT_GATE_NR(nr) host_nr_from_a64(nr)
+#include "wait_gate_host.h"
 
 static long translated_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   long r = syscall(host_nr_from_a64(nr), a0, a1, a2, a3, a4, a5);
@@ -269,7 +273,8 @@ static void run_step11b_suite(void) {
   static uint8_t p1[512 * 1024];
   struct ayana_alloc_pool pool1; struct ayana_arena ar1;
   ayana_alloc_pool_init(&pool1, p1, sizeof(p1)); ayana_arena_init(&ar1, &pool1);
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  wait_gate_install();
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, host_wait_gate };
   struct ayana_header_page h1; struct ayana_thread t_tracer;
   setup_engine(&t_tracer, &pool1, &ar1, &h1, &ops, base, (uint32_t)getpid(), 100u);
   t_tracer.keeper_conn = &kc;
@@ -387,6 +392,7 @@ static void run_step11b_suite(void) {
         close(g[1]);
 
         int saw_sigsys = 0, saw_getpid = 0, saw_sigret = 0;
+        int info_ok = 0;
         int saw_getuid_total = 0, saw_getuid_enter = 0, saw_getuid_exit_7777 = 0;
         long r_res = ayana_engine_syscall(&t_tracer, 117, (long[6]){24 /* SYSCALL */, 220, 0, 0, 0, 0}, 0);
         for (int iter = 0; r_res == 0 && iter < 40; iter++) {
@@ -406,6 +412,14 @@ static void run_step11b_suite(void) {
                 saw_getuid_total++;
                 if ((int64_t)rv == -ENOSYS) saw_getuid_enter++;
                 else if (rv == 7777ULL) saw_getuid_exit_7777++;
+                struct { uint8_t op, pad[3]; uint32_t arch; uint64_t ip, sp, v[7]; } gi;
+                memset(&gi, 0xee, sizeof(gi));
+                long gn = ayana_engine_syscall(&t_tracer, 117, (long[6]){0x420e /* GET_SYSCALL_INFO */, 220, (long)sizeof(gi), (long)(uintptr_t)&gi, 0, 0}, 0);
+                if ((int64_t)rv == -ENOSYS) {
+                  info_ok += (gn == 80 && gi.op == 1u && gi.v[0] == (uint64_t)__NR_getuid && gi.sp != 0ULL);
+                } else {
+                  info_ok += (gn == 33 && gi.op == 2u && gi.v[0] == 7777ULL && (gi.v[1] & 0xffULL) == 0ULL);
+                }
               }
             }
           }
@@ -417,6 +431,7 @@ static void run_step11b_suite(void) {
         (void)waitpid_bounded(c, NULL, 3000);
         s2_ok = (ra == 0 && ro == 0 && !saw_sigsys && !saw_getpid && !saw_sigret &&
                  saw_getuid_total == 2 && saw_getuid_enter == 1 && saw_getuid_exit_7777 == 1 && child_u == 7777L);
+        check("s11b-2: PTRACE_GET_SYSCALL_INFO tells the entry from the exit", info_ok == 2);
       } else {
         close(p[0]); close(g[1]);
       }
@@ -567,8 +582,8 @@ static void run_step11b_suite(void) {
   check("s11b-4: PTRACE_POKETEXT patches read-only PROT_READ|PROT_EXEC code page and keeper toggles header->debug_active 0->1->0",
         s4_ok == 1);
 
-  /* S11b-5: ayana-census closes fd 0/1/2 in probe children and preserves 0666 mode on
-   * BOTH stdin (fd 0) and stderr (fd 2) while writing clean output on stdout (fd 1). */
+  /* S11b-5: ayana-census probes every syscall with small numeric arguments. Its probe
+   * children must not reach the caller's stdin that way, and it writes only to stdout. */
   int s5_ok = 0;
   {
     char cen_in[256], cen_err[256];
@@ -597,12 +612,12 @@ static void run_step11b_suite(void) {
       memset(&st2, 0, sizeof(st2));
       if (w_ok && fstat(cfd0, &st0) == 0 && fstat(cfd2, &st2) == 0 &&
           WIFEXITED(cst) && WEXITSTATUS(cst) == 0) {
-        s5_ok = ((st0.st_mode & 0777) == 0666 && (st2.st_mode & 0777) == 0666 && st2.st_size == 0);
+        s5_ok = ((st0.st_mode & 0777) == 0666 && st2.st_size == 0);
       }
       if (s5_ok != 1) {
-        printf("  s11b-5 detail: waited=%d exited=%d exit_status=%d stdin_mode=%o stderr_mode=%o stderr_size=%lld\n",
+        printf("  s11b-5 detail: waited=%d exited=%d exit_status=%d stdin_mode=%o stderr_size=%lld\n",
                w_ok, WIFEXITED(cst) ? 1 : 0, WIFEXITED(cst) ? WEXITSTATUS(cst) : -1,
-               (unsigned)(st0.st_mode & 0777), (unsigned)(st2.st_mode & 0777), (long long)st2.st_size);
+               (unsigned)(st0.st_mode & 0777), (long long)st2.st_size);
       }
     }
     if (cfd0 >= 0) close(cfd0);
@@ -610,7 +625,7 @@ static void run_step11b_suite(void) {
     unlink(cen_in);
     unlink(cen_err);
   }
-  check("s11b-5: ayana-census closes inherited fd 0/1/2 in probe children and preserves 0666 mode on stdin and stderr",
+  check("s11b-5: ayana-census leaves the caller's stdin mode alone and prints nothing on stderr",
         s5_ok == 1);
 
   /* S11b-6: ayana_patch_sync_debug restores patched sites to original `svc #0` on

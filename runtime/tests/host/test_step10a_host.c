@@ -264,7 +264,7 @@ static void test_s10a_2_to_5_keeper_ctl_and_snapshots(void) {
   ayana_alloc_pool_init(&pool2, pool_u, sizeof(pool_u));
   ayana_arena_init(&ar2, &pool2);
 
-  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str };
+  struct ayana_runtime_ops ops = { translated_gate, host_copy_from, host_copy_to, host_copy_str, NULL };
   struct ayana_header_page hdr, hdr2;
   struct ayana_thread t, t_user;
   setup_engine(&t, &pool, &ar, &hdr, &ops, base, 1);
