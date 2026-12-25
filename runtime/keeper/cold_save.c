@@ -45,7 +45,7 @@
 #define COLD_MAX_PAGE_BYTES (512ULL * 1024ULL * 1024ULL) /* one process, stored */
 #define COLD_MAX_SCAN_PAGES (16ULL * 1024ULL * 1024ULL)  /* page-map entries read */
 #define COLD_MAX_FDS        65536u
-#define COLD_SETTLE_ROUNDS  6
+#define COLD_SETTLE_ROUNDS  8           /* 1, 2, 4 ... 64, 64 ms: a slow machine needs them */
 #define COLD_FREEZE_MIN_NS  12000000LL /* longer than one ctime tick */
 #define COLD_WAITING        0xffffffffu /* may still reach a better point */
 
@@ -583,7 +583,7 @@ int keeper_cold_settle(struct keeper_cold *cs) {
     for (uint32_t i = 0u; i < cs->n; i++) {
       if (cs->procs[i].done) cs->ops.unhold(cs->ops.ud, cs->procs[i].row.rpid);
     }
-    usleep(1000u << (round < 3 ? round : 3));
+    usleep(1000u << (round < 6 ? round : 6));
     if (!hold_all(cs, is_done)) all = 0;
     /* All of them again: one that ran may have signalled one that stood. */
     for (uint32_t i = 0u; i < cs->n; i++) {

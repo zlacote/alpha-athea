@@ -186,6 +186,7 @@ struct proc_check {
   uint32_t threads;
   uint32_t seen;        /* bit per single record type */
   uint32_t regsets;
+  uint32_t arch;
   uint64_t pages;
 };
 
@@ -313,7 +314,7 @@ static int take_regset(struct proc_check *c, const struct ayana_cold_rec *r, con
     if (r->len != AYANA_COLD_GPR_COUNT * 8u || (c->regsets & 1u) != 0u) return -E_IO;
     ayana_memcpy(sp_pc, pl + 31u * 8u, sizeof(sp_pc));
     if (!range_ok(sp_pc[0] - 16ULL, sp_pc[0]) || !range_ok(sp_pc[1], sp_pc[1] + 4ULL) ||
-        (sp_pc[1] & 3ULL) != 0ULL) {
+        (c->arch == AYANA_COLD_ARCH_AARCH64 && (sp_pc[1] & 3ULL) != 0ULL)) {
       return -E_IO;
     }
     c->regsets |= 1u;
@@ -401,7 +402,7 @@ int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
   struct proc_check c;
   ayana_memset(&c, 0, sizeof(c));
   uint64_t off = 0ULL, n = 0ULL;
-  uint32_t procs = 0u, want = 0u;
+  uint32_t procs = 0u, want = 0u, arch = 0u;
   int in_procs = 0, ended = 0;
   struct ayana_cold_rec r;
   const uint8_t *pl = NULL;
@@ -417,6 +418,7 @@ int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
       if (r.type != AYANA_COLD_R_CONTAINER || r.len != sizeof(*ct)) return -E_IO;
       if (ct->page_size != page_size || !str_terminated(ct->boot_id, sizeof(ct->boot_id))) return -E_IO;
       want = ct->proc_count;
+      arch = ct->arch;
       in_procs = 1;
       continue;
     }
@@ -427,6 +429,7 @@ int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
       if (!proc_order_ok(meta, len, p)) return -E_IO;
       ayana_memset(&c, 0, sizeof(c));
       c.p = p;
+      c.arch = arch;
       c.last_fd = -1;
       procs++;
     } else if (r.type == AYANA_COLD_R_PIPE || r.type == AYANA_COLD_R_TTY) {

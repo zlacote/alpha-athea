@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +37,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ayana/abi.h"
@@ -229,7 +231,24 @@ static int child_main(const char *mode, const char *root) {
   }
   close(100);
   if (!strcmp(mode, "many")) dup2(4, 100);
+  if (!strcmp(mode, "slow")) sl->sig.in_runtime = 1u;
   close(1); /* the parent sees the end of this pipe: ready */
+  if (!strcmp(mode, "slow")) { /* a long way to the end of a call: 45 ms of work once asked */
+    struct timespec a, b;
+    while (__atomic_load_n(&h->stop_state, __ATOMIC_ACQUIRE) == 0ULL) sched_yield();
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+    do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+    while ((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) < 45000000LL);
+    sl->sig.in_runtime = 0u;
+  }
+#if defined(__x86_64__)
+  if (!strcmp(mode, "odd")) { /* stands where no arm64 program can */
+    for (;;) {
+      long r = 34; /* pause */
+      __asm__ volatile(".p2align 2\n\tnop\n\tsyscall" : "+a"(r) : : "rcx", "r11", "memory");
+    }
+  }
+#endif
   for (;;) pause();
   return 0;
 }
@@ -269,7 +288,7 @@ static int op_regs(void *ud, uint32_t tid, struct keeper_cold_regs *out) {
   if (ptrace(PTRACE_GETREGSET, tid, (void *)1UL, &io) != 0) rc = -EIO;
   memcpy(out->gpr, r, 27u * 8u);
   out->gpr[31] = r[19];
-  out->gpr[32] = r[16] & ~3ULL; /* instructions of the real target are aligned */
+  out->gpr[32] = r[16];
 #else
   if (ptrace(PTRACE_GETREGSET, tid, (void *)1UL, &io) != 0) rc = -EIO;
   memcpy(out->gpr, r, sizeof(r));
@@ -311,6 +330,14 @@ static pid_t start_child(const char *mode) {
   ssize_t r = read(p[0], &b, 1);
   close(p[0]);
   (void)r;
+  for (int i = 0; !strcmp(mode, "odd") && i < 2000; i++) { /* ready is not yet asleep */
+    char path[64], line[256] = "";
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)c);
+    FILE *f = fopen(path, "r");
+    if (f) { if (!fgets(line, sizeof(line), f)) line[0] = '\0'; fclose(f); }
+    if (strstr(line, ") S ")) break;
+    usleep(1000);
+  }
   if (!strcmp(mode, "stopped")) {
     int st = 0;
     kill(c, SIGSTOP);
@@ -553,6 +580,23 @@ static void test_save_refusals(void) {
   close(p[0]);
   close(p[1]);
   struct saved s;
+  save_child("slow", &s);
+  check("cold-1: one that needs a while to come out of a call is waited for", s.rc == 0 && s.reason == AYANA_COLD_OK);
+  end_child(&s);
+  free(s.meta);
+#if defined(__x86_64__)
+  save_child("odd", &s);
+  check("cold-1: an odd program counter is fine where instructions have any length",
+        s.rc == 0 && s.reason == AYANA_COLD_OK);
+  if (s.rc == 0) {
+    struct ayana_cold_container *ct = (struct ayana_cold_container *)(void *)rec_find(&s, AYANA_COLD_R_CONTAINER, 0, 0, NULL);
+    ct->arch = AYANA_COLD_ARCH_AARCH64;
+    check("cold-1: and refused for arm64",
+          ayana_cold_validate(s.meta, s.meta_len, s.recs, (uint32_t)getpagesize(), s.meta_off) != 0);
+  }
+  end_child(&s);
+  free(s.meta);
+#endif
   save_child("many", &s);
   struct ayana_cold_proc *pr = s.meta ? (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL) : NULL;
   check("cold-1: nothing is cut off at 256 mappings and 128 descriptors",

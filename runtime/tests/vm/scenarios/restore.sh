@@ -23,11 +23,11 @@ W 1500
 S PS1='> '; V=kept; T=trapped; trap 'echo usr1-$T' USR1; f() { echo fn-$1; }; printf 'one\ntwo\n' > /root/two; exec 7</root/two; read -u 7 L; cd /etc; sleep 300 &
 S python3 -S
 W 2500
-S import signal,os; x=[i*1.5 for i in range(300000)]; r,w=os.pipe(); os.write(w,b'unread'); s=signal.signal(signal.SIGUSR2,lambda a,b:print('got','usr2'))
+S import signal,os; x=[i*1.5 for i in range(300000)]; r,w=os.pipe(); os.write(w,b'unread'); s=signal.signal(signal.SIGUSR2,lambda a,b:print('got','usr2')); print('all','set')
 W 60000
 X
 term $W/s1 $W/o1 -- /bin/bash --norc -i &
-sleep 8
+for i in $(seq 60); do grep -q '^all set' $W/o1 && break; sleep 0.5; done; sleep 1
 ctl "snapshot save full" > $W/save; ctl "snapshot plan 1" > $W/plan
 has "the snapshot can be restored" $W/plan "restorable=yes"
 ctl "snapshot verify 1" > $W/ver; check "verified" "$(grep -c 'FAIL\|corrupt' $W/ver)" 0
