@@ -247,7 +247,7 @@ static int read_regs(void *arg, uint32_t tid, struct keeper_cold_regs *out) {
   if (ptrace(PTRACE_GETREGSET, tid, (void *)1UL, &io) != 0) rc = -EIO;
   memcpy(out->gpr, r, 27u * 8u);
   out->gpr[31] = r[19];
-  out->gpr[32] = r[16];
+  out->gpr[32] = r[16] & ~3ULL; /* instructions of the real target are aligned */
 #else
   if (ptrace(PTRACE_GETREGSET, tid, (void *)1UL, &io) != 0) rc = -EIO;
   memcpy(out->gpr, r, sizeof(r));
