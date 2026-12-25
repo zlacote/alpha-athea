@@ -1,7 +1,7 @@
   GNU nano 7.2                  a.sh *
 hello
 #!/bin/sh
-# comment Привет
+# comment Γειάσς
 for i in 1 2 3; do
         echo "hello $i" | grep -v x # 你好 😀 énd
 done
