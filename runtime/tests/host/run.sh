@@ -59,7 +59,7 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST tests/host/test_step2c_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step2c_host
 "$CC" $CFLAGS_HOST tests/host/test_step3a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step3a_host
 "$CC" $CFLAGS_HOST tests/host/test_step3b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step3b_host
-"$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/keeper_main.c build/obj/shared_state.o build/obj/snapshot.o build/obj/util.o -o build/bin/ayana-keeper
+"$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/keeper_main.c keeper/cgroup.c keeper/cgroup_srv.c keeper/hold.c build/obj/shared_state.o build/obj/snapshot.o build/obj/util.o -o build/bin/ayana-keeper
 "$CC" $CFLAGS_HOST tests/host/test_step4_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step4_host
 "$CC" $CFLAGS_HOST tests/host/test_step5_conformance.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step5_conformance
 "$CC" $CFLAGS_HOST tests/host/test_step8a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step8a_host
@@ -102,6 +102,12 @@ $TO ./build/bin/test_step11a_host
 
 "$CC" $CFLAGS_HOST tests/host/test_step11b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step11b_host
 $TO ./build/bin/test_step11b_host
+
+"$CC" $CFLAGS_HOST -Ikeeper tests/host/test_cgroup_logic.c keeper/cgroup.c keeper/hold.c -o build/bin/test_cgroup_logic
+$TO ./build/bin/test_cgroup_logic
+
+"$CC" $CFLAGS_HOST tests/host/test_step12a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step12a_host
+$TO ./build/bin/test_step12a_host
 "$CC" $CFLAGS_HOST tests/host/test_identity_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_identity_host
 $TO ./build/bin/test_identity_host
 $TO ./build/bin/ayana-census >/dev/null && echo "  ayana_census: OK"

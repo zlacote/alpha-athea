@@ -69,6 +69,22 @@ static int prefix_match(const char *path, const char *prefix, size_t plen) {
   return (path[plen] == '\0' || path[plen] == '/') ? 1 : 0;
 }
 
+/* Fixed mount of a directory below the container root. The path is completed
+ * inside the row to avoid a 512 B stack buffer. */
+static void add_rootfs_dir(struct ayana_mount_table *mt, const char *vprefix, const char *dir) {
+  size_t rl = ayana_strlen(mt->root_real), dl = ayana_strlen(dir) + 1u;
+  if (rl + dl > AYANA_MOUNT_RPATH_MAX ||
+      ayana_mount_add(mt, vprefix, mt->root_real, AYANA_MNT_DIR, 0u, -1) != 0) {
+    return;
+  }
+  for (uint32_t i = 0; i < AYANA_MAX_MOUNTS; i++) {
+    if (mt->rows[i].active && ayana_strcmp(mt->rows[i].vprefix, vprefix) == 0) {
+      ayana_memcpy(mt->rows[i].real_path + rl, dir, dl);
+      return;
+    }
+  }
+}
+
 void ayana_mount_init(struct ayana_mount_table *mt,
                       const char *root_real,
                       const char *root_kreal,
@@ -98,20 +114,11 @@ void ayana_mount_init(struct ayana_mount_table *mt,
   ayana_mount_add(mt, "/proc", "/proc", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
   ayana_mount_add(mt, "/sys", "/sys", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
   ayana_mount_add(mt, "/dev", "/dev", AYANA_MNT_PASSTHROUGH, AYANA_MNT_F_TRIPWIRE, -1);
-  {
-    /* Android has no /dev/shm; back /dev/shm inside container rootfs for POSIX
-     * sem_open / shm_open (Python multiprocessing.Lock, glibc semaphores).
-     * Populate directly in the row to avoid a 512 B stack buffer. */
-    size_t rl = ayana_strlen(mt->root_real);
-    if (rl + 9u < AYANA_MOUNT_RPATH_MAX && ayana_mount_add(mt, "/dev/shm", mt->root_real, AYANA_MNT_DIR, 0u, -1) == 0) {
-      for (uint32_t i = 0; i < AYANA_MAX_MOUNTS; i++) {
-        if (mt->rows[i].active && ayana_strcmp(mt->rows[i].vprefix, "/dev/shm") == 0) {
-          ayana_memcpy(mt->rows[i].real_path + rl, "/dev/shm", 9u);
-          break;
-        }
-      }
-    }
-  }
+  /* Android has no /dev/shm; back /dev/shm inside container rootfs for POSIX
+   * sem_open / shm_open (Python multiprocessing.Lock, glibc semaphores). */
+  add_rootfs_dir(mt, "/dev/shm", "/dev/shm");
+  /* Hierarchy of the emulated cgroup v2, maintained by the keeper (4.9). */
+  add_rootfs_dir(mt, "/sys/fs/cgroup", "/.ayana/cgroup");
   ayana_mount_add(mt, "/system", "/system", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/apex", "/apex", AYANA_MNT_PASSTHROUGH, 0u, -1);
   ayana_mount_add(mt, "/vendor", "/vendor", AYANA_MNT_PASSTHROUGH, 0u, -1);

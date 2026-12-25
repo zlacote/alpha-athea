@@ -70,6 +70,9 @@ struct ayana_min_setup_cfg {
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
 void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);
+/* AYANA_SHCG_F_* flags of the cgroup table, refreshed after a table growth. */
+uint32_t ayana_min_cgroup_flags(struct ayana_thread *t);
+
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
 /* Request and payload that register this process with the keeper

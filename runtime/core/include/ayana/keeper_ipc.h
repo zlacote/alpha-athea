@@ -46,7 +46,17 @@ enum ayana_keeper_op {
   AYANA_KOP_PTRACE_WAIT  = 26,
   AYANA_KOP_PTRACE_EVENT = 27,
   AYANA_KOP_PROC_SETCRED = 40,
+  /* Emulated cgroup v2. Paths are relative to the root of the hierarchy. */
+  AYANA_KOP_CG_OPEN      = 32, /* arg0 = open flags, arg1 = euid | privileged << 32; replies with a vfd */
+  AYANA_KOP_CG_DIR       = 33, /* arg0 = AYANA_CG_DIR_*, arg1 = mode, arg2 = uid | gid << 32 */
+  AYANA_KOP_CG_NS        = 34, /* arg0 = AYANA_CG_NS_* */
+  AYANA_KOP_CG_CLONE     = 35, /* room for a thread (arg0 = 1) or a vfork child (0)? */
 };
+
+#define AYANA_CG_DIR_MAKE   1u
+#define AYANA_CG_DIR_REMOVE 2u
+#define AYANA_CG_NS_UNSHARE 1u
+#define AYANA_CG_NS_PATH    2u
 
 struct ayana_keeper_req {
   uint32_t magic;

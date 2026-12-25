@@ -220,6 +220,26 @@ int ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
 }
 
 
+uint32_t ayana_shstate_cgroup_flags(const struct ayana_shstate_view *v) {
+  if (!v || !v->base) return 0u;
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
+  if (__atomic_load_n(&hdr->table_count, __ATOMIC_ACQUIRE) <= (uint32_t)AYANA_TBL_CGROUPS) return 0u;
+  const struct ayana_shstate_table_dir *d = &hdr->tables[AYANA_TBL_CGROUPS];
+  for (int tries = 0; tries < 8; tries++) {
+    uint64_t s0 = __atomic_load_n(&d->seq, __ATOMIC_ACQUIRE);
+    uint32_t act = __atomic_load_n(&d->active_idx, __ATOMIC_ACQUIRE) & 1u;
+    uint32_t cnt = __atomic_load_n(&d->count[act], __ATOMIC_ACQUIRE);
+    uint64_t off = __atomic_load_n(&d->offset[act], __ATOMIC_ACQUIRE);
+    if (cnt == 0u) return 0u;
+    /* Not mapped yet after a growth: let the keeper decide. */
+    if (off + 8u > v->mapped_size) return AYANA_SHCG_F_PIDS_LIMIT;
+    uint32_t f = __atomic_load_n((const uint32_t *)(const void *)(v->base + off + 4u), __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&d->seq, __ATOMIC_ACQUIRE) == s0) return f;
+  }
+  return AYANA_SHCG_F_PIDS_LIMIT;
+}
+
 int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v) {
   if (!v || !v->base) return 0;
   const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;

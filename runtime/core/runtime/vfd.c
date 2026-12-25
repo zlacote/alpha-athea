@@ -33,6 +33,7 @@ int ayana_vfd_is_generated_path(const char *p) {
   if (ayana_strcmp(p, "/proc/stat") == 0) return 1;
   if (ayana_strcmp(p, "/proc/mounts") == 0) return 1;
   if (ayana_strcmp(p, "/proc/filesystems") == 0) return 1;
+  if (ayana_strcmp(p, "/proc/cgroups") == 0) return 1;
   if (ayana_strcmp(p, "/proc/version") == 0) return 1;
   if (ayana_strcmp(p, "/proc/sys/kernel/hostname") == 0) return 1;
   if (ayana_strcmp(p, "/proc/sys/kernel/osrelease") == 0) return 1;
@@ -45,7 +46,7 @@ int ayana_vfd_is_generated_path(const char *p) {
     if (ayana_strcmp(s, "mounts") == 0 || ayana_strcmp(s, "mountinfo") == 0 ||
         ayana_strcmp(s, "status") == 0 || ayana_strcmp(s, "cmdline") == 0 ||
         ayana_strcmp(s, "stat") == 0 || ayana_strcmp(s, "limits") == 0 ||
-        ayana_strcmp(s, "maps") == 0) {
+        ayana_strcmp(s, "maps") == 0 || ayana_strcmp(s, "cgroup") == 0) {
       return 1;
     }
     return 0;
@@ -57,7 +58,7 @@ int ayana_vfd_is_generated_path(const char *p) {
     if (ayana_strcmp(q, "/status") == 0 || ayana_strcmp(q, "/cmdline") == 0 ||
         ayana_strcmp(q, "/stat") == 0 || ayana_strcmp(q, "/limits") == 0 ||
         ayana_strcmp(q, "/maps") == 0 || ayana_strcmp(q, "/mounts") == 0 ||
-        ayana_strcmp(q, "/mountinfo") == 0) {
+        ayana_strcmp(q, "/mountinfo") == 0 || ayana_strcmp(q, "/cgroup") == 0) {
       return 1;
     }
   }

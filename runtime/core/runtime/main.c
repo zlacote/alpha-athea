@@ -127,6 +127,7 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 
 #define CLONE_VM_BIT      0x00000100ULL
 #define CLONE_VFORK_BIT   0x00004000ULL
+#define CLONE_THREAD_BIT  0x00010000ULL
 #define E_AGAIN           11L
 #define AYANA_FD_CEILING_CAP 65536ULL
 
@@ -211,6 +212,31 @@ int rt_keeper_reserve_proc(struct ayana_thread_slot *slot, uint64_t *out_tok) {
   if (rc < 0) return (int)rc;
   *out_tok = rep.val0;
   return 0;
+}
+
+/* Threads and vfork children do not pass through PROC_RESERVE, so pids.max is
+ * checked here. Costs one memory read while no cgroup has such a limit. */
+static __attribute__((noinline))
+int rt_cgroup_admit_clone(struct ayana_thread_slot *slot, int is_thread) {
+  if (slot->keeper.fd < 0 ||
+      (ayana_min_cgroup_flags(&slot->thread) & AYANA_SHCG_F_PIDS_LIMIT) == 0u) {
+    return 0;
+  }
+  struct ayana_keeper_syscalls knrs = {
+      NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
+  };
+  struct ayana_keeper_req req;
+  struct ayana_keeper_rep rep;
+  ayana_memset(&req, 0, sizeof(req));
+  ayana_memset(&rep, 0, sizeof(rep));
+  req.op = AYANA_KOP_CG_CLONE;
+  req.pid_real = slot->thread.pid_real;
+  req.tid_real = slot->thread.tid_real;
+  req.pid_virt = slot->thread.pid_virt;
+  req.arg0 = is_thread ? 1ULL : 0ULL;
+  long rc = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+  /* Only a refusal counts: without a keeper there is no limit to enforce. */
+  return (rc == -E_AGAIN) ? -E_AGAIN : 0;
 }
 
 static __attribute__((noinline))
@@ -996,6 +1022,10 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
 
     int is_vfork = ((flags & CLONE_VFORK_BIT) != 0ULL) ? 1 : 0;
     cslot->keeper_rfd = -1;
+    if (rt_cgroup_admit_clone(slot, (flags & CLONE_THREAD_BIT) != 0ULL) < 0) {
+      ayana_stacks_free(&ayana_g_stack_pool, cslot);
+      return -E_AGAIN;
+    }
     if (!is_vfork && g_init_keeper_sock_len > 0u) {
       int32_t rfd = ayana_rfd_pool_alloc(&g_rfd_pool);
       if (rfd < 0) {

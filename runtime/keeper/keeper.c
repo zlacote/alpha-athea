@@ -37,6 +37,8 @@
 #include "ayana/snapshot.h"
 #include "ayana/stacks.h"
 #include "keeper.h"
+#include "cgroup_srv.h"
+#include "hold.h"
 
 #ifndef __NR_pidfd_open
 #define __NR_pidfd_open 434
@@ -181,6 +183,7 @@ static long raw_ptrace(long req, pid_t pid, void *addr, void *data) {
 #define EP_KIND_VFD     4u
 #define EP_KIND_TDONE   5u
 #define EP_KIND_VEV     6u
+#define EP_KIND_HOLD    7u
 
 static inline uint64_t ep_tag(uint32_t kind, uint32_t val) {
   return ((uint64_t)kind << EP_KIND_SHIFT) | (uint64_t)(val & 0x0fffffffu);
@@ -200,6 +203,8 @@ enum trace_cmd_kind {
   TCMD_VPOKE       = 9,
   TCMD_VSETOPTS    = 10,
   TCMD_VSETSIGINFO = 11,
+  TCMD_HOLD        = 20, /* flags = HOLD_R_*, arg0 = start time */
+  TCMD_UNHOLD      = 21, /* flags = HOLD_R_* */
 };
 
 #define TCMD_VMODE_CONT       0u
@@ -226,6 +231,11 @@ struct trace_ack {
 struct trace_done_msg {
   uint32_t pid_real;
   uint32_t cleaned_locks;
+};
+
+struct hold_msg {
+  uint32_t pid_real;
+  uint32_t state;        /* HOLD_S_* */
 };
 
 struct vtrace_stop_msg {
@@ -318,6 +328,8 @@ struct keeper_vfd_slot {
   char     content[AYANA_KEEPER_VFD_BUF];
   uint32_t content_len;
   uint8_t  ctl_reply_ready;
+  struct cgs_file cg;      /* used for control files of /sys/fs/cgroup */
+  struct cg_buf   cg_text; /* their content can exceed the fixed buffer */
 };
 
 struct cleanup_waiter {
@@ -449,6 +461,7 @@ struct keeper_ctx {
   int      tack_pipe[2];
   int      tdone_pipe[2];
   int      vev_pipe[2];
+  int      hold_pipe[2];
   int      test_hooks;
   int      fail_vattach_once;
   struct trace_reg_io treg_io;
@@ -505,6 +518,8 @@ struct keeper_ctx {
   uint32_t snap_prev_cap;
   uint32_t recovered_paused_pids;
   uint32_t recovered_boundary_pids;
+  struct cgs *cg;
+  int         cg_recovered;
 };
 
 static uint64_t query_sock_cookie_host(int fd) {
@@ -657,6 +672,33 @@ static void tracer_emit(struct keeper_ctx *k, struct vtrace_stop_msg *msg, const
   ssize_t wr = write(k->vev_pipe[1], msg, sizeof(*msg));
   (void)wr;
 }
+
+/* View of the trace table for the hold module. */
+struct tracer_view {
+  struct keeper_ctx    *k;
+  struct traced_entry **table;
+  uint32_t             *cap;
+};
+
+static int tracer_hold_lookup(void *ud, uint32_t tid) {
+  const struct tracer_view *tv = (const struct tracer_view *)ud;
+  for (uint32_t i = 0u; i < *tv->cap; i++) {
+    const struct traced_entry *te = &(*tv->table)[i];
+    if (!te->active || te->pid_real != tid) continue;
+    return te->vstopped ? HOLD_L_STOPPED : HOLD_L_TRACED;
+  }
+  return HOLD_L_UNKNOWN;
+}
+
+static void tracer_hold_notify(void *ud, uint32_t pid, uint32_t state) {
+  const struct tracer_view *tv = (const struct tracer_view *)ud;
+  struct hold_msg hm = { pid, state };
+  ssize_t w = write(tv->k->hold_pipe[1], &hm, sizeof(hm));
+  (void)w;
+}
+
+/* The hold of the tracer thread: every resume goes through it. */
+static struct hold_set *tracer_hold;
 
 /* The tracer sees the process stop. */
 static void tracer_report(struct keeper_ctx *k, struct traced_entry *te, uint32_t sig,
@@ -892,8 +934,8 @@ static void tracer_keep_interrupt(const struct traced_entry *te) {
 /* Continue inside the runtime, watching for its return to the program. */
 static void tracer_run_inside(struct traced_entry *te, int sig) {
   tracer_keep_interrupt(te);
-  (void)raw_ptrace(te->stepping == 2 ? PTRACE_SINGLESTEP : PTRACE_SYSCALL,
-                   (pid_t)te->pid_real, NULL, (void *)(uintptr_t)sig);
+  (void)hold_resume(tracer_hold, te->stepping == 2 ? PTRACE_SINGLESTEP : PTRACE_SYSCALL,
+                    (pid_t)te->pid_real, (unsigned long)sig);
 }
 
 /* Continue the way the tracer asked for. */
@@ -912,8 +954,14 @@ static int tracer_resume(struct traced_entry *te, uint64_t sig) {
   if (req == PTRACE_CONT) te->in_rt_sigreturn = 0; /* its exit will not be seen */
   tracer_keep_interrupt(te);
   errno = 0;
-  if (raw_ptrace(req, (pid_t)te->pid_real, NULL, (void *)(uintptr_t)sig) == 0) return 0;
+  if (hold_resume(tracer_hold, req, (pid_t)te->pid_real, (unsigned long)sig) == 0) return 0;
   return (errno != 0) ? -errno : -EIO;
+}
+
+/* A stop that only the hold caused: go on the way the thread was going. */
+static void tracer_hold_over(struct traced_entry *te) {
+  if (te->loading || te->stepping || te->in_trapped_emul) tracer_run_inside(te, 0);
+  else (void)tracer_resume(te, 0ULL);
 }
 
 static void tracer_report_newborn(struct keeper_ctx *k, struct traced_entry *te) {
@@ -1164,7 +1212,7 @@ static void tracer_on_event(struct keeper_ctx *k, struct traced_entry **table, u
     if ((te->voptions & VP_O_TRACEEXIT) != 0u) {
       tracer_report(k, te, SIGTRAP, PTRACE_EVENT_EXIT, (uint64_t)emsg, NULL);
     } else {
-      (void)raw_ptrace(PTRACE_CONT, wp, NULL, NULL);
+      (void)hold_resume(tracer_hold, PTRACE_CONT, wp, 0UL);
     }
     return;
   }
@@ -1247,6 +1295,11 @@ static void *tracer_thread_main(void *arg) {
   uint32_t table_cap = AYANA_KEEPER_INIT_PROCS;
   struct traced_entry *table = (struct traced_entry *)calloc(table_cap, sizeof(*table));
   if (!table) return NULL;
+  struct tracer_view tview = { k, &table, &table_cap };
+  struct hold_env henv = { &tview, tracer_hold_lookup, tracer_hold_notify };
+  struct hold_set *hs = hold_new(&henv);
+  if (!hs) { free(table); return NULL; }
+  tracer_hold = hs;
 
   int cmd_fd = k->tcmd_pipe[0];
   int fl = fcntl(cmd_fd, F_GETFL, 0);
@@ -1288,15 +1341,22 @@ static void *tracer_thread_main(void *arg) {
       int32_t ack = -EINVAL;
       int need_ack = (cmd.seq != 0u) ? 1 : 0;
 
-      if (cmd.kind == TCMD_ATTACH) {
+      if (cmd.kind == TCMD_HOLD) {
+        ack = hold_add(hs, cmd.pid_real, cmd.arg0, cmd.flags);
+        if (ack < 0) tracer_hold_notify(&tview, cmd.pid_real, HOLD_S_NONE);
+      } else if (cmd.kind == TCMD_UNHOLD) {
+        hold_drop(hs, cmd.pid_real, cmd.flags);
+        if (cmd.arg0 != 0ULL) tracer_hold_notify(&tview, cmd.pid_real, HOLD_S_RELEASED);
+        ack = 0;
+      } else if (cmd.kind == TCMD_ATTACH) {
         if (cmd.pid_real > 0u) {
           if (slot < 0) {
             ack = -ENOMEM;
           } else if (!table[slot].active) {
             errno = 0;
-            long pr = raw_ptrace(PTRACE_SEIZE, (pid_t)cmd.pid_real, NULL,
-                                 (void *)(uintptr_t)(PTRACE_O_TRACEEXIT | PTRACE_O_TRACEFORK |
-                                                     PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE));
+            long pr = hold_seize(hs, (pid_t)cmd.pid_real,
+                                 PTRACE_O_TRACEEXIT | PTRACE_O_TRACEFORK |
+                                     PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE);
             if (pr == 0) {
               memset(&table[slot], 0, sizeof(table[slot]));
               table[slot].active = 1;
@@ -1317,7 +1377,7 @@ static void *tracer_thread_main(void *arg) {
         if (slot >= 0 && table[slot].active && table[slot].pid_real == cmd.pid_real) {
           table[slot].trace_reasons &= ~1u;
           if (!table[slot].vtraced) {
-            raw_ptrace(PTRACE_DETACH, (pid_t)cmd.pid_real, NULL, NULL);
+            (void)hold_detach(hs, (pid_t)cmd.pid_real, 0UL);
             table[slot].active = 0;
           }
         }
@@ -1329,7 +1389,7 @@ static void *tracer_thread_main(void *arg) {
         } else {
           if (!table[slot].active) {
             errno = 0;
-            long pr = raw_ptrace(PTRACE_SEIZE, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)popts);
+            long pr = hold_seize(hs, (pid_t)cmd.pid_real, (unsigned long)popts);
             if (pr != 0) {
               ack = (errno != 0) ? -errno : -EPERM;
             } else {
@@ -1339,7 +1399,7 @@ static void *tracer_thread_main(void *arg) {
               ack = 0;
             }
           } else {
-            (void)raw_ptrace(PTRACE_SETOPTIONS, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)popts);
+            (void)hold_setoptions(hs, (pid_t)cmd.pid_real, (unsigned long)popts);
             ack = 0;
           }
           if (ack == 0) {
@@ -1352,7 +1412,7 @@ static void *tracer_thread_main(void *arg) {
             table[slot].pending_interrupt = 0;
             if ((cmd.flags & 1u) != 0u) {
               table[slot].pending_interrupt = 1;
-              (void)raw_ptrace(PTRACE_INTERRUPT, (pid_t)cmd.pid_real, NULL, NULL);
+              (void)hold_interrupt(hs, (pid_t)cmd.pid_real);
             }
           }
         }
@@ -1365,20 +1425,17 @@ static void *tracer_thread_main(void *arg) {
           table[slot].vtraced = 0;
           table[slot].vstopped = 0;
           if (table[slot].trace_reasons == 0u) {
-            /* Only a stopped process can be let go. */
-            if (raw_ptrace(PTRACE_DETACH, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)sig) != 0) {
-              (void)raw_ptrace(PTRACE_INTERRUPT, (pid_t)cmd.pid_real, NULL, NULL);
-            }
+            (void)hold_detach(hs, (pid_t)cmd.pid_real, (unsigned long)sig);
             table[slot].active = 0;
           } else {
-            (void)raw_ptrace(PTRACE_CONT, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)sig);
+            (void)hold_resume(hs, PTRACE_CONT, (pid_t)cmd.pid_real, (unsigned long)sig);
           }
         }
       } else if (cmd.kind == TCMD_VSETOPTS && cmd.pid_real > 0u) {
         if (slot >= 0 && table[slot].active && table[slot].pid_real == cmd.pid_real) {
           table[slot].voptions = (uint32_t)cmd.arg0;
           uint64_t popts = tracer_kernel_options(cmd.arg0);
-          (void)raw_ptrace(PTRACE_SETOPTIONS, (pid_t)cmd.pid_real, NULL, (void *)(uintptr_t)popts);
+          (void)hold_setoptions(hs, (pid_t)cmd.pid_real, (unsigned long)popts);
           ack = 0;
         } else {
           ack = -ESRCH;
@@ -1391,8 +1448,8 @@ static void *tracer_thread_main(void *arg) {
           uint64_t sig = cmd.arg0;
           if (mode == TCMD_VMODE_INTERRUPT) {
             errno = 0;
-            long pr = raw_ptrace(PTRACE_INTERRUPT, (pid_t)cmd.pid_real, NULL, NULL);
-            if (pr == 0) {
+            long pr = hold_interrupt(hs, (pid_t)cmd.pid_real);
+            if (pr >= 0) {
               table[slot].pending_interrupt = 1;
               ack = 0;
             } else {
@@ -1406,7 +1463,7 @@ static void *tracer_thread_main(void *arg) {
             ack = 0;
           } else if (mode == TCMD_VMODE_LISTEN) {
             errno = 0;
-            long pr = raw_ptrace(PTRACE_LISTEN, (pid_t)cmd.pid_real, NULL, NULL);
+            long pr = hold_resume(hs, PTRACE_LISTEN, (pid_t)cmd.pid_real, 0UL);
             if (pr == 0 || errno == EIO) {
               table[slot].vmode = TCMD_VMODE_LISTEN;
               ack = 0;
@@ -1512,8 +1569,13 @@ static void *tracer_thread_main(void *arg) {
     int any_event = 0;
     for (;;) {
       int st = 0;
-      pid_t wp = waitpid(-1, &st, __WALL | WNOHANG);
-      if (wp <= 0) break;
+      pid_t wp = hold_replay(hs, &st);
+      if (wp <= 0) {
+        wp = waitpid(-1, &st, __WALL | WNOHANG);
+        if (wp <= 0) break;
+        any_event = 1;
+        if (hold_event(hs, wp, st)) continue;
+      }
       any_event = 1;
 
       int idx = -1;
@@ -1524,6 +1586,10 @@ static void *tracer_thread_main(void *arg) {
         idx = tracer_follow_child(&table, &table_cap, 0u, (uint32_t)wp);
       }
 
+      if (hold_own_stop(hs, wp, st) && idx >= 0 && table[idx].vtraced && table[idx].newborn_of == 0u) {
+        tracer_hold_over(&table[idx]);
+        continue;
+      }
       if (idx >= 0 && table[idx].vtraced) {
         tracer_on_wait(k, &table, &table_cap, idx, st);
         continue;
@@ -1541,16 +1607,16 @@ static void *tracer_thread_main(void *arg) {
           struct trace_done_msg dm = { (uint32_t)wp, cleaned };
           ssize_t wr = write(k->tdone_pipe[1], &dm, sizeof(dm));
           (void)wr;
-          raw_ptrace(PTRACE_CONT, wp, NULL, NULL);
+          (void)hold_resume(hs, PTRACE_CONT, wp, 0UL);
         } else {
           uint64_t pass = (ev == 0 && sig != SIGTRAP && sig != (SIGTRAP | 0x80)) ? (uint64_t)sig : 0ULL;
           if (idx < 0) {
             /* Its tracer left while it was running: let go at the first stop. */
-            raw_ptrace(PTRACE_DETACH, wp, NULL, (void *)(uintptr_t)pass);
+            (void)hold_detach(hs, wp, (unsigned long)pass);
           } else if (ev == PTRACE_EVENT_STOP && is_stop_signal(sig)) {
-            raw_ptrace(PTRACE_LISTEN, wp, NULL, NULL);
+            (void)hold_resume(hs, PTRACE_LISTEN, wp, 0UL);
           } else {
-            raw_ptrace(PTRACE_CONT, wp, NULL, (void *)(uintptr_t)pass);
+            (void)hold_resume(hs, PTRACE_CONT, wp, (unsigned long)pass);
           }
         }
       } else if (WIFEXITED(st) || WIFSIGNALED(st)) {
@@ -1567,10 +1633,15 @@ static void *tracer_thread_main(void *arg) {
       /* SIGCHLD is blocked everywhere else, so a stop after the last waitpid()
        * ends this wait at once. */
       struct pollfd pfd = { cmd_fd, POLLIN, 0 };
-      struct timespec ts = { 0, 200000000L };
+      int hold_ms = hold_tick(hs);
+      if (hold_ms < 0 || hold_ms > 200) hold_ms = 200;
+      struct timespec ts = { 0, hold_ms * 1000000L };
       (void)ppoll(&pfd, 1, &ts, &wait_mask);
     }
   }
+
+  hold_drain(hs);
+  hold_free(hs);
 
   for (uint32_t i = 0; i < table_cap; i++) {
     if (table[i].active) raw_ptrace(PTRACE_DETACH, (pid_t)table[i].pid_real, NULL, NULL);
@@ -3433,6 +3504,7 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
       k->procs[i].flags |= AYANA_SHPROC_F_CLEANED;
     }
     vptrace_on_proc_death(k, pid_real, dead_vpid);
+    cgs_proc_del(k->cg, pid_real);
     publish_procs_table(k);
     remove_ports_for_pid(k, pid_real);
     remove_unix_for_pid(k, pid_real);
@@ -3494,6 +3566,7 @@ static int reserve_proc_slot(struct keeper_ctx *k, int cfd, uint64_t *out_tok) {
 
 static void release_proc_reservation_tok(struct keeper_ctx *k, uint64_t tok) {
   if (!k || tok == 0ULL) return;
+  cgs_unreserve(k->cg, tok);
   for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].reserved && k->procs[i].reserve_tok == tok) {
       k->procs[i].reserved = 0;
@@ -3508,6 +3581,7 @@ static void release_proc_reservations_cfd(struct keeper_ctx *k, int cfd) {
   if (!k || cfd < 0) return;
   for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].reserved && k->procs[i].reserver_cfd == cfd) {
+      cgs_reserve_lost(k->cg, k->procs[i].reserve_tok);
       k->procs[i].reserved = 0;
       k->procs[i].reserver_cfd = -1;
       k->procs[i].reserve_tok = 0ULL;
@@ -3622,6 +3696,7 @@ static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, u
     ps->flags |= AYANA_SHPROC_F_ALIVE;
     ps->flags &= ~(AYANA_SHPROC_F_ZOMBIE | AYANA_SHPROC_F_CLEANED);
   }
+  cgs_proc_add(k->cg, pid_real, ps->pid_virt, ppid_virt, reserve_tok);
   publish_procs_table(k);
   return slot;
 }
@@ -5192,6 +5267,11 @@ static void kmsg_append_line(struct keeper_ctx *k, const char *raw, uint32_t raw
   k->kmsg_buf[k->kmsg_len] = '\0';
 }
 
+static int path_ends_with(const char *path, const char *tail) {
+  size_t pl = strlen(path), tl = strlen(tail);
+  return (pl >= tl && strcmp(path + pl - tl, tail) == 0) ? 1 : 0;
+}
+
 static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *vs) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -5259,7 +5339,12 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   } else if (strcmp(vs->path, "/proc/filesystems") == 0) {
     n = snprintf(vs->content, sizeof(vs->content),
                  "\text4\nnodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevpts\n"
-                 "nodev\tpipefs\nnodev\tsockfs\nnodev\tanon_inodefs\n");
+                 "nodev\tpipefs\nnodev\tsockfs\nnodev\tanon_inodefs\n%s",
+                 k->cg ? "nodev\tcgroup2\n" : "");
+  } else if (strcmp(vs->path, "/proc/cgroups") == 0) {
+    n = cgs_proc_cgroups(k->cg, vs->content, sizeof(vs->content));
+  } else if (path_ends_with(vs->path, "/cgroup")) {
+    n = cgs_proc_cgroup(k->cg, vs->owner_rpid, want_vpid, vs->content, sizeof(vs->content));
   } else if (strcmp(vs->path, "/proc/version") == 0) {
     struct utsname u;
     if (uname(&u) == 0) {
@@ -5287,12 +5372,19 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
                  "ayana-rootfs / ext4 rw,relatime 0 0\n"
                  "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
                  "sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n"
-                 "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+                 "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n%s",
+                 k->cg ? "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n" : "");
   } else if (strstr(vs->path, "/mountinfo") != NULL) {
     n = snprintf(vs->content, sizeof(vs->content),
                  "1 1 0:1 / / rw,relatime - ext4 ayana-rootfs rw\n"
                  "2 1 0:2 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n"
                  "3 1 0:3 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n");
+    char cg_root[CG_PATH_MAX];
+    if (n > 0 && cgs_root_from_ns(k->cg, vs->owner_rpid, cg_root, sizeof(cg_root)) >= 0) {
+      n += snprintf(vs->content + n, sizeof(vs->content) - (size_t)n,
+                    "4 3 0:4 %s /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate\n",
+                    cg_root);
+    }
   } else if (strstr(vs->path, "/status") != NULL) {
     char comm[32] = "ayana-proc";
     if (target_rpid > 0u) {
@@ -5314,6 +5406,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
     char stc = (vp_st && vp_st->state == VPTRACE_STATE_STOPPED)
                    ? 't'
                    : ((target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0');
+    if (!vp_st || vp_st->state != VPTRACE_STATE_STOPPED) stc = cgs_visible_state(k->cg, target_rpid, stc);
     const char *st_label = proc_state_label(stc);
     n = snprintf(vs->content, sizeof(vs->content),
                  "Name:\t%s\n"
@@ -5393,6 +5486,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
     char stc = (vp_st2 && vp_st2->state == VPTRACE_STATE_STOPPED)
                    ? 't'
                    : ((target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0');
+    if (!vp_st2 || vp_st2->state != VPTRACE_STATE_STOPPED) stc = cgs_visible_state(k->cg, target_rpid, stc);
     if (stc == '\0') stc = '?';
     n = snprintf(vs->content, sizeof(vs->content),
                  "%u (%s) %c %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
@@ -5416,7 +5510,178 @@ static void release_vfd_slot(struct keeper_ctx *k, uint32_t idx) {
     k->vfds[idx].owner_end_fd = -1;
   }
   k->vfds[idx].in_use = 0;
+  cg_buf_free(&k->vfds[idx].cg_text);
   publish_vfds_table(k);
+}
+
+/* New virtual descriptor for a client. *out_fd is the end to send to it. */
+static int new_vfd_slot(struct keeper_ctx *k, const struct ayana_keeper_req *req,
+                        const char *path, int *out_fd) {
+  int slot = -1;
+  for (uint32_t i = 0; i < k->vfds_cap; i++) {
+    if (!k->vfds[i].in_use) { slot = (int)i; break; }
+  }
+  if (slot < 0) {
+    uint32_t old_v = k->vfds_cap;
+    int gr = grow_vfds_table(k);
+    if (gr != 0) return (gr == -ENOMEM) ? -ENOMEM : -EMFILE;
+    slot = (int)old_v;
+  }
+  int sv[2] = { -1, -1 };
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -errno;
+  uint64_t ck = query_sock_cookie_host(sv[1]);
+  if (ck == 0ULL) { close(sv[0]); close(sv[1]); return -EIO; }
+  struct keeper_vfd_slot *vs = &k->vfds[slot];
+  memset(vs, 0, sizeof(*vs));
+  vs->in_use = 1;
+  vs->owner_end_fd = sv[0];
+  vs->cookie = ck;
+  vs->owner_vpid = req->pid_virt ? req->pid_virt : req->pid_real;
+  vs->owner_rpid = req->pid_real;
+  vs->open_flags = (uint32_t)req->arg0;
+  snprintf(vs->path, sizeof(vs->path), "%.127s", path);
+
+  struct epoll_event ev;
+  ev.events = EPOLLHUP | EPOLLRDHUP | EPOLLERR;
+  ev.data.u64 = ep_tag(EP_KIND_VFD, (uint32_t)slot);
+  epoll_ctl(k->ep_fd, EPOLL_CTL_ADD, sv[0], &ev);
+  *out_fd = sv[1];
+  return slot;
+}
+
+/* ---- cgroup v2: callbacks of cgroup_srv.c and client requests ----------- */
+
+static void cg_op_hold(void *ud, uint32_t rpid, uint64_t starttime, uint32_t reasons, int sync) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  if (sync) {
+    (void)keeper_tracer_rpc(k, TCMD_HOLD, rpid, reasons, starttime, 0ULL);
+    return;
+  }
+  struct trace_cmd cmd = { TCMD_HOLD, rpid, 0u, reasons, starttime, 0ULL };
+  ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
+  (void)w;
+}
+
+static void cg_op_unhold(void *ud, uint32_t rpid, uint32_t reasons, int confirm) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  struct trace_cmd cmd = { TCMD_UNHOLD, rpid, 0u, reasons, confirm ? 1ULL : 0ULL, 0ULL };
+  ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
+  (void)w;
+}
+
+static void cg_op_kill(void *ud, uint32_t rpid) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  if (rpid <= 1u || rpid == (uint32_t)getpid() || rpid == (uint32_t)getppid()) return;
+  for (uint32_t i = 0; i < k->procs_cap; i++) {
+    if (!k->procs[i].in_use || k->procs[i].pid_real != rpid) continue;
+    if (k->procs[i].pidfd >= 0) (void)syscall(__NR_pidfd_send_signal, k->procs[i].pidfd, SIGKILL, NULL, 0);
+    else (void)kill((pid_t)rpid, SIGKILL);
+    return;
+  }
+}
+
+static int cg_op_publish(void *ud, const struct cg_tree *t, uint32_t count) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  uint32_t cap = (hdr->table_count > AYANA_TBL_CGROUPS) ? hdr->tables[AYANA_TBL_CGROUPS].capacity : 0u;
+  uint32_t drf = 0u;
+  if (count > cap) {
+    uint32_t ncap = cap ? cap * 2u : 16u;
+    while (ncap < count) ncap *= 2u;
+    uint64_t off0 = 0ULL, off1 = 0ULL;
+    int rc = keeper_shstate_alloc_pair(k, (uint64_t)ncap * CG_CELL_SIZE, &off0, &off1);
+    if (rc < 0) return rc;
+    hdr = (struct ayana_shstate_header *)k->sh_rw;
+    if (cap == 0u) {
+      ayana_shstate_writer_config_table(hdr, AYANA_TBL_CGROUPS, CG_CELL_SIZE, ncap, off0, off1);
+    } else {
+      uint8_t *g = (uint8_t *)ayana_shstate_writer_begin_grow(k->sh_rw, k->sh_size, AYANA_TBL_CGROUPS,
+                                                              ncap, off0, off1, &drf);
+      if (!g) return -EIO;
+      cg_store(t, g);
+      ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_CGROUPS, drf, ncap, count, off0, off1);
+      return 0;
+    }
+  }
+  uint8_t *cells = (uint8_t *)ayana_shstate_writer_begin_draft(k->sh_rw, k->sh_size, AYANA_TBL_CGROUPS, &drf);
+  if (!cells) return -EIO;
+  cg_store(t, cells);
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_CGROUPS, drf, count);
+  return 0;
+}
+
+/* Bring the hierarchy up once processes can be stopped (tracer running). */
+static void keeper_start_cgroups(struct keeper_ctx *k) {
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)k->sh_rw;
+  const uint8_t *cells = NULL;
+  uint32_t count = 0u;
+  if (k->cg_recovered && hdr->table_count > AYANA_TBL_CGROUPS) {
+    const struct ayana_shstate_table_dir *d = &hdr->tables[AYANA_TBL_CGROUPS];
+    uint32_t act = d->active_idx & 1u;
+    uint64_t end = d->offset[act] + (uint64_t)d->count[act] * CG_CELL_SIZE;
+    if (d->cell_size == CG_CELL_SIZE && d->count[act] <= d->capacity && end <= k->sh_size) {
+      count = d->count[act];
+      cells = k->sh_rw + d->offset[act];
+    }
+  }
+  cgs_start(k->cg, cells, count);
+}
+
+static void handle_cgroup_msg(struct keeper_ctx *k, int cfd, const struct ayana_keeper_req *req,
+                              const char *path, struct ayana_keeper_rep *rep) {
+  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)k->sh_rw;
+  char text[CG_PATH_MAX];
+  int peer = -1, n = 0;
+  if (req->op == AYANA_KOP_CG_OPEN) {
+    struct cgs_file h;
+    rep->status = cgs_open(k->cg, path, (uint32_t)req->arg0, req->pid_real, (uint32_t)req->arg1,
+                           (req->arg1 >> 32) != 0ULL, &h);
+    if (rep->status == 0) {
+      snprintf(text, sizeof(text), "/sys/fs/cgroup:%s", h.f->name);
+      int slot = new_vfd_slot(k, req, text, &peer);
+      if (slot < 0) {
+        rep->status = slot;
+      } else {
+        k->vfds[slot].cg = h;
+        publish_vfds_table(k);
+        rep->val0 = k->vfds[slot].cookie;
+      }
+    }
+  } else if (req->op == AYANA_KOP_CG_DIR) {
+    rep->status = (req->arg0 == AYANA_CG_DIR_MAKE)
+                      ? cgs_mkdir(k->cg, path, (uint32_t)req->arg1, (uint32_t)req->arg2, (uint32_t)(req->arg2 >> 32))
+                      : cgs_rmdir(k->cg, path);
+  } else if (req->op == AYANA_KOP_CG_NS) {
+    if (req->arg0 == AYANA_CG_NS_UNSHARE) {
+      rep->status = cgs_unshare(k->cg, req->pid_real);
+    } else {
+      n = cgs_ns_path(k->cg, req->pid_real, text, sizeof(text));
+      if (n < 0) rep->status = n;
+    }
+  } else {
+    rep->status = cgs_clone_check(k->cg, req->pid_real, req->arg0 != 0ULL);
+  }
+  rep->shstate_seq = hdr->global_seq;
+  send_reply_io(cfd, rep, (n > 0) ? text : NULL, (n > 0) ? (uint32_t)n : 0u, peer);
+  if (peer >= 0) close(peer);
+}
+
+/* Content of a control file; produced by a read at offset 0 and kept for the
+ * reads that follow, like a seq file. */
+static void cg_vfd_read(struct keeper_ctx *k, int cfd, const struct ayana_keeper_req *req,
+                        struct keeper_vfd_slot *vs, struct ayana_keeper_rep *rep) {
+  int use_off = (req->flags & 1u) != 0u;
+  uint64_t off = use_off ? req->arg1 : vs->offset;
+  uint32_t n = 0u;
+  if (off == 0ULL || vs->cg_text.p == NULL) rep->status = cgs_read(k->cg, &vs->cg, &vs->cg_text);
+  if (rep->status == 0 && off < vs->cg_text.len) {
+    uint64_t left = vs->cg_text.len - off;
+    n = (uint32_t)((req->arg2 < left) ? req->arg2 : left);
+    if (n > AYANA_KEEPER_MAX_IO) n = AYANA_KEEPER_MAX_IO;
+  }
+  if (!use_off) vs->offset = off + n;
+  rep->val0 = n;
+  send_reply_io(cfd, rep, n ? vs->cg_text.p + off : NULL, n, -1);
 }
 
 static void handle_client_msg(struct keeper_ctx *k, int cfd) {
@@ -5466,6 +5731,9 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     case AYANA_KOP_PROC_RESERVE: {
       uint64_t tok = 0ULL;
       int rc_r = reserve_proc_slot(k, cfd, &tok);
+      if (rc_r == 0 && (rc_r = cgs_reserve(k->cg, req.pid_real, tok)) < 0) {
+        release_proc_reservation_tok(k, tok);
+      }
       if (rc_r < 0) rep.status = rc_r;
       else rep.val0 = tok;
       rep.shstate_seq = hdr->global_seq;
@@ -5670,55 +5938,19 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }
-      int slot = -1;
-      for (uint32_t i = 0; i < k->vfds_cap; i++) {
-        if (!k->vfds[i].in_use) { slot = (int)i; break; }
-      }
+      int peer = -1;
+      int slot = new_vfd_slot(k, &req, pay, &peer);
       if (slot < 0) {
-        uint32_t old_v = k->vfds_cap;
-        int gr = grow_vfds_table(k);
-        if (gr == 0) {
-          slot = (int)old_v;
-        } else {
-          rep.status = (gr == -ENOMEM) ? -ENOMEM : -EMFILE;
-          send_reply_io(cfd, &rep, NULL, 0u, -1);
-          break;
-        }
-      }
-      int sv[2] = { -1, -1 };
-      if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
-        rep.status = -errno;
+        rep.status = slot;
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }
-      uint64_t ck = query_sock_cookie_host(sv[1]);
-      if (ck == 0ULL) {
-        close(sv[0]); close(sv[1]);
-        rep.status = -EIO;
-        send_reply_io(cfd, &rep, NULL, 0u, -1);
-        break;
-      }
-      struct keeper_vfd_slot *vs = &k->vfds[slot];
-      memset(vs, 0, sizeof(*vs));
-      vs->in_use = 1;
-      vs->owner_end_fd = sv[0];
-      vs->cookie = ck;
-      vs->owner_vpid = req.pid_virt ? req.pid_virt : req.pid_real;
-      vs->owner_rpid = req.pid_real;
-      vs->open_flags = (uint32_t)req.arg0;
-      snprintf(vs->path, sizeof(vs->path), "%.127s", pay);
-      generate_vfd_content(k, vs);
-
-      struct epoll_event ev;
-      ev.events = EPOLLHUP | EPOLLRDHUP | EPOLLERR;
-      ev.data.u64 = ep_tag(EP_KIND_VFD, (uint32_t)slot);
-      epoll_ctl(k->ep_fd, EPOLL_CTL_ADD, sv[0], &ev);
-
+      generate_vfd_content(k, &k->vfds[slot]);
       publish_vfds_table(k);
-      rep.val0 = ck;
+      rep.val0 = k->vfds[slot].cookie;
       rep.shstate_seq = hdr->global_seq;
-      send_reply_io(cfd, &rep, NULL, 0u, sv[1]);
-      close(sv[1]);
+      send_reply_io(cfd, &rep, NULL, 0u, peer);
+      close(peer);
       break;
     }
 
@@ -5733,6 +5965,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }
+      if (vs->cg.used) { cg_vfd_read(k, cfd, &req, vs, &rep); break; }
       int use_off = (req.flags & 1u) != 0u;
       uint64_t off = use_off ? req.arg1 : vs->offset;
       if (off == 0u && !vs->ctl_reply_ready) generate_vfd_content(k, vs);
@@ -5758,7 +5991,10 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }
-      if (strcmp(vs->path, "/dev/kmsg") == 0) {
+      if (vs->cg.used) {
+        rep.status = cgs_write(k->cg, &vs->cg, req.pid_real, pay, pay_len);
+        rep.val0 = pay_len;
+      } else if (strcmp(vs->path, "/dev/kmsg") == 0) {
         if (req.arg2 > AYANA_KMSG_MAX_WRITE || pay_len > AYANA_KMSG_MAX_WRITE) {
           rep.status = -EMSGSIZE;
           send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -5914,7 +6150,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       int64_t next = -1;
       if (whence == SEEK_SET) next = off;
       else if (whence == SEEK_CUR) next = (int64_t)vs->offset + off;
-      else if (whence == SEEK_END) next = (int64_t)vs->content_len + off;
+      else if (whence == SEEK_END) next = (int64_t)(vs->cg.used ? 0u : vs->content_len) + off;
       if (next < 0) rep.status = -EINVAL;
       else { vs->offset = (uint64_t)next; rep.val0 = (uint64_t)next; }
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -5928,6 +6164,11 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         if (k->vfds[i].in_use && k->vfds[i].cookie == ck) { vs = &k->vfds[i]; break; }
       }
       if (!vs) { rep.status = -EBADF; send_reply_io(cfd, &rep, NULL, 0u, -1); break; }
+      if (vs->cg.used) {
+        rep.val1 = 0100000u | vs->cg.f->mode;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
       if (!vs->ctl_reply_ready) generate_vfd_content(k, vs);
       rep.val0 = vs->content_len;
       rep.val1 = 0100444u;
@@ -6039,6 +6280,13 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       break;
     }
 
+    case AYANA_KOP_CG_OPEN:
+    case AYANA_KOP_CG_DIR:
+    case AYANA_KOP_CG_NS:
+    case AYANA_KOP_CG_CLONE:
+      handle_cgroup_msg(k, cfd, &req, pay, &rep);
+      break;
+
     default:
       rep.status = -ENOSYS;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -6131,6 +6379,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
     }
     publish_unix_table(k);
     publish_ns_table(k);
+    k->cg_recovered = 1;
   } else {
     ayana_shstate_writer_init(hdr, cfg->container_id ? cfg->container_id : 1ULL, k->sh_size);
     __atomic_store_n(&hdr->magic, 0u, __ATOMIC_RELAXED);
@@ -6212,6 +6461,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.tcmd_pipe[0] = k.tcmd_pipe[1] = k.tack_pipe[0] = k.tack_pipe[1] = -1;
   k.tdone_pipe[0] = k.tdone_pipe[1] = -1;
   k.vev_pipe[0] = k.vev_pipe[1] = -1;
+  k.hold_pipe[0] = k.hold_pipe[1] = -1;
   k.test_hooks = cfg->test_hooks;
   k.container_id = cfg->container_id ? cfg->container_id : 1ULL;
   if (cfg->root_path && cfg->root_path[0] != '\0') {
@@ -6269,6 +6519,8 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.ep_fd = epoll_create1(EPOLL_CLOEXEC);
   if (k.ep_fd < 0) { rc = -errno; goto out; }
 
+  struct cgs_ops cg_ops = { &k, cg_op_hold, cg_op_unhold, cg_op_kill, cg_op_publish };
+  k.cg = cgs_new(k.root_real, &cg_ops);
   rc = init_or_recover_shstate(&k, cfg);
   if (rc < 0) goto out;
 
@@ -6279,7 +6531,8 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
 
   if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tack_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
       pipe2(k.tdone_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
-      pipe2(k.vev_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+      pipe2(k.vev_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
+      pipe2(k.hold_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
     rc = -errno;
     goto out;
   }
@@ -6307,6 +6560,12 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   ev.events = EPOLLIN;
   ev.data.u64 = ep_tag(EP_KIND_VEV, (uint32_t)k.vev_pipe[0]);
   epoll_ctl(k.ep_fd, EPOLL_CTL_ADD, k.vev_pipe[0], &ev);
+  ev.events = EPOLLIN;
+  ev.data.u64 = ep_tag(EP_KIND_HOLD, (uint32_t)k.hold_pipe[0]);
+  /* Reports are never waited for: leave room for every process at once. */
+  (void)fcntl(k.hold_pipe[1], F_SETPIPE_SZ, 1 << 20);
+  epoll_ctl(k.ep_fd, EPOLL_CTL_ADD, k.hold_pipe[0], &ev);
+  keeper_start_cgroups(&k);
 
   if (hl_store_has_entries(&k)) {
     if (pthread_create(&k.recount_th, NULL, hl_recount_thread_main, &k) == 0) {
@@ -6316,7 +6575,9 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
 
   struct epoll_event events[32];
   while (!g_stop) {
-    int n = epoll_wait(k.ep_fd, events, 32, k.vparked_any ? 5 : 200);
+    int cg_ms = cgs_tick(k.cg);
+    int ep_ms = k.vparked_any ? 5 : 200;
+    int n = epoll_wait(k.ep_fd, events, 32, (cg_ms >= 0 && cg_ms < ep_ms) ? cg_ms : ep_ms);
     if (n < 0) {
       if (errno == EINTR) continue;
       break;
@@ -6348,6 +6609,11 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
         }
       } else if (kind == EP_KIND_VEV) {
         keeper_drain_vtrace_events(&k);
+      } else if (kind == EP_KIND_HOLD) {
+        struct hold_msg hm;
+        while (read(k.hold_pipe[0], &hm, sizeof(hm)) == (ssize_t)sizeof(hm)) {
+          cgs_hold_state(k.cg, hm.pid_real, hm.state);
+        }
       }
     }
     vptrace_retry_parked(&k);
@@ -6372,6 +6638,7 @@ out:
   }
   for (uint32_t i = 0; i < k.vfds_cap; i++) {
     if (k.vfds && k.vfds[i].in_use && k.vfds[i].owner_end_fd >= 0) close(k.vfds[i].owner_end_fd);
+    if (k.vfds && k.vfds[i].in_use) cg_buf_free(&k.vfds[i].cg_text);
   }
   free(k.procs);
   free(k.vfds);
@@ -6381,6 +6648,7 @@ out:
   free(k.vwaiters);
   free(k.vptrace);
   free(k.snap_prev_hashes);
+  cgs_free(k.cg);
   if (k.tcmd_pipe[0] >= 0) close(k.tcmd_pipe[0]);
   if (k.tcmd_pipe[1] >= 0) close(k.tcmd_pipe[1]);
   if (k.tack_pipe[0] >= 0) close(k.tack_pipe[0]);
@@ -6389,6 +6657,8 @@ out:
   if (k.tdone_pipe[1] >= 0) close(k.tdone_pipe[1]);
   if (k.vev_pipe[0] >= 0) close(k.vev_pipe[0]);
   if (k.vev_pipe[1] >= 0) close(k.vev_pipe[1]);
+  if (k.hold_pipe[0] >= 0) close(k.hold_pipe[0]);
+  if (k.hold_pipe[1] >= 0) close(k.hold_pipe[1]);
   if (k.listen_fd >= 0) close(k.listen_fd);
   if (k.ep_fd >= 0) close(k.ep_fd);
   if (k.sh_rw) munmap(k.sh_rw, (size_t)(k.sh_reserved ? k.sh_reserved : k.sh_size));

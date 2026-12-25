@@ -27,7 +27,11 @@ enum ayana_shstate_table_id {
   AYANA_TBL_VFDS       = 3,
   AYANA_TBL_PORTS      = 4,
   AYANA_TBL_UNIX       = 5,
+  AYANA_TBL_CGROUPS    = 6, /* created on first use, see keeper/cgroup.h */
 };
+
+/* Flags word in the first cell of AYANA_TBL_CGROUPS (byte offset 4). */
+#define AYANA_SHCG_F_PIDS_LIMIT (1u << 0)
 
 #define AYANA_SHPROC_F_ALIVE      (1u << 0)
 #define AYANA_SHPROC_F_ZOMBIE     (1u << 1)
@@ -189,6 +193,9 @@ int  ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
                                      uint32_t pid_real,
                                      struct ayana_sh_proc *out_proc);
 
+
+/* Flags of the cgroup table, 0 while no cgroup was ever created. */
+uint32_t ayana_shstate_cgroup_flags(const struct ayana_shstate_view *v);
 
 int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v);
 int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port);
