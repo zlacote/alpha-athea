@@ -23,7 +23,6 @@ internal data class ContainerLaunchSpec(
     val keeperSock: String,
     val censusCsv: String,
     val hostname: String,
-    /** Offer the last container snapshot to this session instead of a fresh shell. */
 )
 
 /**
@@ -129,8 +128,13 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
 
     /** The chat's shell has started as [pid]. */
     fun tabStarted(tab: Long, pid: Int) {
-        synchronized(orders) { tabs[tab] = pid }
+        synchronized(tabs) { tabs[tab] = pid }
         order("tab $pid $tab")
+    }
+
+    /** That process has ended. Its chat may have a new shell already, which stays. */
+    fun tabEnded(tab: Long, pid: Int) {
+        synchronized(tabs) { tabs.remove(tab, pid) }
     }
 
     override fun save(ifUsed: Boolean): SessionSnapshots.Result {
@@ -144,24 +148,49 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
         }
     }
 
-    /** Tells the keeper to do something and waits for its answer; null without a keeper. */
+    /** The keeper [answersDue] belongs to: how many of its answers nobody waited for to the end. */
+    private var answering: java.lang.Process? = null
+    private var answersDue = 0
+
+    /**
+     * Tells the keeper to do something and waits for its answer; null without a keeper, and when it
+     * does not answer in time. Such an answer may still come, and is passed over by the next order.
+     */
     private fun order(line: String): String? = synchronized(orders) {
         val keeper = keeperProcess ?: return null
+        if (keeper !== answering) {
+            answering = keeper
+            answersDue = 0
+            partOfLine.setLength(0)
+        }
         runCatching {
             keeper.outputStream.write("$line\n".toByteArray())
             keeper.outputStream.flush()
-            // Nothing is read ahead that belongs to a later answer: each order waits for its own.
-            keeper.inputStream.readLine()
-        }.getOrNull()
+            answersDue++
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(ANSWER_SECONDS)
+            var answer: String? = null
+            while (answersDue > 0) {
+                answer = keeper.readLine(until) ?: return@runCatching null
+                answersDue--
+            }
+            answer
+        }.onFailure { AyanaLog.error("runtime", "the keeper cannot be told: $line", it) }.getOrNull()
     }
 
-    private fun InputStream.readLine(): String? {
-        val line = StringBuilder()
+    private val partOfLine = StringBuilder()
+
+    /** The next line the process prints; null when it ends or [until] comes first. */
+    private fun java.lang.Process.readLine(until: Long): String? {
+        val from: InputStream = inputStream
         while (true) {
-            val c = read()
-            if (c < 0) return null
-            if (c == '\n'.code) return line.toString()
-            line.append(c.toChar())
+            if (from.available() == 0) {
+                if (!isAlive || System.nanoTime() > until) return null
+                Thread.sleep(ANSWER_LOOK_MS)
+                continue
+            }
+            val c = from.read()
+            if (c == '\n'.code) return partOfLine.toString().also { partOfLine.setLength(0) }
+            partOfLine.append(c.toChar())
         }
     }
 
@@ -288,7 +317,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
             }
             if (isKeeperStateReady()) {
                 // A keeper started anew knows nobody.
-                for ((tab, pid) in synchronized(orders) { tabs.toMap() }) order("tab $pid $tab")
+                for ((tab, pid) in synchronized(tabs) { tabs.toMap() }) order("tab $pid $tab") ?: break
                 AyanaLog.log("runtime", "keeper ready on $keeperSock (dns ${dns.bindIp}:53 -> udp=${dns.udpPort}/tcp=${dns.tcpPort})")
                 return
             }
@@ -331,6 +360,9 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
 
     private companion object {
         const val DEFAULT_HOSTNAME = "ayana"
+        /** Saving programs with much memory takes a while; longer than this, something is wrong. */
+        const val ANSWER_SECONDS = 60L
+        const val ANSWER_LOOK_MS = 4L
         const val MIN_STATE_BYTES = 98304L
         const val SHSTATE_MAGIC = 0x41595353 // "AYSS"
     }

@@ -15,7 +15,7 @@
 #include "ayana/ns_user.h"
 
 #define AYANA_TOKEN_MAGIC      0x4159544bu /* "AYTK" */
-#define AYANA_TOKEN_VERSION    2u
+#define AYANA_TOKEN_VERSION    3u
 
 #define AYANA_TOKEN_PATH_MAX   512u
 #define AYANA_TOKEN_SOCK_MAX   108u
@@ -107,6 +107,7 @@ struct ayana_state_token {
   struct ayana_token_vfd vfds[AYANA_TOKEN_MAX_VFDS];
   uint64_t cold_word;  /* header cold_word: exec does not end the duty to record */
   uint64_t cold_block; /* AYANA_COLD_BLK_OVER_EXEC part of the header's word */
+  char comm[16];       /* the short name the program starts with, as the kernel gives it */
 };
 
 struct ayana_token_syscalls {

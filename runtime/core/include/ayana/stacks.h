@@ -14,7 +14,7 @@
 /* Slot fields that start_aarch64.S reads and writes; checked against the
  * structure below, so the assembly cannot drift from the C layout. */
 #define AYANA_SLOT_TID_REAL_OFF      8916
-#define AYANA_SLOT_SAVED_RET_PC_OFF  9128
+#define AYANA_SLOT_SAVED_RET_PC_OFF  9136
 
 #ifndef __ASSEMBLER__
 
@@ -69,8 +69,8 @@ _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayan
 _Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
-_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9144u, "slot keeper_rfd offset");
-_Static_assert(sizeof(struct ayana_thread_slot) == 9152u + sizeof(struct ayana_vfork_ident), "slot exact size");
+_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9152u, "slot keeper_rfd offset");
+_Static_assert(sizeof(struct ayana_thread_slot) == 9160u + sizeof(struct ayana_vfork_ident), "slot exact size");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x3000u, "slot leaves room for the capture record (cold.h)");
 #endif
 

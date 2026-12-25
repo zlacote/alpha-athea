@@ -446,18 +446,19 @@ int main(void) {
   for (size_t oi = 0; oi < sizeof(obs_paths) / sizeof(obs_paths[0]); oi++) {
     if (!ayana_vfd_is_generated_path(obs_paths[oi])) { obs_ok = 0; break; }
     long fd_o = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, obs_paths[oi], O_RDONLY, host_gate, &vnrs);
-    if (fd_o < 0) { obs_ok = 0; break; }
+    if (fd_o < 0) { fprintf(stderr, "  %s: open %ld\n", obs_paths[oi], fd_o); obs_ok = 0; break; }
     struct ayana_sh_vfd sv;
     int lu = ayana_vfd_lookup(&view, (int)fd_o, &sv, host_gate, __NR_getsockopt, __NR_fstat);
     char obuf[1024];
     memset(obuf, 0, sizeof(obuf));
     long rn = lu ? ayana_vfd_read(&kc, sv.cookie, obuf, sizeof(obuf) - 1u, 0, 0, host_gate, &vnrs) : -1;
     close((int)fd_o);
-    if (!lu || rn <= 0) { obs_ok = 0; break; }
+    if (!lu || rn <= 0) { fprintf(stderr, "  %s: found %d, read %ld\n", obs_paths[oi], lu, rn); obs_ok = 0; break; }
     if (strcmp(obs_paths[oi], "/proc/self/limits") == 0 && strstr(obuf, "Max open files") == NULL) obs_ok = 0;
     if (strcmp(obs_paths[oi], "/proc/self/maps") == 0 && strstr(obuf, "7f00000000") != NULL) obs_ok = 0;
     if (strcmp(obs_paths[oi], "/proc/filesystems") == 0 && strstr(obuf, "ext4") == NULL) obs_ok = 0;
     if (strcmp(obs_paths[oi], "/sys/devices/system/cpu/online") == 0 && obuf[0] != '0') obs_ok = 0;
+    if (!obs_ok) { fprintf(stderr, "  %s: read %ld: %s\n", obs_paths[oi], rn, obuf); break; }
   }
   check("observation: keeper serves /proc/{limits,stat,mountinfo,maps,filesystems,version,pid_max} & /sys/cpu/online",
         obs_ok);

@@ -345,4 +345,24 @@ class AndroidHostBridgeTest {
             bridge.stop()
         }
     }
+
+    @Test
+    fun `the list holds well-known commands though a directory cannot be read`() {
+        val dir = java.nio.file.Files.createTempDirectory("bin").toFile()
+        for (name in listOf("getprop", "am", "own-tool")) java.io.File(dir, name).writeText("")
+        val bridge = AndroidHostBridge(platformInfoProvider = { emptyList() }, searchDirs = listOf(dir.path))
+        val ep = bridge.start()
+        try {
+            assertEquals("am\ngetprop\ninfo\nown-tool\n", invokeBridge(ep, ep.token, "--list").stdout)
+            // Execute and enter, but no list: as Android has it. The one who may read all is not held by it.
+            dir.setReadable(false)
+            if (dir.list() == null) {
+                assertEquals("am\ngetprop\ninfo\n", invokeBridge(ep, ep.token, "--list").stdout)
+            }
+        } finally {
+            bridge.stop()
+            dir.setReadable(true)
+            dir.deleteRecursively()
+        }
+    }
 }

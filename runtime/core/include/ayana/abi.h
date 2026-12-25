@@ -147,6 +147,12 @@ struct ayana_proc_public {
   uint32_t no_new_privs;
   uint32_t seccomp_mode;
   uint32_t seccomp_filters;
+  uint64_t arg_start; /* the program's arguments, one after the other, each with its zero */
+  uint64_t arg_end;
+  uint64_t exe; /* where the path of its program is, ended by a zero */
+  uint64_t cap_inh, cap_prm, cap_eff, cap_bnd, cap_amb;
+  uint32_t ngroups;
+  uint32_t groups[32];
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

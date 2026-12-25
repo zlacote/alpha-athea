@@ -287,8 +287,8 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   long m_ext4  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"/dev/sda1", (long)(uintptr_t)"/mnt_tmp", (long)(uintptr_t)"ext4", 0, 0, 0}, 0);
   long m_tmpfs = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"tmpfs", (long)(uintptr_t)"/mnt_tmp", (long)(uintptr_t)"tmpfs", 0, 0, 0}, 0);
   long m_proc  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"proc", (long)(uintptr_t)"/mnt_proc", (long)(uintptr_t)"proc", 0, 0, 0}, 0);
-  check("d4: mount(2) validates fstype (tmpfs/proc ok, unknown->-ENODEV, NULL->-EFAULT, empty/none->-EINVAL)",
-        m_null == -EFAULT && m_empty == -EINVAL && m_none == -EINVAL &&
+  check("d4: mount(2) validates fstype (tmpfs/proc ok, unknown->-ENODEV, NULL, empty and none->-EINVAL)",
+        m_null == -EINVAL && m_empty == -EINVAL && m_none == -EINVAL &&
         m_bogus == -ENODEV && m_ext4 == -ENODEV && m_tmpfs == 0 && m_proc == 0);
 
   long m_rem_bad = ayana_engine_syscall(&t, 40, (long[6]){0, (long)(uintptr_t)"/not_a_mount", 0, 0x21L, 0, 0}, 0);

@@ -234,9 +234,9 @@ static void test_pid_ns_and_kill_scoping(void) {
         g_kill_count == 1 && g_kill_targets[0] == 5020L);
 
   g_kill_count = 0;
-  check("pid: kill(-5010) signals pgid 5010 in ns 1 only (5010, 5020)",
+  check("pid: kill(-5010) signals pgid 5010 in ns 1 only, the caller last",
         ayana_pid_kill(&tk, &ps, &view, -5010, 15, 0u, 0u, 1, 129) == 0 &&
-        g_kill_count == 2 && g_kill_targets[0] == 5010L && g_kill_targets[1] == 5020L);
+        g_kill_count == 2 && g_kill_targets[0] == 5020L && g_kill_targets[1] == 5010L);
 
   check("pid: kill(5030 in other ns) -> ESRCH",
         ayana_pid_kill(&tk, &ps, &view, 5030, 15, 0u, 0u, 1, 129) == -ESRCH);

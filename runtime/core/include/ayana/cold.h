@@ -190,6 +190,8 @@ struct ayana_cold_proc {
   int64_t  time_real_off_ns;
   uint64_t rlim_cur[AYANA_COLD_NLIMITS];
   uint64_t rlim_max[AYANA_COLD_NLIMITS];
+  uint64_t arg_start; /* where its arguments are in its memory */
+  uint64_t arg_end;
   char     comm[16];
   char     nodename[68];
   char     domainname[68];
@@ -338,7 +340,7 @@ struct ayana_cold_end {
 _Static_assert(sizeof(struct ayana_cold_trailer) == 40, "cold trailer size");
 _Static_assert(sizeof(struct ayana_cold_rec) == 16, "cold record header size");
 _Static_assert(sizeof(struct ayana_cold_container) == 80, "cold container size");
-_Static_assert(sizeof(struct ayana_cold_proc) == 592, "cold proc size");
+_Static_assert(sizeof(struct ayana_cold_proc) == 608, "cold proc size");
 _Static_assert(sizeof(struct ayana_cold_cred) == 208, "cold cred size");
 _Static_assert(sizeof(struct ayana_cold_sig) == 2048, "cold sig size");
 _Static_assert(sizeof(struct ayana_cold_thread) == 64, "cold thread size");

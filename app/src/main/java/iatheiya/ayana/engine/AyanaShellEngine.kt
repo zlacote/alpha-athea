@@ -288,6 +288,7 @@ internal class AyanaShellEngine(
             code = PtyBridge.waitPid(pid)
         } catch (_: Exception) {
         }
+        runtime.tabEnded(tab, pid)
         reportExit(code)
     }
 

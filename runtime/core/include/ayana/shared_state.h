@@ -185,6 +185,15 @@ int  ayana_shstate_read_cell(const struct ayana_shstate_view *v,
                              void *out_buf,
                              uint32_t expected_cell_size);
 
+/* The living process of `ns_pid` with the smallest number above `after_vpid`, in the group `pgid_virt`
+ * unless that is 0. Going from one to the next visits each of them once, whatever changes meanwhile. */
+int  ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t ns_pid,
+                             uint32_t pgid_virt, uint32_t after_vpid,
+                             struct ayana_sh_proc *out_proc);
+
+int  ayana_shstate_find_vfd(const struct ayana_shstate_view *v, uint64_t cookie,
+                            struct ayana_sh_vfd *out);
+
 int  ayana_shstate_find_proc_by_vpid(const struct ayana_shstate_view *v,
                                      uint32_t pid_virt,
                                      struct ayana_sh_proc *out_proc);

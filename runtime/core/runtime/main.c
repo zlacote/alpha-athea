@@ -1767,6 +1767,13 @@ static uint32_t rt_snapshots_enabled(int32_t root_fd) {
   return 0u;
 }
 
+/* The kernel names the process after the runtime; ps and killall look for the program. */
+static void rt_set_comm(const char *path) {
+  const char *name = path;
+  for (const char *c = path; *c; c++) if (*c == '/') name = c + 1;
+  if (*name) ayana_gate(NR_PRCTL, 15 /* PR_SET_NAME */, (long)(uintptr_t)name, 0, 0, 0, 0);
+}
+
 /* Return addresses signed with this exec's random keys would kill the process
  * after a restore, so in a container with snapshots the keys are switched off
  * before the program starts and the CPU shows none (section 9). Returns 1 only
@@ -2189,6 +2196,11 @@ void ayana_rt_main(uint64_t *orig_sp) {
 
   ayana_memset(hdr, 0, sizeof(*hdr));
   ayana_memset(pub, 0, sizeof(*pub));
+  if (argi < argc) {
+    pub->arg_start = (uint64_t)(uintptr_t)argv[argi];
+    pub->arg_end = (uint64_t)(uintptr_t)argv[argc - 1] + ayana_strlen(argv[argc - 1]) + 1u;
+  }
+  rt_set_comm(from_token ? g_init_tok.comm : argv[argi]);
   hdr->magic = AYANA_HEADER_MAGIC;
   hdr->version = AYANA_HEADER_VERSION;
   hdr->own_dispatch_table = (uint64_t)(uintptr_t)own_tbl;

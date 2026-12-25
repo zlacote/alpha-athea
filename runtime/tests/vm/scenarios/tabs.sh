@@ -10,7 +10,7 @@ kill_all() {
 }
 term() { # <script> <output> <rt options ...> -- <program ...>
   s=$1; o=$2; shift 2
-  (cd $R/root && exec /ov/files/ptyrun $s /ov/rt --root $R --pid1 --hostname box --state $W/state --keeper @ak "$@") > $o 2>&1 8>&-
+  (cd $R/root && exec /ov/files/ptyrun $s /ov/files/asapp /ov/rt --root $R --census "$(cat $W/census)" --pid1 --hostname box --state $W/state --keeper @ak "$@") > $o 2>&1 8>&-
 }
 shells() { # real numbers of the first processes of all terminals
   for d in /proc/[0-9]*; do

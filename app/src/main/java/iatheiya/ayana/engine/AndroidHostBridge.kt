@@ -363,8 +363,16 @@ internal class AndroidHostBridge(
         }
     }
 
+    /**
+     * Android does not let an app read the list of its command directory, only ask whether one file is
+     * there. So the names are those the directories do show, those the toolbox says it has, and the
+     * well-known ones, as far as they exist.
+     */
     private fun collectCommandList(): List<String> {
         val found = sortedSetOf("info")
+        for (name in KNOWN_COMMANDS + toyboxCommands()) {
+            if (searchDirs.any { File(it, name).run { exists() && !isDirectory } }) found.add(name)
+        }
         for (dirPath in searchDirs) {
             val dir = File(dirPath)
             val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
@@ -376,6 +384,13 @@ internal class AndroidHostBridge(
         }
         return found.toList()
     }
+
+    private fun toyboxCommands(): List<String> = runCatching {
+        val toybox = searchDirs.map { File(it, "toybox") }.first { it.exists() }
+        val proc = ProcessBuilder(toybox.path).redirectErrorStream(true).start()
+        proc.outputStream.close()
+        proc.inputStream.bufferedReader().use { it.readText() }.split(Regex("\\s+")).filter { it.isNotEmpty() && '/' !in it }
+    }.getOrDefault(emptyList())
 
     private data class ResolveResult(
         val path: String? = null,
@@ -425,6 +440,15 @@ internal class AndroidHostBridge(
         private const val MAX_ARG_B64_BYTES = 65536
         private const val MAX_ARGS = 256
         private const val STREAM_CHUNK_BYTES = 32768
+
+        private val KNOWN_COMMANDS = (
+            "am app_process appops awk bc bmgr bugreport bzip2 cmd content curl dalvikvm device_config dex2oat " +
+                "dpm dumpsys gzip idmap2 ime input iotop ip iptables keystore_cli_v2 ld.mc linker linker64 locksettings " +
+                "log logcat logwrapper lshal media monkey nc ndc newfs_msdos perfetto ping ping6 pm reboot requestsync " +
+                "run-as schedtest screencap screenrecord sdcard secilc sensorservice service servicemanager settings sh " +
+                "simpleperf sm ss svc tc telecom toolbox toybox tracepath traceroute6 traceroute uiautomator uinput " +
+                "vdc viewcompiler wm atrace getevent getprop setprop start stop"
+            ).split(" ")
 
         val DEFAULT_SEARCH_DIRS = listOf(
             "/system/bin",

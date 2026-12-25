@@ -238,6 +238,26 @@ static void read_status(uint32_t pid, struct status_info *si) {
   }
 }
 
+/* The limits of a process, from its table in /proc: a line each, in the order of their numbers,
+ * after a line of headings. Android lets an app read them there, but refuses prlimit() on any
+ * process other than the caller. */
+static int read_limits(uint32_t pid, struct ayana_cold_proc *r) {
+  char path[64], b[4096];
+  snprintf(path, sizeof(path), "/proc/%u/limits", pid);
+  if (slurp(path, b, sizeof(b)) <= 0) return -EIO;
+  uint32_t n = 0u;
+  char *save = NULL;
+  (void)strtok_r(b, "\n", &save);
+  for (char *l = strtok_r(NULL, "\n", &save); l && n < AYANA_COLD_NLIMITS; l = strtok_r(NULL, "\n", &save), n++) {
+    /* The name, which has spaces in it, fills the first 25 columns. */
+    char cur[32], max[32];
+    if (strlen(l) < 26u || sscanf(l + 26, "%31s %31s", cur, max) != 2) return -EIO;
+    r->rlim_cur[n] = (strcmp(cur, "unlimited") == 0) ? ~0ULL : strtoull(cur, NULL, 10);
+    r->rlim_max[n] = (strcmp(max, "unlimited") == 0) ? ~0ULL : strtoull(max, NULL, 10);
+  }
+  return (n == AYANA_COLD_NLIMITS) ? 0 : -EIO;
+}
+
 /* Wait until a held process stands still. */
 static int wait_still(struct keeper_cold *cs, struct cproc *p) {
   for (int i = 0; i < 100; i++) {
@@ -1294,6 +1314,8 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
   if (p->hdr.prog_seccomp_entry != 0ULL) {
     struct ayana_proc_public pub;
     if (rd(pid, AYANA_PUBLIC_STATE_ADDR_64, &pub, sizeof(pub)) != 0) return AYANA_COLD_X_RUNTIME;
+    r->arg_start = pub.arg_start;
+    r->arg_end = pub.arg_end;
     if (pub.seccomp_mode != 0u || pub.seccomp_filters != 0u) return AYANA_COLD_X_SECCOMP;
   }
   if (!s->keys_off || p->regs.keys_on) return AYANA_COLD_X_PAC;
@@ -1344,12 +1366,7 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
   read_status(pid, &si);
   if (!si.ok || si.umask > 0777u) return AYANA_COLD_X_FS;
   r->umask = si.umask;
-  for (int i = 0; i < (int)AYANA_COLD_NLIMITS; i++) {
-    struct rlimit rl;
-    if (prlimit((pid_t)pid, i, NULL, &rl) != 0) return AYANA_COLD_X_FS;
-    r->rlim_cur[i] = (rl.rlim_cur == RLIM_INFINITY) ? ~0ULL : (uint64_t)rl.rlim_cur;
-    r->rlim_max[i] = (rl.rlim_max == RLIM_INFINITY) ? ~0ULL : (uint64_t)rl.rlim_max;
-  }
+  if (read_limits(pid, r) != 0) return AYANA_COLD_X_FS;
   return save_thread(p, pt, &e->slot, b);
 }
 

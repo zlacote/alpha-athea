@@ -216,6 +216,7 @@ struct cg_buf {
 };
 
 void cg_buf_free(struct cg_buf *b);
+void cg_add(struct cg_buf *b, const void *p, size_t n); /* bytes as they are */
 void cg_printf(struct cg_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 int  cg_tree_init(struct cg_tree *t);

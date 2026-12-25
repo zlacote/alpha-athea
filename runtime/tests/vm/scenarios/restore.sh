@@ -12,7 +12,7 @@ kill_all() {
 ctl() { inside /bin/bash -c "exec 9<>/proc/ayana/ctl; echo '$1' >&9; cat <&9"; }
 term() { # <script> <output> <rt options ...> -- <program ...>
   s=$1; o=$2; shift 2
-  (cd $R/root && exec /ov/files/ptyrun $s /ov/rt --root $R --pid1 --hostname box --state $W/state --keeper @ak "$@") > $o 2>&1
+  (cd $R/root && exec /ov/files/ptyrun $s /ov/files/asapp /ov/rt --root $R --census "$(cat $W/census)" --pid1 --hostname box --state $W/state --keeper @ak "$@") > $o 2>&1
 }
 
 start_keeper

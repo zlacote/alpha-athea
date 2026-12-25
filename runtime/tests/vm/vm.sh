@@ -5,17 +5,18 @@ R=/rootfs; W=/tmp/w
 mkdir -p $W; chown 10000:10000 $W; chmod 755 /ov /ov/* $R/root
 mkdir -p $R/tmp; chmod 1777 $R/tmp
 cp /ov/files/* $R/root/; chmod 755 $R/root/*
+/ov/files/asapp /ov/census > $W/census
 mount --bind /dev $R/dev; mkdir -p $R/dev/pts; mount --bind /dev/pts $R/dev/pts
 echo 1 > /proc/sys/debug/exception-trace
 
 cat > $W/env.sh <<'X'
 W=/tmp/w; R=/rootfs
 start_keeper() { # [keeper options]
-  /ov/keeper --lock $W/k.lock --state $W/state --sock @ak --root $R --container-id 7 "$@" < ${KEEPER_IN:-/dev/null} > $W/k.log 2>&1 &
+  /ov/files/asapp /ov/keeper --lock $W/k.lock --state $W/state --sock @ak --root $R --container-id 7 "$@" < ${KEEPER_IN:-/dev/null} > $W/k.log 2>&1 &
   KEEPER=$!
   n=0; while ! grep -q '@ak' /proc/net/unix && [ $n -lt 100 ]; do n=$((n+1)); usleep 50000; done
 }
-inside() { (cd $R/root && /ov/rt --root $R --hostname box --state $W/state --keeper @ak -- "$@"); }
+inside() { (cd $R/root && /ov/files/asapp /ov/rt --root $R --census "$(cat $W/census)" --hostname box --state $W/state --keeper @ak -- "$@"); }
 X
 cat > $W/program.sh <<'X'
 . /tmp/w/env.sh

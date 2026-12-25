@@ -2,6 +2,7 @@ package iatheiya.ayana.engine
 
 import android.content.Context
 import android.system.Os
+import iatheiya.ayana.BuildConfig
 import iatheiya.ayana.util.AyanaLog
 import java.io.BufferedInputStream
 import java.io.File
@@ -11,6 +12,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.TimeZone
 
 /**
  * Extracts the bundled Debian rootfs archive from assets into private app
@@ -30,6 +32,8 @@ internal class RootfsInstaller(private val context: Context) {
     val attachmentsDir: File = File(containerHomeDir, ".ayana/attachments")
 
     private val markerFile: File = File(context.filesDir, MARKER_NAME)
+
+    private val timeZone = ContainerTimeZone(rootfsDir, File(context.filesDir, "container-zone"))
 
     @Synchronized
     fun ensureReady() {
@@ -53,6 +57,8 @@ internal class RootfsInstaller(private val context: Context) {
         ensureWorldReadable(File(rootfsDir, "etc/hosts"))
         ensureWorldReadable(File(rootfsDir, "etc/resolv.conf"))
         syncAyanaFiles()
+        runCatching { timeZone.follow(TimeZone.getDefault().id) }
+            .onFailure { AyanaLog.log("rootfs", "time zone not set: ${it.message}") }
     }
 
     fun writeResolvConf(nameserverIp: String) {
@@ -91,6 +97,7 @@ internal class RootfsInstaller(private val context: Context) {
             val bytes = context.assets.open(asset).use { it.readBytes() }
             writeBytesIfChanged(File(rootfsDir, path), bytes, mode)
         }
+        writeBytesIfChanged(File(rootfsDir, "etc/ayana/version"), "${BuildConfig.VERSION_NAME}\n".toByteArray(), MODE_0644)
         val apt = "DPkg::Pre-Invoke { \"/usr/local/libexec/ayana-space-check\"; };\n" +
             "APT::Update::Pre-Invoke { \"/usr/local/libexec/ayana-apt-lists\"; };\n"
         writeBytesIfChanged(File(rootfsDir, "etc/apt/apt.conf.d/99ayana"), apt.toByteArray(), MODE_0644)

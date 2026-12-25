@@ -144,16 +144,12 @@ uint32_t ayana_pid_pgid_v2r(const struct ayana_pid_state *ps,
     return (own > 0) ? (uint32_t)own : 0u;
   }
   if (!sh || !sh->base) return 0u;
-  for (uint32_t i = 0;; i++) {
-    struct ayana_sh_proc p;
-    if (ayana_shstate_read_cell(sh, AYANA_TBL_PROCS, i, &p, sizeof(p)) <= 0) return 0u;
-    if ((p.flags & AYANA_SHPROC_F_ALIVE) == 0u || p.ns_pid != ps->ns_id ||
-        p.pgid_virt != vpgid) {
-      continue;
-    }
+  struct ayana_sh_proc p;
+  for (uint32_t at = 0u; ayana_shstate_next_proc(sh, ps->ns_id, vpgid, at, &p); at = p.pid_virt) {
     long r = gate(nr_getpgid, (long)p.pid_real, 0, 0, 0, 0, 0);
     if (r > 0) return (uint32_t)r;
   }
+  return 0u;
 }
 
 uint32_t ayana_pid_r2v(const struct ayana_pid_state *ps,
@@ -295,25 +291,27 @@ long ayana_pid_kill(struct ayana_thread *t,
   if (sh && sh->base) {
     int matched = 0;
     int permitted = 0;
+    int self_too = 0;
     long last_err = 0;
-    for (uint32_t idx = 0; idx < 16384u; idx++) {
-      struct ayana_sh_proc p;
-      int rc = ayana_shstate_read_cell(sh, AYANA_TBL_PROCS, idx, &p, sizeof(p));
-      if (rc <= 0) break;
-      if ((p.flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
-      if (p.ns_pid != ps->ns_id) continue;
-      if (is_all) {
-        if (p.pid_virt == 1u || p.pid_virt == ps->pid_virt) continue;
-      } else {
-        if (p.pgid_virt != want_pgid) continue;
-      }
+    struct ayana_sh_proc p;
+    for (uint32_t at = 0u; (is_all || want_pgid != 0u) &&
+                           ayana_shstate_next_proc(sh, ps->ns_id, is_all ? 0u : want_pgid, at, &p); at = p.pid_virt) {
+      if (is_all && (p.pid_virt == 1u || p.pid_virt == ps->pid_virt)) continue;
       matched++;
       if (!kill_permitted(ps, &p, sig, caller_ruid, caller_euid, has_cap_kill)) {
         last_err = -E_PERM;
         continue;
       }
       permitted++;
+      if (p.pid_real == ps->pid_real) { /* last: the signal may end this process on the spot */
+        self_too = 1;
+        continue;
+      }
       long kr = t->ops->gate(nr_kill, (long)p.pid_real, sig, 0, 0, 0, 0);
+      if (kr < 0) last_err = kr;
+    }
+    if (self_too) {
+      long kr = t->ops->gate(nr_kill, (long)ps->pid_real, sig, 0, 0, 0, 0);
       if (kr < 0) last_err = kr;
     }
     if (matched == 0) {

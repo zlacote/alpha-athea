@@ -169,14 +169,27 @@ int ayana_shstate_read_cell(const struct ayana_shstate_view *v,
   return -E_INVAL;
 }
 
-static int find_proc_scan(const struct ayana_shstate_view *v,
-                          uint32_t key, int match_real,
-                          struct ayana_sh_proc *out_proc) {
-  if (!v || !v->base || !out_proc) return 0;
+/* Walks one table as it was at one moment: the keeper moves rows about, so a walk that it has
+ * changed on the way could miss a row that was there all along, and starts over. `pick` says
+ * whether the row at `row` is wanted: 1 ends the walk, 0 goes on. The last row it answered with
+ * anything but 0 is left in `out`. */
+struct row_query {
+  uint32_t table, row_size;
+  int (*pick)(struct row_query *q, const void *row, const void *best);
+  uint64_t key, key2;
+  uint32_t ns;
+};
+
+#define PICK_NO     0
+#define PICK_DONE   1
+#define PICK_BETTER 2 /* the best so far: go on */
+
+static int find_row(const struct ayana_shstate_view *v, struct row_query *q, void *row, void *out) {
+  if (!v || !v->base || !out) return 0;
   const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
-  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PROCS >= hdr->table_count) return 0;
-  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PROCS];
-  if (dir->cell_size != sizeof(struct ayana_sh_proc)) return 0;
+  if (hdr->magic != AYANA_SHSTATE_MAGIC || q->table >= hdr->table_count) return 0;
+  const struct ayana_shstate_table_dir *dir = &hdr->tables[q->table];
+  if (dir->cell_size != q->row_size) return 0;
 
   for (uint32_t attempt = 0; attempt < 64u; attempt++) {
     uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
@@ -185,16 +198,14 @@ static int find_proc_scan(const struct ayana_shstate_view *v,
     uint64_t base_off = dir->offset[active];
     int found = 0;
 
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_proc) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
+    if (base_off + (uint64_t)cnt * q->row_size <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
       for (uint32_t i = 0; i < cnt; i++) {
-        struct ayana_sh_proc tmp;
-        ayana_memcpy(&tmp, v->base + base_off + (uint64_t)i * sizeof(tmp), sizeof(tmp));
-        uint32_t k = match_real ? tmp.pid_real : tmp.pid_virt;
-        if ((tmp.flags & (AYANA_SHPROC_F_ALIVE | AYANA_SHPROC_F_ZOMBIE)) != 0u && k == key) {
-          *out_proc = tmp;
-          found = 1;
-          break;
-        }
+        ayana_memcpy(row, v->base + base_off + (uint64_t)i * q->row_size, q->row_size);
+        int r = q->pick(q, row, found ? out : NULL);
+        if (r == PICK_NO) continue;
+        ayana_memcpy(out, row, q->row_size);
+        found = 1;
+        if (r == PICK_DONE) break;
       }
     }
 
@@ -203,6 +214,48 @@ static int find_proc_scan(const struct ayana_shstate_view *v,
     if (seq1 == seq2) return found;
   }
   return 0;
+}
+
+static int pick_proc(struct row_query *q, const void *row, const void *best) {
+  const struct ayana_sh_proc *p = (const struct ayana_sh_proc *)row;
+  (void)best;
+  if ((p->flags & (AYANA_SHPROC_F_ALIVE | AYANA_SHPROC_F_ZOMBIE)) == 0u) return PICK_NO;
+  return (q->key2 ? p->pid_real : p->pid_virt) == q->key ? PICK_DONE : PICK_NO;
+}
+
+static int find_proc_scan(const struct ayana_shstate_view *v,
+                          uint32_t key, int match_real,
+                          struct ayana_sh_proc *out_proc) {
+  struct ayana_sh_proc row;
+  struct row_query q = { AYANA_TBL_PROCS, (uint32_t)sizeof(row), pick_proc, key, (uint64_t)match_real, 0u };
+  return find_row(v, &q, &row, out_proc);
+}
+
+static int pick_next_proc(struct row_query *q, const void *row, const void *best) {
+  const struct ayana_sh_proc *p = (const struct ayana_sh_proc *)row, *b = (const struct ayana_sh_proc *)best;
+  if ((p->flags & AYANA_SHPROC_F_ALIVE) == 0u || p->ns_pid != q->ns || p->pid_virt <= q->key) return PICK_NO;
+  if (q->key2 != 0ULL && p->pgid_virt != q->key2) return PICK_NO;
+  return (!b || p->pid_virt < b->pid_virt) ? PICK_BETTER : PICK_NO;
+}
+
+int ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t ns_pid,
+                            uint32_t pgid_virt, uint32_t after_vpid,
+                            struct ayana_sh_proc *out_proc) {
+  struct ayana_sh_proc row;
+  struct row_query q = { AYANA_TBL_PROCS, (uint32_t)sizeof(row), pick_next_proc, after_vpid, pgid_virt, ns_pid };
+  return find_row(v, &q, &row, out_proc);
+}
+
+static int pick_vfd(struct row_query *q, const void *row, const void *best) {
+  (void)best;
+  return ((const struct ayana_sh_vfd *)row)->cookie == q->key ? PICK_DONE : PICK_NO;
+}
+
+int ayana_shstate_find_vfd(const struct ayana_shstate_view *v, uint64_t cookie,
+                           struct ayana_sh_vfd *out) {
+  struct ayana_sh_vfd row;
+  struct row_query q = { AYANA_TBL_VFDS, (uint32_t)sizeof(row), pick_vfd, cookie, 0ULL, 0u };
+  return find_row(v, &q, &row, out);
 }
 
 int ayana_shstate_find_proc_by_vpid(const struct ayana_shstate_view *v,
@@ -216,7 +269,6 @@ int ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
                                     struct ayana_sh_proc *out_proc) {
   return find_proc_scan(v, pid_real, 1, out_proc);
 }
-
 
 uint32_t ayana_shstate_cgroup_flags(const struct ayana_shstate_view *v) {
   if (!v || !v->base) return 0u;
@@ -247,56 +299,24 @@ int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v) {
   return (__atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE) > 0u) ? 1 : 0;
 }
 
+static int pick_port(struct row_query *q, const void *row, const void *best) {
+  const struct ayana_sh_port *p = (const struct ayana_sh_port *)row;
+  (void)best;
+  return (q->key2 ? p->real_port : p->virt_port) == q->key ? PICK_DONE : PICK_NO;
+}
+
+static int has_port(const struct ayana_shstate_view *v, uint16_t port, int match_real) {
+  struct ayana_sh_port row, found;
+  struct row_query q = { AYANA_TBL_PORTS, (uint32_t)sizeof(row), pick_port, port, (uint64_t)match_real, 0u };
+  return port != 0u ? find_row(v, &q, &row, &found) : 0;
+}
+
 int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port) {
-  if (!v || !v->base || virt_port == 0u) return 0;
-  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
-  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
-  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
-  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
-  for (uint32_t attempt = 0; attempt < 16u; attempt++) {
-    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
-    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
-    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
-    uint64_t base_off = dir->offset[active];
-    int found = 0;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
-      for (uint32_t i = 0; i < cnt; i++) {
-        struct ayana_sh_port p;
-        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
-        if (p.virt_port == virt_port) { found = 1; break; }
-      }
-    }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
-    if (seq1 == seq2) return found;
-  }
-  return 0;
+  return has_port(v, virt_port, 0);
 }
 
 int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t real_port) {
-  if (!v || !v->base || real_port == 0u) return 0;
-  const struct ayana_shstate_header *hdr = (const struct ayana_shstate_header *)v->base;
-  if (hdr->magic != AYANA_SHSTATE_MAGIC || AYANA_TBL_PORTS >= hdr->table_count) return 0;
-  const struct ayana_shstate_table_dir *dir = &hdr->tables[AYANA_TBL_PORTS];
-  if (dir->cell_size != sizeof(struct ayana_sh_port)) return 0;
-  for (uint32_t attempt = 0; attempt < 16u; attempt++) {
-    uint64_t seq1 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
-    uint32_t active = __atomic_load_n(&dir->active_idx, __ATOMIC_ACQUIRE) & 1u;
-    uint32_t cnt = __atomic_load_n(&dir->count[active], __ATOMIC_ACQUIRE);
-    uint64_t base_off = dir->offset[active];
-    int found = 0;
-    if (base_off + (uint64_t)cnt * sizeof(struct ayana_sh_port) <= __atomic_load_n(&v->mapped_size, __ATOMIC_ACQUIRE)) {
-      for (uint32_t i = 0; i < cnt; i++) {
-        struct ayana_sh_port p;
-        ayana_memcpy(&p, v->base + base_off + (uint64_t)i * sizeof(p), sizeof(p));
-        if (p.real_port == real_port) { found = 1; break; }
-      }
-    }
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint64_t seq2 = __atomic_load_n(&dir->seq, __ATOMIC_ACQUIRE);
-    if (seq1 == seq2) return found;
-  }
-  return 0;
+  return has_port(v, real_port, 1);
 }
 
 int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,

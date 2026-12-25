@@ -89,6 +89,18 @@ static void test_unit6_arena_reclamation(void) {
         bump_final <= 512ULL * 1024ULL &&
         pool.slabs_reused >= 19000ULL && pool.large_reused >= 19000ULL);
 
+  /* A vfork child that becomes another program leaves its blocks behind: the slot gives them back. */
+  uint64_t left_ok = 1u;
+  for (int iter = 0; iter < 5000; iter++) {
+    struct ayana_thread_slot *slot = ayana_stacks_alloc(&sp);
+    uint8_t *a = slot ? (uint8_t *)ayana_arena_alloc(&slot->arena, 200000u) : NULL;
+    uint8_t *b = slot ? (uint8_t *)ayana_arena_alloc(&slot->arena, 9000u) : NULL;
+    if (!a || !b) { left_ok = 0u; break; }
+    a[0] = a[199999] = b[0] = b[8999] = 1u;
+    ayana_stacks_free(&sp, slot);
+  }
+  check("u6: 5,000 threads that free no large block of theirs do not use up the pool", left_ok);
+
   pool.lock = 1u;
   ayana_alloc_pool_post_fork(&pool);
   uint8_t *post_s = ayana_alloc_pool_get_slab(&pool);

@@ -23,7 +23,7 @@
 #define AYANA_ALLOC_MIN_SHIFT     5u      /* 32 B minimum block */
 #define AYANA_ALLOC_MAX_CLASS     4096u
 #define AYANA_ALLOC_LARGE_SHIFT   13u     /* 8192 B (8 KB) first large class */
-#define AYANA_ALLOC_LARGE_CLASSES 8u      /* 8K, 16K, 32K, 64K, 128K, 256K, 512K, 1M */
+#define AYANA_ALLOC_LARGE_CLASSES 12u     /* 8K, 16K, ... 16M */
 #define AYANA_ALLOC_LARGE_MAX     (1u << (AYANA_ALLOC_LARGE_SHIFT + AYANA_ALLOC_LARGE_CLASSES - 1u))
 
 struct ayana_alloc_free_node {
@@ -32,6 +32,14 @@ struct ayana_alloc_free_node {
 
 struct ayana_slab_hdr {
   struct ayana_slab_hdr *next;
+  uint64_t pad;
+};
+
+/* Stands before every large block while it is in use. */
+struct ayana_large_hdr {
+  struct ayana_large_hdr *next;
+  struct ayana_large_hdr **link; /* what points to this one */
+  uint64_t size;
   uint64_t pad;
 };
 
@@ -50,13 +58,13 @@ struct ayana_alloc_pool {
   uint64_t large_reused;
 };
 
-/* Keep sizeof(struct ayana_arena) unchanged so ayana_thread_slot offsets stay fixed. */
 struct ayana_arena {
   struct ayana_alloc_pool *pool;
   uint8_t *cur_slab; /* head of intrusive ayana_slab_hdr chain owned by this arena */
   uint32_t cur_off;
   uint32_t cur_cap;
   struct ayana_alloc_free_node *bins[AYANA_ALLOC_CLASSES];
+  struct ayana_large_hdr *large; /* the large blocks this arena has given out */
   uint64_t bytes_live;
 };
 

@@ -159,6 +159,7 @@ void ayana_arena_init(struct ayana_arena *a, struct ayana_alloc_pool *pool) {
   a->cur_off = 0u;
   a->cur_cap = 0u;
   for (uint32_t i = 0; i < AYANA_ALLOC_CLASSES; i++) a->bins[i] = NULL;
+  a->large = NULL;
   a->bytes_live = 0u;
 }
 
@@ -188,10 +189,19 @@ void *ayana_arena_alloc(struct ayana_arena *a, size_t size) {
     a->bytes_live += blk;
     return p;
   }
+  /* A large block knows its owner, so that a reset gives it back as well: a thread that ends in
+   * the middle of a call (a vfork child that became another program) frees nothing itself. */
   size_t lblk = 0u;
-  void *p = pool_alloc_large(a->pool, size, &lblk);
-  if (p) a->bytes_live += lblk;
-  return p;
+  if (size + sizeof(struct ayana_large_hdr) < size) return NULL;
+  struct ayana_large_hdr *h = (struct ayana_large_hdr *)pool_alloc_large(a->pool, size + sizeof(*h), &lblk);
+  if (!h) return NULL;
+  h->size = size + sizeof(*h);
+  h->next = a->large;
+  h->link = &a->large;
+  if (h->next) h->next->link = &h->next;
+  __atomic_store_n(&a->large, h, __ATOMIC_RELEASE); /* a fork may copy it at any moment */
+  a->bytes_live += lblk;
+  return h + 1;
 }
 
 void ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size) {
@@ -205,11 +215,10 @@ void ayana_arena_free(struct ayana_arena *a, void *ptr, size_t size) {
     if (a->bytes_live >= blk) a->bytes_live -= blk;
   } else {
     size_t lblk = 0u;
-    if (a->pool) {
-      pool_free_large(a->pool, ptr, size, &lblk);
-    } else {
-      lblk = (size_t)ayana_align_up((uint64_t)size, 16ULL);
-    }
+    struct ayana_large_hdr *h = (struct ayana_large_hdr *)ptr - 1;
+    *h->link = h->next;
+    if (h->next) h->next->link = h->link;
+    if (a->pool) pool_free_large(a->pool, h, h->size, &lblk);
     if (a->bytes_live >= lblk) a->bytes_live -= lblk;
   }
 }
@@ -222,6 +231,14 @@ void ayana_arena_reset(struct ayana_arena *a) {
   a->cur_cap = 0u;
   for (uint32_t i = 0; i < AYANA_ALLOC_CLASSES; i++) a->bins[i] = NULL;
   a->bytes_live = 0u;
+  struct ayana_large_hdr *h = a->large;
+  a->large = NULL;
+  while (h && a->pool) {
+    struct ayana_large_hdr *nxt = h->next;
+    size_t blk = 0u;
+    pool_free_large(a->pool, h, h->size, &blk);
+    h = nxt;
+  }
   if (a->pool) {
     while (sh) {
       struct ayana_slab_hdr *nxt = sh->next;

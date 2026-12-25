@@ -108,6 +108,7 @@
 #define MS_RDONLY_BIT       0x0001UL
 #define MS_REMOUNT_BIT      0x0020UL
 #define MS_BIND_BIT         0x1000UL
+#define MS_PROPAGATION_BITS 0x1e0000UL /* unbindable, private, slave, shared */
 
 #define CLONE_NEWTIME_BIT   0x00000080UL
 #define CLONE_NEWNS_BIT     0x00020000UL
@@ -362,6 +363,15 @@ static void sync_public_state(struct ayana_thread *t, struct ayana_min_ctx *ctx)
     t->pub_state->no_new_privs = ctx->virt_no_new_privs;
     t->pub_state->seccomp_mode = ctx->prog_seccomp.mode;
     t->pub_state->seccomp_filters = ctx->prog_seccomp.count;
+    t->pub_state->exe = (uint64_t)(uintptr_t)ctx->vexec_path;
+    t->pub_state->cap_inh = ctx->creds.cap_inh;
+    t->pub_state->cap_prm = ctx->creds.cap_prm;
+    t->pub_state->cap_eff = ctx->creds.cap_eff;
+    t->pub_state->cap_bnd = ctx->creds.cap_bnd;
+    t->pub_state->cap_amb = ctx->creds.cap_amb;
+    t->pub_state->ngroups = ctx->creds.ngroups;
+    _Static_assert(sizeof(t->pub_state->groups) == sizeof(ctx->creds.groups), "all groups fit");
+    ayana_memcpy(t->pub_state->groups, ctx->creds.groups, sizeof(ctx->creds.groups));
     pub_end(t->pub_state);
   }
 }
@@ -1053,6 +1063,10 @@ long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *
   ts->has_saved_mask = 0u;
   t->robust_list_head = th->robust_head;
   t->robust_list_len = th->robust_len;
+  if (t->pub_state) {
+    t->pub_state->arg_start = p->arg_start;
+    t->pub_state->arg_end = p->arg_end;
+  }
   sync_public_state(t, ctx);
   struct ayana_keeper_ident id;
   fill_ident(t, ctx, &id);
@@ -1273,8 +1287,11 @@ long handle_cred_change(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     case NR_SETRESUID: r = ayana_creds_setresuid(c, a, b, d); break;
     case NR_SETRESGID: r = ayana_creds_setresgid(c, a, b, d); break;
     case NR_SETFSUID:  r = ayana_creds_setfsuid(c, a); break;
-    default:           r = ayana_creds_setfsgid(c, a); break;
+    case NR_SETFSGID:  r = ayana_creds_setfsgid(c, a); break;
+    case NR_SETGROUPS: r = ayana_creds_setgroups(c, t, args[0], (const void *)(uintptr_t)args[1]); break;
+    default:           r = ayana_creds_capset(c, t, (void *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1]); break;
   }
+  if (!t->is_vfork_child) sync_public_state(t, ctx);
   fill_ident(t, ctx, &after);
   if (ayana_memcmp(&before, &after, sizeof(before)) != 0) {
     keeper_sync_proc(t, AYANA_KOP_PROC_SETCRED, 0ULL, 0ULL, &after);
@@ -1298,11 +1315,10 @@ static long handle_user_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx
                                    (void *)(uintptr_t)args[1], (void *)(uintptr_t)args[2]);
     case NR_SETUID: case NR_SETGID: case NR_SETREUID: case NR_SETREGID:
     case NR_SETRESUID: case NR_SETRESGID: case NR_SETFSUID: case NR_SETFSGID:
+    case NR_SETGROUPS: case NR_CAPSET:
       return handle_cred_change(t, ctx, nr, args);
     case NR_GETGROUPS: return ayana_creds_getgroups(cur_creds(t, ctx), t, args[0], (void *)(uintptr_t)args[1]);
-    case NR_SETGROUPS: return ayana_creds_setgroups(cur_creds(t, ctx), t, args[0], (const void *)(uintptr_t)args[1]);
     case NR_CAPGET:    return ayana_creds_capget(cur_creds(t, ctx), t, (void *)(uintptr_t)args[0], (void *)(uintptr_t)args[1]);
-    case NR_CAPSET:    return ayana_creds_capset(cur_creds(t, ctx), t, (void *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1]);
     default:
       *handled = 0;
       return 0;
@@ -1656,12 +1672,19 @@ long handle_fcntl_pid_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return 0;
 }
 
+#define EXEC_MAX_INTERP 4 /* an interpreter may be a script itself, as many times as Linux allows */
+
 struct ayana_exec_scratch {
   char path[512];
   char interp[256];
   char arg[256];
   char hdr[256];
-  char *argv_vec[512];
+  /* The arguments of a script: those given to it, after its interpreter and that one's. */
+  char **vec;
+  uint32_t vec_size; /* bytes */
+  uint32_t vec_at;   /* where they begin: there is room before them for every interpreter */
+  uint32_t names_n;
+  char names[(EXEC_MAX_INTERP + 1) * 2 * 256];
   struct ayana_mount_scratch msc;
   struct ayana_creds next_creds;
   struct ayana_state_token tok;
@@ -1767,6 +1790,57 @@ void exec_record_exe(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   sc->tok.vexec_path[vn] = '\0';
 }
 
+/* The kernel names a program after the file it was asked to run: a script, not its interpreter. */
+static void exec_record_comm(struct ayana_state_token *tok, const char *path) {
+  const char *name = path;
+  for (const char *c = path; *c; c++) if (*c == '/') name = c + 1;
+  size_t n = ayana_strnlen(name, sizeof(tok->comm) - 1u);
+  ayana_memcpy(tok->comm, name, n);
+  tok->comm[n] = '\0';
+}
+
+static char *exec_keep_name(struct ayana_exec_scratch *sc, const char *s) {
+  char *at = sc->names + sc->names_n;
+  size_t n = ayana_strlen(s) + 1u;
+  ayana_memcpy(at, s, n); /* two names shorter than 256 for each of at most EXEC_MAX_INTERP + 1 */
+  sc->names_n += (uint32_t)n;
+  return at;
+}
+
+/* One more #! line: the script's own name takes the place of its first argument, and its
+ * interpreter (sc->interp) with the argument of that line (sc->arg) goes before it. */
+static __attribute__((noinline))
+long exec_prepend_interp(struct ayana_thread *t, struct ayana_arena *ar, struct ayana_exec_scratch *sc, long user_argv) {
+  char *script;
+  if (!sc->vec) {
+    const char *const *from = (const char *const *)(uintptr_t)user_argv;
+    uint32_t n = 0u, room = 2u * (EXEC_MAX_INTERP + 1u);
+    char *p = NULL;
+    while (from) {
+      long cr = t->ops->copy_from_user(&p, from + n, sizeof(p));
+      if (cr < 0) return cr;
+      if (!p) break;
+      if (++n > 1u << 20) return -E_2BIG;
+    }
+    sc->vec_size = (uint32_t)((room + n + 2u) * sizeof(char *));
+    sc->vec = (char **)ayana_arena_alloc(ar, sc->vec_size);
+    if (!sc->vec) return -E_NOMEM;
+    if (n > 1u) {
+      long cr = t->ops->copy_from_user(sc->vec + room + 1u, from + 1, (n - 1u) * sizeof(char *));
+      if (cr < 0) return cr;
+    }
+    sc->vec[room + (n ? n : 1u)] = NULL;
+    sc->vec_at = room;
+    script = sc->path;
+  } else {
+    script = sc->vec[sc->vec_at]; /* the interpreter before is a script too */
+  }
+  sc->vec[sc->vec_at] = script;
+  if (sc->arg[0] != '\0') sc->vec[--sc->vec_at] = exec_keep_name(sc, sc->arg);
+  sc->vec[--sc->vec_at] = exec_keep_name(sc, sc->interp);
+  return 0;
+}
+
 static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                           long nr, const long args[6]) {
   if (!ctx || ctx->self_rt_path[0] == '\0') return -E_NOEXEC;
@@ -1820,7 +1894,7 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   long err = -E_NOEXEC;
 
   for (int depth = 0; ; depth++) {
-    if (depth > 4) { err = -E_LOOP; goto fail_close; }
+    if (depth > EXEC_MAX_INTERP) { err = -E_LOOP; goto fail_close; }
     long hn = t->ops->gate(NR_PREAD64, target_fd, (long)(uintptr_t)sc->hdr,
                            (long)(sizeof(sc->hdr) - 1u), 0, 0, 0);
     if (hn == -E_ISDIR) { err = -E_ACCES; goto fail_close; }
@@ -1845,21 +1919,10 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       while (j > 0 && (sc->arg[j - 1] == ' ' || sc->arg[j - 1] == '\t')) j--;
       sc->arg[j] = '\0';
 
-      uint32_t out_i = 0;
-      sc->argv_vec[out_i++] = sc->interp;
-      if (sc->arg[0] != '\0') sc->argv_vec[out_i++] = sc->arg;
-      sc->argv_vec[out_i++] = sc->path;
-      if (user_argv != 0) {
-        for (uint32_t k = 1u; out_i < 510u; k++) {
-          char *ap = NULL;
-          long cr = t->ops->copy_from_user(&ap, (const char *const *)(uintptr_t)user_argv + k, sizeof(ap));
-          if (cr < 0) { err = cr; goto fail_close; }
-          if (!ap) break;
-          sc->argv_vec[out_i++] = ap;
-        }
-      }
-      sc->argv_vec[out_i] = NULL;
-      final_argv = (long)(uintptr_t)sc->argv_vec;
+      err = exec_prepend_interp(t, ar, sc, user_argv);
+      if (err < 0) goto fail_close;
+      err = -E_NOEXEC;
+      final_argv = (long)(uintptr_t)(sc->vec + sc->vec_at);
 
       t->ops->gate(NR_CLOSE, target_fd, 0, 0, 0, 0, 0);
       target_fd = ayana_mount_open(&ctx->mount, AT_FDCWD_VAL, sc->interp,
@@ -1957,6 +2020,7 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (t->platform_blocked) sc->tok.platform_blocked = *t->platform_blocked;
   ayana_memcpy(sc->tok.self_rt_path, ctx->self_rt_path, AYANA_TOKEN_PATH_MAX);
   exec_record_exe(t, ctx, sc, target_fd, dirfd);
+  exec_record_comm(&sc->tok, sc->path);
 
   uint64_t floor = ctx->fd_policy.reserved_floor;
   struct ayana_token_syscalls tnrs = {
@@ -2004,6 +2068,7 @@ fail_staged:
 fail_close:
   if (target_fd >= 0) t->ops->gate(NR_CLOSE, target_fd, 0, 0, 0, 0, 0);
   if (interp_fd >= 0) t->ops->gate(NR_CLOSE, interp_fd, 0, 0, 0, 0, 0);
+  if (sc->vec) ayana_arena_free(ar, sc->vec, sc->vec_size);
   ayana_arena_free(ar, sc, sizeof(*sc));
   return err;
 }
@@ -2397,6 +2462,44 @@ long handle_getdents64_procfd(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return 0;
 }
 
+struct ayana_user_iovec {
+  uint64_t iov_base;
+  uint64_t iov_len;
+};
+
+/* The program of a process of the container, from what its runtime publishes: to the kernel every
+ * one of them is the runtime. 0 when `path` is no such link or the process cannot be asked. */
+static __attribute__((noinline))
+long read_exe_link(struct ayana_thread *t, struct ayana_min_ctx *ctx, const char *path, char *out, size_t cap) {
+  if (ayana_strncmp(path, "/proc/", 6u) != 0) return 0;
+  const char *q = path + 6;
+  uint32_t v = 0u;
+  if (ayana_strncmp(q, "self/", 5u) == 0) {
+    v = cur_pid(t, ctx)->pid_virt;
+    q += 4;
+  } else {
+    while (*q >= '0' && *q <= '9') v = v * 10u + (uint32_t)(*q++ - '0');
+  }
+  if (v == 0u || ayana_strcmp(q, "/exe") != 0) return 0;
+  uint32_t rpid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, v);
+  if (rpid == t->pid_real || v == cur_pid(t, ctx)->pid_virt) {
+    size_t n = ayana_strnlen(ctx->vexec_path, cap - 1u);
+    ayana_memcpy(out, ctx->vexec_path, n);
+    return (long)n;
+  }
+  if (rpid == 0u) return 0;
+  uint64_t at = 0ULL;
+  struct ayana_user_iovec to = { (uint64_t)(uintptr_t)&at, sizeof(at) };
+  struct ayana_user_iovec from = { AYANA_PUBLIC_STATE_ADDR_64 + offsetof(struct ayana_proc_public, exe), sizeof(at) };
+  long r = t->ops->gate(NR_PROCESS_VM_READV, (long)rpid, (long)(uintptr_t)&to, 1, (long)(uintptr_t)&from, 1, 0);
+  if (r != (long)sizeof(at) || at == 0ULL) return 0;
+  to.iov_base = (uint64_t)(uintptr_t)out;
+  from.iov_base = at;
+  to.iov_len = from.iov_len = cap < AYANA_TOKEN_PATH_MAX ? cap : AYANA_TOKEN_PATH_MAX;
+  r = t->ops->gate(NR_PROCESS_VM_READV, (long)rpid, (long)(uintptr_t)&to, 1, (long)(uintptr_t)&from, 1, 0);
+  return r > 0 ? (long)ayana_strnlen(out, (size_t)r) : 0;
+}
+
 static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
@@ -2409,20 +2512,12 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   uint64_t ucap = (uint64_t)args[3];
   if ((long)ucap <= 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_INVAL; }
 
-  int is_self_exe = (ayana_strcmp(sc->tmp, "/proc/self/exe") == 0) ? 1 : 0;
-  if (!is_self_exe && ayana_strncmp(sc->tmp, "/proc/", 6u) == 0) {
-    const char *q = sc->tmp + 6;
-    uint32_t v = 0u;
-    int any = 0;
-    while (*q >= '0' && *q <= '9') { v = v * 10u + (uint32_t)(*q - '0'); q++; any = 1; }
-    if (any && v == cur_pid(t, ctx)->pid_virt && ayana_strcmp(q, "/exe") == 0) is_self_exe = 1;
-  }
-  if (is_self_exe && ctx->vexec_path[0] != '\0') {
-    size_t vlen = ayana_strlen(ctx->vexec_path);
-    if (vlen > ucap) vlen = (size_t)ucap;
-    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], ctx->vexec_path, vlen);
+  long vlen = read_exe_link(t, ctx, sc->tmp, sc->real, sizeof(sc->real));
+  if (vlen > 0) {
+    if ((uint64_t)vlen > ucap) vlen = (long)ucap;
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], sc->real, (uint64_t)vlen);
     ayana_arena_free(ar, sc, sizeof(*sc));
-    return cr < 0 ? cr : (long)vlen;
+    return cr < 0 ? cr : vlen;
   }
 
   long dirfd = (long)(int32_t)args[0];
@@ -2773,7 +2868,7 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
 
     if ((mflags & MS_BIND_BIT) != 0ULL) {
       if (args[0] == 0) {
-        r = -E_FAULT;
+        r = -E_INVAL;
       } else {
         struct ayana_mount_scratch *sc2 =
             (struct ayana_mount_scratch *)ayana_arena_alloc(ar, sizeof(*sc2));
@@ -2792,9 +2887,12 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
       }
     } else if ((mflags & MS_REMOUNT_BIT) != 0ULL) {
       r = ayana_mount_remount(&ctx->mount, sc->virt, (mflags & MS_RDONLY_BIT) ? 1u : 0u);
+    } else if ((mflags & MS_PROPAGATION_BITS) != 0ULL) {
+      /* Whom later mounts here are passed on to: every process has a table of its own, so nobody. */
+      r = 0;
     } else {
       if (args[2] == 0) {
-        r = -E_FAULT;
+        r = -E_INVAL;
       } else {
         char fstype[64];
         long fn = t->ops->copy_str_from_user(fstype, (const char *)(uintptr_t)args[2], sizeof(fstype));
@@ -3985,11 +4083,6 @@ void sync_reaped_child(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32
 #define VPTRACE_GETREGSET   0x4204L
 #define VPTRACE_SETREGSET   0x4205L
 #define VPTRACE_GET_SYSCALL_INFO 0x420eL
-
-struct ayana_user_iovec {
-  uint64_t iov_base;
-  uint64_t iov_len;
-};
 
 static __attribute__((noinline))
 long handle_process_vm_rw(struct ayana_thread *t, struct ayana_min_ctx *ctx,

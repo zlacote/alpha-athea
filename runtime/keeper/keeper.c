@@ -33,11 +33,14 @@
 #include "ayana/keeper_ipc.h"
 #include "ayana/uaccess.h"
 #include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include "ayana/shared_state.h"
 #include "ayana/snapshot.h"
 #include "ayana/stacks.h"
 #include "keeper.h"
 #include "cgroup_srv.h"
+#include "proc_text.h"
+#include "proc_text.h"
 #include "hold.h"
 #include "cold_save.h"
 
@@ -518,9 +521,12 @@ struct keeper_ctx {
   uint32_t kept_n;
   struct keeper_tab *tabs;
   uint32_t tabs_n, tabs_cap;
-  uint64_t saved_work;     /* keeper_work() right after the last snapshot */
+  int      saved_any;      /* there has been a snapshot, and then keeper_work() was */
+  uint64_t saved_work;
+  uint64_t cpu_user, cpu_sys; /* the most processor time the container is known to have used */
   char     control_in[512];
   uint32_t control_len;
+  int      control_skip;   /* in the middle of a line that is too long */
   struct cgs *cg;
   int         cg_recovered;
 };
@@ -3984,20 +3990,6 @@ static int is_caller_or_ancestor(pid_t target, pid_t caller) {
   return 0;
 }
 
-static const char *proc_state_label(char st) {
-  switch (st) {
-    case 'R': return "R (running)";
-    case 'S': return "S (sleeping)";
-    case 'D': return "D (disk sleep)";
-    case 'T': return "T (stopped)";
-    case 't': return "t (tracing stop)";
-    case 'Z': return "Z (zombie)";
-    case 'X': return "X (dead)";
-    case 'I': return "I (idle)";
-    default:  return "? (unknown)";
-  }
-}
-
 static char proc_read_state_char(pid_t pid) {
   char st = '\0';
   (void)proc_read_stat_info(pid, &st, NULL);
@@ -4667,6 +4659,8 @@ static char *keeper_tabs_text(struct keeper_ctx *k) {
   size_t cap = (size_t)k->tabs_n * 48u + 1u, n = 0u;
   char *out = (char *)calloc(1u, cap);
   for (uint32_t i = 0u; out && i < k->tabs_n; i++) {
+    uint64_t start = 0ULL;
+    if (!proc_read_stat_info((pid_t)k->tabs[i].rpid, NULL, &start) || start != k->tabs[i].start) continue;
     for (uint32_t j = 0u; j < k->procs_cap; j++) {
       const struct keeper_proc_slot *ps = &k->procs[j];
       if (!ps->in_use || ps->pid_real != k->tabs[i].rpid || (ps->flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
@@ -4780,6 +4774,7 @@ static int keeper_snapshot_save(struct keeper_ctx *k, uint32_t caller_rpid,
   uint32_t parked_before_n = 0u;
   if (!keeper_cold_quiet(k, cold, &parked_before, &parked_before_n)) still = 0;
   if (still) hdr.flags |= AYANA_SNAP_F_CONSISTENT;
+  if (caller_rpid == 0u) hdr.flags |= AYANA_SNAP_F_BY_APP;
   int wrc = keeper_cold_write(cold, fd, &hdr);
   if (wrc == 0 && pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) wrc = -EIO;
   /* Only what can be resumed takes the place of the last one. */
@@ -4803,6 +4798,7 @@ static int keeper_snapshot_save(struct keeper_ctx *k, uint32_t caller_rpid,
     keeper_drop_older_snapshots(sdir, gen);
     k->kept_n = 0u;
     k->saved_work = keeper_work(k);
+    k->saved_any = 1;
   }
   if (out_hdr) *out_hdr = hdr;
   return 0;
@@ -4853,10 +4849,11 @@ static int keeper_snapshot_list_fmt(struct keeper_ctx *k, char *out, size_t out_
       close(sfd);
       if (rn == (ssize_t)sizeof(h) && ayana_snap_validate_header(&h) == 0) {
         pos += (size_t)snprintf(out + pos, out_cap - pos,
-                                "gen=%u consistent=%s procs=%u pages=%llu file_bytes=%llu age_sec=%lld\n",
+                                "gen=%u consistent=%s procs=%u pages=%llu file_bytes=%llu age_sec=%lld by=%s\n",
                                 h.generation, (h.flags & AYANA_SNAP_F_CONSISTENT) ? "yes" : "no",
                                 h.proc_count, (unsigned long long)h.total_pages,
-                                (unsigned long long)st.st_size, (long long)(time(NULL) - st.st_mtime));
+                                (unsigned long long)st.st_size, (long long)(time(NULL) - st.st_mtime),
+                                (h.flags & AYANA_SNAP_F_BY_APP) ? "app" : "command");
       }
     }
   }
@@ -4876,7 +4873,7 @@ static int keeper_snapshot_delete(struct keeper_ctx *k, const char *arg, uint32_
     uint32_t cnt = keeper_drop_older_snapshots(sdir, UINT32_MAX);
     keeper_cold_drop_records(k->root_real);
     k->kept_n = 0u;
-    k->saved_work = 0ULL;
+    k->saved_any = 0;
     if (out_deleted) *out_deleted = cnt;
     return 0;
   }
@@ -4931,10 +4928,10 @@ static int ctl_format_status(struct keeper_ctx *k, char *out, size_t out_cap) {
                   "snapshot_bytes=%llu\n"
                   "recovered_boundary=%u\n",
                   (int)getpid(), up, hn,
-                  alive, k->procs_cap,
-                  vfds_used, k->vfds_cap,
-                  ports_used, k->ports_cap,
-                  unix_used, k->unix_cap,
+                  alive, k->procs_hard_cap,
+                  vfds_used, AYANA_KEEPER_HARD_MAX_VFDS,
+                  ports_used, AYANA_KEEPER_HARD_MAX_PORTS,
+                  unix_used, AYANA_KEEPER_HARD_MAX_UNIX,
                   (unsigned long long)k->sh_size,
                   c_files, (unsigned long long)c_bytes,
                   s_cnt, s_latest, (unsigned long long)s_bytes, k->recovered_boundary_pids);
@@ -5121,6 +5118,47 @@ static int path_ends_with(const char *path, const char *tail) {
   return (pl >= tl && strcmp(path + pl - tl, tail) == 0) ? 1 : 0;
 }
 
+static uint32_t virt_of_real(void *ud, uint32_t rpid) {
+  const struct keeper_ctx *k = (const struct keeper_ctx *)ud;
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    if (k->procs[i].in_use && k->procs[i].pid_real == rpid) return k->procs[i].pid_virt;
+  }
+  return 0u;
+}
+
+/* The files of /proc about one process; 0 when the path is none of them. */
+static int proc_text_of(struct keeper_ctx *k, struct keeper_vfd_slot *vs, uint32_t vpid, double up) {
+  const char *file = strrchr(vs->path, '/') + 1;
+  struct timespec boot;
+  clock_gettime(CLOCK_BOOTTIME, &boot);
+  double since_boot = (double)boot.tv_sec + (double)boot.tv_nsec / 1e9 - up;
+  struct proc_text_who w = { vs->owner_rpid, vpid, 0u, vpid, vpid, 0u, '\0', NULL, NULL,
+                             (int64_t)(since_boot * (double)sysconf(_SC_CLK_TCK)), k->root_real, virt_of_real, k };
+  uint32_t uids[4] = { 0u, 0u, 0u, 0u }, gids[4] = { 0u, 0u, 0u, 0u };
+  w.uids = uids;
+  w.gids = gids;
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    const struct keeper_proc_slot *ps = &k->procs[i];
+    if (!ps->in_use || ps->pid_virt != vpid) continue;
+    w.rpid = ps->pid_real;
+    w.ppid = ps->ppid_virt;
+    if (ps->pgid_virt) w.pgid = ps->pgid_virt;
+    if (ps->sid_virt) w.sid = ps->sid_virt;
+    uids[0] = ps->uid; uids[1] = ps->euid; uids[2] = ps->suid; uids[3] = ps->fsuid;
+    gids[0] = ps->gid; gids[1] = ps->egid; gids[2] = ps->sgid; gids[3] = ps->fsgid;
+    break;
+  }
+  const struct vptrace_entry *vp = vptrace_find_by_tracee(k, vpid);
+  if (vp) w.tracer = vp->tracer_vpid;
+  if (vp && vp->state == VPTRACE_STATE_STOPPED) w.state = 't';
+  else w.state = cgs_visible_state(k->cg, w.rpid, w.rpid ? proc_read_state_char((pid_t)w.rpid) : '\0');
+  if (w.rpid == vs->owner_rpid) w.state = 'R'; /* whoever reads this runs; it waits only for this answer */
+  cg_buf_free(&vs->cg_text);
+  if (proc_text(&vs->cg_text, &w, file) != 0) return 0;
+  vs->content_len = (uint32_t)vs->cg_text.len;
+  return 1;
+}
+
 static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *vs) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -5138,21 +5176,8 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   if (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9') {
     want_vpid = (uint32_t)strtoul(vs->path + 6, NULL, 10);
   }
-  uint32_t target_rpid = vs->owner_rpid;
-  uint32_t ppid = 0u, pgid = want_vpid, sid = want_vpid;
-  uint32_t uids[4] = {0u, 0u, 0u, 0u}, gids[4] = {0u, 0u, 0u, 0u};
-  for (uint32_t i = 0; i < k->procs_cap; i++) {
-    if (k->procs[i].in_use && k->procs[i].pid_virt == want_vpid) {
-      target_rpid = k->procs[i].pid_real;
-      ppid = k->procs[i].ppid_virt;
-      pgid = k->procs[i].pgid_virt ? k->procs[i].pgid_virt : want_vpid;
-      sid = k->procs[i].sid_virt ? k->procs[i].sid_virt : want_vpid;
-      const struct keeper_proc_slot *ps = &k->procs[i];
-      uids[0] = ps->uid; uids[1] = ps->euid; uids[2] = ps->suid; uids[3] = ps->fsuid;
-      gids[0] = ps->gid; gids[1] = ps->egid; gids[2] = ps->sgid; gids[3] = ps->fsgid;
-      break;
-    }
-  }
+  int of_process = strncmp(vs->path, "/proc/self/", 11) == 0 || (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9');
+  if (of_process && proc_text_of(k, vs, want_vpid, up)) return;
 
   int n = 0;
   if (strcmp(vs->path, "/proc/ayana/ctl") == 0) {
@@ -5169,17 +5194,33 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   } else if (strcmp(vs->path, "/proc/uptime") == 0) {
     n = snprintf(vs->content, sizeof(vs->content), "%.2f %.2f\n", up, up * 2.0);
   } else if (strcmp(vs->path, "/proc/loadavg") == 0) {
-    n = snprintf(vs->content, sizeof(vs->content), "0.05 0.03 0.01 1/%u %u\n", alive, vs->owner_vpid);
+    struct sysinfo si;
+    double one = 65536.0;
+    if (sysinfo(&si) != 0) memset(&si, 0, sizeof(si));
+    n = snprintf(vs->content, sizeof(vs->content), "%.2f %.2f %.2f 1/%u %u\n", (double)si.loads[0] / one,
+                 (double)si.loads[1] / one, (double)si.loads[2] / one, alive, vs->owner_vpid);
   } else if (strcmp(vs->path, "/proc/stat") == 0) {
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpu < 1) ncpu = 1;
     if (ncpu > 32) ncpu = 32;
+    /* Android does not tell how busy the processors are, so it is what the container has used.
+     * Never less than before: a process nobody has waited for takes its time with it. */
+    uint64_t user = 0ULL, sys = 0ULL;
+    for (uint32_t i = 0u; i < k->procs_cap; i++) {
+      if (k->procs[i].in_use && (k->procs[i].flags & AYANA_SHPROC_F_ALIVE)) proc_text_times(k->procs[i].pid_real, &user, &sys);
+    }
+    if (user > k->cpu_user) k->cpu_user = user;
+    if (sys > k->cpu_sys) k->cpu_sys = sys;
+    uint64_t all = (uint64_t)(up * (double)sysconf(_SC_CLK_TCK)) * (uint64_t)ncpu, busy = k->cpu_user + k->cpu_sys;
+    uint64_t idle = (all > busy) ? all - busy : 0ULL;
     size_t pos = 0;
-    pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
-                            "cpu  10 0 10 1000 0 0 0 0 0 0\n");
-    for (long c = 0; c < ncpu && pos + 64u < sizeof(vs->content); c++) {
-      pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
-                              "cpu%ld 2 0 2 200 0 0 0 0 0 0\n", c);
+    pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos, "cpu  %llu 0 %llu %llu 0 0 0 0 0 0\n",
+                            (unsigned long long)k->cpu_user, (unsigned long long)k->cpu_sys, (unsigned long long)idle);
+    for (long c = 0; c < ncpu && pos + 96u < sizeof(vs->content); c++) {
+      uint64_t cn = (uint64_t)ncpu;
+      pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos, "cpu%ld %llu 0 %llu %llu 0 0 0 0 0 0\n", c,
+                              (unsigned long long)(k->cpu_user / cn), (unsigned long long)(k->cpu_sys / cn),
+                              (unsigned long long)(idle / cn));
     }
     pos += (size_t)snprintf(vs->content + pos, sizeof(vs->content) - pos,
                             "btime %lld\nprocesses %u\nprocs_running 1\nprocs_blocked 0\n",
@@ -5234,115 +5275,6 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
                     "4 3 0:4 %s /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate\n",
                     cg_root);
     }
-  } else if (strstr(vs->path, "/status") != NULL) {
-    char comm[32] = "ayana-proc";
-    if (target_rpid > 0u) {
-      char cpath[64];
-      snprintf(cpath, sizeof(cpath), "/proc/%u/comm", target_rpid);
-      int cfd2 = open(cpath, O_RDONLY | O_CLOEXEC);
-      if (cfd2 >= 0) {
-        ssize_t cn = read(cfd2, comm, sizeof(comm) - 1u);
-        close(cfd2);
-        if (cn > 0) {
-          while (cn > 0 && (comm[cn - 1] == '\n' || comm[cn - 1] == '\0')) cn--;
-          comm[cn] = '\0';
-          if (cn == 0) snprintf(comm, sizeof(comm), "ayana-proc");
-        }
-      }
-    }
-    struct vptrace_entry *vp_st = vptrace_find_by_tracee(k, want_vpid);
-    uint32_t tracer_vpid = vp_st ? vp_st->tracer_vpid : 0u;
-    char stc = (vp_st && vp_st->state == VPTRACE_STATE_STOPPED)
-                   ? 't'
-                   : ((target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0');
-    if (!vp_st || vp_st->state != VPTRACE_STATE_STOPPED) stc = cgs_visible_state(k->cg, target_rpid, stc);
-    const char *st_label = proc_state_label(stc);
-    n = snprintf(vs->content, sizeof(vs->content),
-                 "Name:\t%s\n"
-                 "State:\t%s\n"
-                 "Tgid:\t%u\n"
-                 "Pid:\t%u\n"
-                 "PPid:\t%u\n"
-                 "TracerPid:\t%u\n"
-                 "Uid:\t%u\t%u\t%u\t%u\n"
-                 "Gid:\t%u\t%u\t%u\t%u\n"
-                 "NStgid:\t%u\n"
-                 "NSpid:\t%u\n"
-                 "NSpgid:\t%u\n"
-                 "NSsid:\t%u\n"
-                 "NoNewPrivs:\t0\n"
-                 "Seccomp:\t0\n"
-                 "Seccomp_filters:\t0\n",
-                 comm, st_label, want_vpid, want_vpid, ppid, tracer_vpid,
-                 uids[0], uids[1], uids[2], uids[3], gids[0], gids[1], gids[2], gids[3],
-                 want_vpid, want_vpid, pgid, sid);
-  } else if (strstr(vs->path, "/limits") != NULL) {
-    n = snprintf(vs->content, sizeof(vs->content),
-                 "Limit                     Soft Limit           Hard Limit           Units     \n"
-                 "Max cpu time              unlimited            unlimited            seconds   \n"
-                 "Max file size             unlimited            unlimited            bytes     \n"
-                 "Max data size             unlimited            unlimited            bytes     \n"
-                 "Max stack size            8388608              unlimited            bytes     \n"
-                 "Max open files            1024                 4032                 files     \n"
-                 "Max address space         unlimited            unlimited            bytes     \n");
-  } else if (strstr(vs->path, "/maps") != NULL) {
-    size_t pos = 0;
-    if (target_rpid > 0u) {
-      char mpath[64];
-      snprintf(mpath, sizeof(mpath), "/proc/%u/maps", target_rpid);
-      FILE *fp = fopen(mpath, "r");
-      if (fp) {
-        char line[1024];
-        size_t rlen = strlen(k->root_real);
-        while (fgets(line, sizeof(line), fp)) {
-          unsigned long long lo = 0, hi = 0;
-          if (sscanf(line, "%llx-%llx", &lo, &hi) == 2) {
-            if (lo < 0x7f40000000ULL && hi > 0x7f00000000ULL) continue;
-          }
-          if (rlen > 1u) {
-            char *hit = strstr(line, k->root_real);
-            if (hit && (hit[rlen] == '/' || hit[rlen] == '\n' || hit[rlen] == '\0')) {
-              memmove(hit, hit + rlen, strlen(hit + rlen) + 1u);
-            }
-          }
-          size_t ll = strlen(line);
-          if (pos + ll >= sizeof(vs->content)) break;
-          memcpy(vs->content + pos, line, ll);
-          pos += ll;
-        }
-        fclose(fp);
-      }
-    }
-    vs->content[pos] = '\0';
-    n = (int)pos;
-  } else if (strstr(vs->path, "/stat") != NULL) {
-    char comm[32] = "ayana-proc";
-    if (target_rpid > 0u) {
-      char cpath[64];
-      snprintf(cpath, sizeof(cpath), "/proc/%u/comm", target_rpid);
-      int cfd2 = open(cpath, O_RDONLY | O_CLOEXEC);
-      if (cfd2 >= 0) {
-        ssize_t cn = read(cfd2, comm, sizeof(comm) - 1u);
-        close(cfd2);
-        if (cn > 0) {
-          while (cn > 0 && (comm[cn - 1] == '\n' || comm[cn - 1] == '\0')) cn--;
-          comm[cn] = '\0';
-          if (cn == 0) snprintf(comm, sizeof(comm), "ayana-proc");
-        }
-      }
-    }
-    struct vptrace_entry *vp_st2 = vptrace_find_by_tracee(k, want_vpid);
-    char stc = (vp_st2 && vp_st2->state == VPTRACE_STATE_STOPPED)
-                   ? 't'
-                   : ((target_rpid > 0u) ? proc_read_state_char((pid_t)target_rpid) : '\0');
-    if (!vp_st2 || vp_st2->state != VPTRACE_STATE_STOPPED) stc = cgs_visible_state(k->cg, target_rpid, stc);
-    if (stc == '\0') stc = '?';
-    n = snprintf(vs->content, sizeof(vs->content),
-                 "%u (%s) %c %u %u %u 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                 want_vpid, comm, stc, ppid, pgid, sid);
-  } else if (strstr(vs->path, "/cmdline") != NULL) {
-    n = snprintf(vs->content, sizeof(vs->content), "ayana-proc");
-    if (n >= 0 && (size_t)n + 1u < sizeof(vs->content)) n++;
   } else {
     n = 0;
   }
@@ -5550,7 +5482,7 @@ static void control_line(struct keeper_ctx *k, char *line) {
     if (!keeper_cold_is_enabled(k->root_real)) {
       rc = 0;
       snprintf(out, sizeof(out), "off\n");
-    } else if (line[0] == 'a' && k->saved_work != 0ULL && keeper_work(k) == k->saved_work) {
+    } else if (line[0] == 'a' && k->saved_any && keeper_work(k) == k->saved_work) {
       rc = 0;
       snprintf(out, sizeof(out), "same\n");
     } else {
@@ -5566,14 +5498,22 @@ static void control_line(struct keeper_ctx *k, char *line) {
     }
   }
   if (rc != 0) snprintf(out, sizeof(out), "error %s\n", strerror(-rc));
-  ssize_t w = write(STDOUT_FILENO, out, strlen(out));
-  (void)w;
+  size_t len = strlen(out), at = 0u;
+  while (at < len) {
+    ssize_t w = write(STDOUT_FILENO, out + at, len - at);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) break; /* the app is gone */
+    at += (size_t)w;
+  }
 }
 
 static void control_read(struct keeper_ctx *k) {
   size_t at_len = k->control_len, room = sizeof(k->control_in) - 1u;
-  if (at_len >= room) at_len = 0u; /* no order is that long */
-  k->control_len = (uint32_t)at_len;
+  if (at_len >= room) { /* no order is that long: what is left of it is passed over too */
+    at_len = 0u;
+    k->control_len = 0u;
+    k->control_skip = 1;
+  }
   ssize_t n = read(STDIN_FILENO, k->control_in + at_len, room - at_len);
   if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
   if (n <= 0) { (void)epoll_ctl(k->ep_fd, EPOLL_CTL_DEL, STDIN_FILENO, NULL); return; }
@@ -5582,7 +5522,8 @@ static void control_read(struct keeper_ctx *k) {
   char *at = k->control_in, *nl;
   while ((nl = strchr(at, '\n')) != NULL) {
     *nl = '\0';
-    control_line(k, at);
+    if (!k->control_skip) control_line(k, at);
+    k->control_skip = 0;
     at = nl + 1;
   }
   k->control_len = (uint32_t)strlen(at);
@@ -5912,7 +5853,8 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       uint32_t send_n = (want < avail) ? want : avail;
       if (!use_off) vs->offset = off + send_n;
       rep.val0 = send_n;
-      send_reply_io(cfd, &rep, send_n ? (vs->content + off) : NULL, send_n, -1);
+      const char *text = vs->cg_text.p ? vs->cg_text.p : vs->content;
+      send_reply_io(cfd, &rep, send_n ? (text + off) : NULL, send_n, -1);
       break;
     }
 

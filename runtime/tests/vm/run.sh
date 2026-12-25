@@ -12,14 +12,14 @@ mkdir -p $B/files
 for f in $HERE/*.c; do
   aarch64-linux-gnu-gcc -std=gnu11 -static -O2 -Wall -Wextra -Werror -o "$B/files/$(basename "$f" .c)" "$f"
 done
-cp $HERE/scenarios/*.py $B/files/
+cp $HERE/scenarios/*.py ../app/src/main/assets/ayana $B/files/
 
 machine() {
   local s=$1 w; w=$(mktemp -d "$B/run.$s.XXXX")
   mkdir -p "$w/ov/files"
   cp $B/files/* "$w/ov/files/"
   cp $HERE/vm.sh "$w/ov/"
-  cp $B/bin/libayanart.so "$w/ov/rt"; cp $B/bin/libayanakeeper.so "$w/ov/keeper"
+  cp $B/bin/libayanart.so "$w/ov/rt"; cp $B/bin/libayanakeeper.so "$w/ov/keeper"; cp $B/bin/libayanacensus.so "$w/ov/census"
   cp $B/files/asuser "$w/ov/"
   if grep -q '^# outside' "$HERE/scenarios/$s.sh"; then cp "$HERE/scenarios/$s.sh" "$w/ov/outside.sh"
   else cp "$HERE/scenarios/$s.sh" "$w/ov/scenario.sh"; fi

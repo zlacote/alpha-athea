@@ -21,6 +21,8 @@ Ayana runs this Linux on your phone. This command looks after it.
   ayana snapshot ...       Saved states of your programs, to go on from after Android closes the app
   ayana android ...        Run a command of Android itself, outside this Linux
   ayana cache ...          Notes Ayana keeps on programs so that they start faster
+  ayana version            The version of Ayana, and of the Linux in it
+  ayana debug ...          For looking into Ayana itself; not needed in daily use
 
   ayana help <word>        More about one of these, with examples
 TEXT
@@ -28,11 +30,13 @@ TEXT
     status)
         cat <<'TEXT'
 ayana status
-    What is running in this Linux right now, how full Ayana's tables are, and how much room its
-    snapshots and cache take on the phone.
+    What is running in this Linux right now, how much room is left on the phone, and how much of it
+    Ayana's snapshots and cache take.
 
 ayana status --raw
-    The same as name=value lines, for scripts.
+    The same for scripts, one name=value a line. In procs, vfds, ports and unix the value is the number
+    in use now, a slash, and the most there can be (vfds are files Ayana makes up, as those in /proc;
+    unix are named local sockets). Sizes are in bytes.
 TEXT
         ;;
     snapshot)
@@ -53,10 +57,11 @@ TEXT
     android)
         cat <<'TEXT'
 Runs a command of Android itself. It works outside this Linux, with the rights of the Ayana app, so
-some commands are refused by Android. In a tab `ayana/android` does the same.
+some commands are refused by Android. Typed in a tab, `ayana/android` is short for it; a script
+has to say `ayana android`.
 
   ayana android info               This phone: model, Android version, what is allowed to Ayana
-  ayana android list               All commands Android has here
+  ayana android list               The commands Android has here, as far as it lets Ayana see them
   ayana android getprop ro.product.model
   ayana android am start -a android.intent.action.VIEW -d https://example.org
 TEXT
@@ -72,13 +77,14 @@ TEXT
         ;;
     debug)
         cat <<'TEXT'
-For looking into Ayana itself. Not needed in daily use.
+For looking into Ayana itself. A program that is held does nothing until it is let go on.
 
   ayana debug pageout           Ask every process to give memory back to Android
   ayana debug stop [pid]        Hold every process, or one, at its next system call
   ayana debug resume [pid]      Let them go on
 TEXT
         ;;
+    version) printf 'ayana version\n    The version of the Ayana app, and of the Linux in it.\n' ;;
     *) fail "there is no help on '$1'. See: ayana help" 2 ;;
     esac
 }
@@ -103,8 +109,11 @@ ask() {
 }
 
 size() {
-    awk -v b="$1" 'BEGIN { split("B KB MB GB TB", u); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }
-        printf(i == 1 ? "%d %s" : "%.1f %s", b, u[i]) }'
+    local b=$1 rest=0 i=0 unit=(B KB MB GB TB)
+    while [ "$b" -ge 1024 ] && [ $i -lt 4 ]; do
+        rest=$((b % 1024)) b=$((b / 1024)) i=$((i + 1))
+    done
+    if [ $i -eq 0 ]; then printf '%d B' "$b"; else printf '%d.%d %s' "$b" $((rest * 10 / 1024)) "${unit[i]}"; fi
 }
 
 # The value of a name in one line of name=value words.
@@ -116,6 +125,18 @@ field() {
     return 1
 }
 
+# "3/16384" in words.
+used() {
+    if [[ $1 == */* ]]; then printf '%s of at most %s' "${1%/*}" "${1#*/}"; else printf 'not known'; fi
+}
+
+version() {
+    local app=unknown
+    { IFS= read -r app; } 2>/dev/null </etc/ayana/version
+    printf 'Ayana %s\n' "$app"
+    (. /etc/os-release && printf '%s\n' "${PRETTY_NAME:-}") 2>/dev/null
+}
+
 status() {
     local raw key value
     local -A is=()
@@ -123,26 +144,27 @@ status() {
     while IFS='=' read -r key value; do
         [ -n "$key" ] && is[$key]=$value
     done <<<"$raw"
-    local up=${is[uptime_sec]%.*}
+    local up=${is[uptime_sec]:-0} room
+    up=${up%.*}
     printf 'Running for     %d h %02d min\n' $((up / 3600)) $((up % 3600 / 60))
-    printf 'Processes       %s of at most %s\n' "${is[procs]%/*}" "${is[procs]#*/}"
-    printf 'Open ports      %s of at most %s\n' "${is[ports]%/*}" "${is[ports]#*/}"
-    printf 'Snapshots       %s, %s\n' "${is[snapshots]}" "$(size "${is[snapshot_bytes]}")"
-    printf 'Start-up cache  %s programs, %s\n' "${is[cache_files]}" "$(size "${is[cache_bytes]}")"
+    printf 'Processes       %s\n' "$(used "${is[procs]:-}")"
+    printf 'Open ports      %s\n' "$(used "${is[ports]:-}")"
+    room=$(df -B1 --output=avail / 2>/dev/null | tail -n 1)
+    [[ $room =~ [0-9] ]] && printf 'Free room       %s\n' "$(size "$room")"
+    printf 'Snapshots       %s, %s\n' "${is[snapshots]:-0}" "$(size "${is[snapshot_bytes]:-0}")"
+    printf 'Start-up cache  %s programs, %s\n' "${is[cache_files]:-0}" "$(size "${is[cache_bytes]:-0}")"
 }
 
 cache() {
-    local cache_files=0 cache_bytes=0 cleared=0 bytes=0 answer
+    local answer
     case "${1:-}" in
     '')
         answer=$(ask cache stats) || exit $?
-        eval "$(printf '%s' "$answer" | grep -oE '(cache_files|cache_bytes)=[0-9]+')"
-        printf '%s programs noted, %s\n' "$cache_files" "$(size "$cache_bytes")"
+        printf '%s programs noted, %s\n' "$(field cache_files "$answer")" "$(size "$(field cache_bytes "$answer")")"
         ;;
     clear)
         answer=$(ask cache clear) || exit $?
-        eval "$(printf '%s' "$answer" | grep -oE '(cleared|bytes)=[0-9]+')"
-        printf 'Deleted %s, %s\n' "$cleared" "$(size "$bytes")"
+        printf 'Deleted %s, %s\n' "$(field cleared "$answer")" "$(size "$(field bytes "$answer")")"
         ;;
     *) fail "unknown: cache $1. See: ayana help cache" 2 ;;
     esac
@@ -154,16 +176,23 @@ ago() {
     else printf '%s h %02d min ago' $(($1 / 3600)) $(($1 % 3600 / 60)); fi
 }
 
-# The line about the snapshot there is; nothing without one.
+# Puts the line about the snapshot there is in $last; fails without one.
 newest() {
-    ask snapshot list | grep '^gen=' | tail -n 1
+    local list line
+    list=$(ask snapshot list) || exit $?
+    last=''
+    while IFS= read -r line; do
+        [[ $line == gen=* ]] && last=$line
+    done <<<"$list"
+    [ -n "$last" ]
 }
 
 show_snapshot() {
-    local last gen plan line
-    last=$(newest) || { printf 'There is no snapshot yet.\n'; return 0; }
+    local last gen plan line by='by Ayana itself'
+    newest || { printf 'There is no snapshot yet.\n'; return 0; }
     gen=$(field gen "$last")
-    printf 'Taken %s, %s\n' "$(ago "$(field age_sec "$last")")" "$(size "$(field file_bytes "$last")")"
+    [ "$(field by "$last")" = command ] && by='by ayana snapshot save'
+    printf 'Taken %s %s, %s\n' "$(ago "$(field age_sec "$last")")" "$by" "$(size "$(field file_bytes "$last")")"
     plan=$(ask snapshot plan "$gen") || exit $?
     if [[ $plan == *restorable=no* ]]; then
         plan=${plan%%$'\n'*}
@@ -191,10 +220,10 @@ snapshot() {
     save)
         last=$(ask snapshot save) || exit $?
         [ "$(field consistent "$last")" = yes ] || fail 'saved, but not every program could be stopped for it, so it cannot be gone on from. Try again'
-        printf 'Saved: %s programs, %s\n' "$(field procs "$last")" "$(size "$(field compressed_bytes "$last")")"
+        newest && printf 'Saved: %s programs, %s\n' "$(field procs "$last")" "$(size "$(field file_bytes "$last")")"
         ;;
     check)
-        last=$(newest) || fail 'there is no snapshot yet'
+        newest || fail 'there is no snapshot yet'
         ask snapshot verify "$(field gen "$last")" >/dev/null && printf 'The snapshot is whole.\n'
         ;;
     delete) ask snapshot delete all >/dev/null && printf 'Deleted.\n' ;;
@@ -246,6 +275,7 @@ case "$word" in
 '' | -h | --help) usage ;;
 help) usage "${1:-}" ;;
 status) if [ "${1:-}" = --raw ]; then ask status; else status; fi ;;
+version) version ;;
 snapshot | cache | debug | android) "$word" "$@" ;;
 *) fail "there is no '$word'. See: ayana help" 2 ;;
 esac

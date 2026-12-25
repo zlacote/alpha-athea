@@ -66,6 +66,21 @@ void cg_buf_free(struct cg_buf *b) {
   memset(b, 0, sizeof(*b));
 }
 
+void cg_add(struct cg_buf *b, const void *p, size_t n) {
+  if (!b || b->oom) return;
+  if (b->len + n + 1u > b->cap) {
+    size_t ncap = b->cap ? b->cap * 2u : 512u;
+    while (ncap < b->len + n + 1u) ncap *= 2u;
+    char *np = (char *)realloc(b->p, ncap);
+    if (!np) { b->oom = 1; return; }
+    b->p = np;
+    b->cap = ncap;
+  }
+  memcpy(b->p + b->len, p, n);
+  b->len += n;
+  b->p[b->len] = '\0';
+}
+
 void cg_printf(struct cg_buf *b, const char *fmt, ...) {
   if (!b || b->oom) return;
   for (;;) {
