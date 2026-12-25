@@ -120,7 +120,9 @@ static void blocked_read(int flags, const char *name) {
 static void storm(void) {
   g_hits = 0;
   handler(SIGALRM, count_only, SA_RESTART);
-  struct itimerval it = { { 0, 200 }, { 0, 200 } };
+  /* Not faster: with pointer authentication off, as it is where programs can be saved, the
+   * kernel switches it on and off again at each entry, which costs the emulator 14 us. */
+  struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
   setitimer(ITIMER_REAL, &it, NULL);
   pid_t me = getpid(), up = getppid();
   int fds[2], bad = 0;

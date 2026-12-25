@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -297,6 +298,9 @@ static pid_t start_child(const char *mode) {
   fflush(NULL);
   pid_t c = fork();
   if (c == 0) {
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); /* the keeper is no parent of ours */
+#endif
     dup2(p[1], 1);
     if (g_outside_pipe >= 0) dup2(g_outside_pipe, 100);
     execl(in_root("/bin/prog"), "prog", "--child", mode, g_root, (char *)NULL);
