@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui
 
+import iatheiya.ayana.screen.PointerMove
 import iatheiya.ayana.session.SearchHit
 import iatheiya.ayana.ui.main.WallpaperCache
 import iatheiya.ayana.ui.main.shrinkWallpaper
@@ -407,9 +408,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (workspace.state.value.settings.autoScrollOnSend) _jumpToBottom.tryEmit(Unit)
     }
 
-    /** A favourite into the composer, on a line of its own. */
+    /** A favourite into the composer, set apart from what is written there. */
     fun insertFavorite(text: String) {
-        workspace.insertOnNewLine(text)
+        workspace.insertApart(text)
         _selection.value = null
     }
 
@@ -443,16 +444,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun tapProgram(row: Int, col: Int) = workspace.tapProgram(row, col)
 
+    /** False when the program has no use for the right button. */
+    fun rightButton(move: PointerMove, row: Int, col: Int): Boolean = workspace.rightButton(move, row, col)
+
     fun scrollProgram(row: Int, col: Int, lines: Int) = workspace.scrollProgram(row, col, lines)
 
     /**
-     * The cursor keys. A program that reads every key gets their bytes. Otherwise they walk the
-     * sent commands (up and down) and move the caret in the composer (left and right).
+     * The cursor keys. They walk what was sent before (up and down) and move the caret in the
+     * composer (left and right), or go to a program that wants them (Workspace.arrowsAreComposers).
+     * The pages of a program that reads every key are always its own.
      */
     fun pressCursorKey(key: CursorKey) {
         val state = _state.value.workspace
         if (state.currentSessionId == null) return
-        if (workspace.takesKeys()) {
+        val page = key == CursorKey.PAGE_UP || key == CursorKey.PAGE_DOWN
+        if (if (page) workspace.takesKeys() else !workspace.arrowsAreComposers()) {
             sendDirectText(key.sequence)
             return
         }
@@ -585,7 +591,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             AyanaLog.log("attach", "copied ${imported.size} file(s) for \"$action\"")
             val line = Attachments.combined(action, imported)
             withContext(Dispatchers.Main) {
-                if (action == Attachments.PATH) workspace.placePath(line) else workspace.placeCommand(line)
+                if (action == Attachments.PATH) workspace.insertApart(line) else workspace.placeCommand(line)
+                _selection.value = null
             }
         }
     }

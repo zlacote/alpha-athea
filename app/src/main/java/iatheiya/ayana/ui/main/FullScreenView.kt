@@ -33,11 +33,14 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -47,6 +50,8 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalHapticFeedback
+import iatheiya.ayana.screen.PointerMove
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
@@ -87,6 +92,8 @@ fun FullScreenView(
     onAreaResized: (rows: Int, cols: Int) -> Unit,
     /** A finger tapped a cell. */
     onTap: (row: Int, col: Int) -> Unit,
+    /** A finger held on a cell is the right button; false when the program has no use for one. */
+    onRightButton: (move: PointerMove, row: Int, col: Int) -> Boolean,
     /** A finger on a cell moved the text by so many lines, towards its end if positive. */
     onScroll: (row: Int, col: Int, lines: Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -167,6 +174,8 @@ fun FullScreenView(
     }
 
     val tap = rememberUpdatedState(onTap)
+    val rightButton = rememberUpdatedState(onRightButton)
+    val haptic = LocalHapticFeedback.current
     val scroll = rememberUpdatedState(onScroll)
     val touch = Modifier.pointerInput(program.frames) {
         coroutineScope {
@@ -180,8 +189,9 @@ fun FullScreenView(
                 val shown = frame.value
                 if (shown.cols == 0 || shown.lines.isEmpty()) return@awaitEachGesture
                 // Beside the grid, which seldom fills the room exactly, counts as the cell next to it.
-                val row = (down.position.y / cells.cellHeight).toInt().coerceIn(0, shown.lines.size - 1)
-                val col = ((down.position.x - left) / cells.cellWidth).toInt().coerceIn(0, shown.cols - 1)
+                fun cellAt(at: Offset) = (at.y / cells.cellHeight).toInt().coerceIn(0, shown.lines.size - 1) to
+                    ((at.x - left) / cells.cellWidth).toInt().coerceIn(0, shown.cols - 1)
+                val (row, col) = cellAt(down.position)
 
                 var rest = 0f
                 fun moved(by: Float) {
@@ -193,9 +203,34 @@ fun FullScreenView(
 
                 val speed = VelocityTracker()
                 speed.addPointerInputChange(down)
-                val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
+                var waiting = true
+                suspend fun AwaitPointerEventScope.slop() = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
                     change.consume()
                     moved(over)
+                }.also { waiting = false }
+                var drag = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { slop() }
+                if (waiting) {
+                    val finger = currentEvent.changes.singleOrNull()?.takeIf { it.id == down.id && !it.isConsumed }
+                    val still = finger != null && (finger.position - down.position).getDistance() < viewConfiguration.touchSlop
+                    if (still && !stopped && rightButton.value(PointerMove.DOWN, row, col)) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        var at = row to col
+                        try {
+                            do {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                change.consume()
+                                val now = cellAt(change.position)
+                                if (now != at) rightButton.value(PointerMove.HELD, now.first, now.second)
+                                at = now
+                            } while (change.pressed)
+                        } finally {
+                            // However the touch ends, the program is not left with a button down.
+                            rightButton.value(PointerMove.UP, at.first, at.second)
+                        }
+                        return@awaitEachGesture
+                    }
+                    drag = slop()
                 }
                 if (drag == null) {
                     // Lifted where it came down, and not at once taken for something else. A touch

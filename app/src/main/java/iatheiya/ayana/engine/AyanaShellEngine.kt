@@ -1,13 +1,14 @@
 package iatheiya.ayana.engine
 
+import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import iatheiya.ayana.core.terminal.EngineEvent
 import iatheiya.ayana.core.terminal.TerminalEngine
 import iatheiya.ayana.data.DEFAULT_SHELL_PATH
 import iatheiya.ayana.util.AyanaLog
 import iatheiya.ayana.util.dropOldestSharedFlow
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -57,7 +58,12 @@ internal class AyanaShellEngine(
     private val exitReported = AtomicBoolean(false)
 
     private val ioLock = Any()
-    private val pendingWrites = ByteArrayOutputStream()
+
+    /**
+     * What is still to be written. One thread writes it, in order, once the shell is there: a
+     * program that does not read holds up that thread alone, never the one who typed.
+     */
+    private val toWrite = LinkedBlockingQueue<ByteArray>()
     private var lastRows: Int = 24
     private var lastCols: Int = 80
 
@@ -77,16 +83,7 @@ internal class AyanaShellEngine(
 
     override fun write(data: ByteArray) {
         if (data.isEmpty() || !_isAlive.value || terminated.get()) return
-        val fd = synchronized(ioLock) {
-            val liveFd = masterFd
-            if (liveFd < 0) {
-                pendingWrites.write(data)
-            }
-            liveFd
-        }
-        if (fd >= 0) {
-            writeToMaster(fd, data)
-        }
+        toWrite.put(data)
     }
 
     override fun resize(rows: Int, cols: Int) {
@@ -158,14 +155,11 @@ internal class AyanaShellEngine(
 
             val fd = handle[0]
             val pid = handle[1]
-            val queued: ByteArray
             val curRows: Int
             val curCols: Int
             synchronized(ioLock) {
                 masterFd = fd
                 childPid = pid
-                queued = pendingWrites.toByteArray()
-                pendingWrites.reset()
                 curRows = lastRows
                 curCols = lastCols
             }
@@ -176,9 +170,8 @@ internal class AyanaShellEngine(
                 if (curRows != rows || curCols != cols) {
                     runCatching { PtyBridge.resizePty(fd, pid, curRows, curCols) }
                 }
-                if (queued.isNotEmpty()) {
-                    writeToMaster(fd, queued)
-                }
+                val own = ParcelFileDescriptor.fromFd(fd)
+                Thread({ own.use(::writeLoop) }, "ayana-pty-writer").start()
             }
 
             AyanaLog.log("shell", "container shell running, pid $pid")
@@ -256,11 +249,16 @@ internal class AyanaShellEngine(
         "ENV=$CONTAINER_BASHRC",
     )
 
-    private fun writeToMaster(fd: Int, data: ByteArray) {
-        try {
-            PtyBridge.writePty(fd, data)
-        } catch (e: Exception) {
-            AyanaLog.error("shell", "could not send input to the shell", e)
+    /** [master] is this thread's own, so that it stays the terminal while a write is waiting. */
+    private fun writeLoop(master: ParcelFileDescriptor) {
+        while (true) {
+            val data = toWrite.take()
+            if (data === NO_MORE || exitReported.get()) return
+            try {
+                PtyBridge.writePty(master.fd, data)
+            } catch (e: Exception) {
+                AyanaLog.error("shell", "could not send input to the shell", e)
+            }
         }
     }
 
@@ -304,6 +302,7 @@ internal class AyanaShellEngine(
                 f
             }
             if (fd >= 0) {
+                toWrite.put(NO_MORE)
                 runCatching { PtyBridge.closePty(fd) }
             }
         }
@@ -315,5 +314,6 @@ internal class AyanaShellEngine(
         const val CONTAINER_BASHRC = "/etc/ayana/bashrc"
         const val READ_BUFFER_SIZE = 8192
         const val EVENT_BUFFER = 256
+        val NO_MORE = ByteArray(0)
     }
 }

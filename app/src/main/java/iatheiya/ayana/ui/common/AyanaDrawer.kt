@@ -203,7 +203,8 @@ fun AyanaDrawer(
 /** The drawer around this content, for what must keep its swipes from it ([AyanaDrawerState.swipeOwners]). */
 val LocalAyanaDrawer = compositionLocalOf<AyanaDrawerState?> { null }
 
-private const val SCRIM_ALPHA = 0.4f
+/** Deep enough to be seen on a screen that is mostly black: what is lit on it goes clearly down. */
+private const val SCRIM_ALPHA = 0.7f
 
 /** The least a back gesture closes the drawer to while it lasts. */
 private const val FOLLOW_FLOOR = 0.001f

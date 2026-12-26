@@ -6,16 +6,17 @@ package iatheiya.ayana.core.terminal
  */
 interface SessionSnapshots {
 
-    enum class Result {
-        Saved,
+    sealed interface Result {
+        /** It takes [bytes] of storage. */
+        data class Saved(val bytes: Long) : Result
 
         /** Nothing has run since the last one, which is still good. */
-        Same,
+        data object Same : Result
 
         /** The user has switched them off. */
-        Off,
+        data object Off : Result
 
-        Failed,
+        data object Failed : Result
     }
 
     /** The chats whose programs the last snapshot can bring back. */

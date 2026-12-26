@@ -16,6 +16,7 @@ import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.provider.OpenableColumns
@@ -33,6 +34,7 @@ import iatheiya.ayana.R
 import iatheiya.ayana.util.copyToClipboard
 import iatheiya.ayana.util.notificationsAllowed
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -92,9 +94,9 @@ internal class PhoneFunctions(private val app: Application, private val containe
             "notify" -> notice(needed(first, "a title"), words.getOrNull(2), openAyana()).let { "" }
             "toast" -> onMain { Toast.makeText(app, needed(first, "a text"), Toast.LENGTH_LONG).show() }.let { "" }
             "share-text" -> send(shareText(needed(first, "a text")), "Share")
-            "share-file" -> send(shareFile(real(first)), "Share")
-            "open-link" -> send(Intent(Intent.ACTION_VIEW, Uri.parse(needed(first, "a link"))), first.orEmpty())
-            "open-file" -> send(openFile(real(first)), "Open ${real(first).name}")
+            "share-file" -> send(shareFile(real(first), nameIn(first)), "Share")
+            "open-link" -> send(Intent(Intent.ACTION_VIEW, link(first)), first.orEmpty())
+            "open-file" -> send(openFile(real(first), nameIn(first)), "Open ${nameIn(first)}")
             "pick" -> pick(real(first))
             "vibrate" -> vibrate(first).let { "" }
             "light" -> light(first).let { "" }
@@ -122,14 +124,21 @@ internal class PhoneFunctions(private val app: Application, private val containe
 
     // ------------------------------------------------------------ files
 
-    /** Where a file of the container is on the phone. The command has followed the links in [path]. */
-    private fun real(path: String?): File {
-        val named = needed(path, "a file")
-        return if (SHARED_WITH_ANDROID.any { named == it || named.startsWith("$it/") }) File(named) else File(containerRoot, named)
+    private fun real(path: String?): File =
+        place(containerRoot, needed(path, "a file")) ?: throw Refused("$path is not a file of the container")
+
+    /** What the container calls it: on the phone's disk a file with several names has none of them. */
+    private fun nameIn(path: String?): String = path.orEmpty().trimEnd('/').substringAfterLast('/')
+
+    /** A link names something to look up, not a file: those have a command of their own. */
+    private fun link(text: String?): Uri {
+        val uri = Uri.parse(needed(text, "a link"))
+        if (uri.scheme?.lowercase() in setOf(null, "file", "content")) throw Refused("$text is not a link")
+        return uri
     }
 
-    private fun typeOf(file: File): String =
-        MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+    private fun typeOf(file: File, name: String): String =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
             ?: if (looksLikeText(file)) "text/plain" else "application/octet-stream"
 
     /** Files of a Linux often have no ending, or one Android does not know. */
@@ -140,24 +149,25 @@ internal class PhoneFunctions(private val app: Application, private val containe
     }
 
     /** The other app gets the file itself, not a copy, and only this one. */
-    private fun Intent.with(file: File, rights: Int): Intent {
-        if (!file.isFile) throw Refused("${file.name} is not a file")
-        val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file, file.name)
-        if (action == Intent.ACTION_VIEW) setDataAndType(uri, typeOf(file)) else setType(typeOf(file)).putExtra(Intent.EXTRA_STREAM, uri)
-        clipData = ClipData.newRawUri(file.name, uri)
+    private fun Intent.with(file: File, name: String, rights: Int): Intent {
+        if (!file.isFile) throw Refused("$name is not a file")
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file, name)
+        val type = typeOf(file, name)
+        if (action == Intent.ACTION_VIEW) setDataAndType(uri, type) else setType(type).putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(name, uri)
         return addFlags(rights)
     }
 
-    private fun shareFile(file: File) = Intent.createChooser(
-        Intent(Intent.ACTION_SEND).with(file, Intent.FLAG_GRANT_READ_URI_PERMISSION), null,
+    private fun shareFile(file: File, name: String) = Intent.createChooser(
+        Intent(Intent.ACTION_SEND).with(file, name, Intent.FLAG_GRANT_READ_URI_PERMISSION), null,
     )
 
     private fun shareText(text: String) = Intent.createChooser(
         Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null,
     )
 
-    private fun openFile(file: File) = Intent(Intent.ACTION_VIEW)
-        .with(file, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    private fun openFile(file: File, name: String) = Intent(Intent.ACTION_VIEW)
+        .with(file, name, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 
     /**
      * Shows another app. Android allows that only to an app that can be seen itself; from the
@@ -168,7 +178,7 @@ internal class PhoneFunctions(private val app: Application, private val containe
         if (from == null) {
             what.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             notice(title, app.getString(R.string.phone_tap), PendingIntent.getActivity(
-                app, noticeId.get(), what, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
+                app, noticeId.incrementAndGet(), what, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT,
             ))
             return "Ayana is not on the screen, so a notification offers it.\n"
         }
@@ -195,7 +205,11 @@ internal class PhoneFunctions(private val app: Application, private val containe
             launcher!!.launch(arrayOf("*/*"))
         }
         val uris = try {
-            while (!chosen.isDone && !from.isDestroyed) runCatching { chosen.get(1, TimeUnit.SECONDS) }
+            val until = SystemClock.elapsedRealtime() + PICK_MOST_MS
+            while (!chosen.isDone && !from.isDestroyed) {
+                if (SystemClock.elapsedRealtime() > until) throw Refused("nobody chose for ${PICK_MOST_MS / 60_000} minutes")
+                runCatching { chosen.get(1, TimeUnit.SECONDS) }
+            }
             chosen.getNow(emptyList())
         } finally {
             main.post { launcher?.unregister() }
@@ -275,15 +289,16 @@ internal class PhoneFunctions(private val app: Application, private val containe
         val now = app.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             ?: throw Refused("Android does not say")
         val level = now.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / now.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-        val tenths = now.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+        val temperature = now.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
         val plugged = now.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-        return "level=$level\nplugged=${if (plugged) "yes" else "no"}\ntemperature=${tenths / 10}.${tenths % 10}\n"
+        return "level=$level\nplugged=${if (plugged) "yes" else "no"}\ntemperature=$temperature\n"
     }
 
     companion object {
         private const val CHANNEL = "from_programs"
         private const val FIRST_NOTICE_ID = 100
         private const val MAIN_WAIT_S = 10L
+        private const val PICK_MOST_MS = 600_000L
         private const val VIBRATE_MS = 300L
         private const val VIBRATE_MOST_MS = 10_000L
         private const val TEXT_PROBE_BYTES = 4096
@@ -291,6 +306,26 @@ internal class PhoneFunctions(private val app: Application, private val containe
         /** Folders the container has from Android as they are (the mount table of the runtime). */
         private val SHARED_WITH_ANDROID =
             listOf("/sdcard", "/storage", "/system", "/system_ext", "/product", "/vendor", "/odm", "/apex")
+
+        /**
+         * Where a file of the container is on the phone, or null when [named] leads out of it. The
+         * command has followed the links, so what is named is the place itself; the one link left on
+         * the disk stands for a hard link and is followed here.
+         */
+        internal fun place(root: File, named: String): File? {
+            val parts = named.split('/').filter { it.isNotEmpty() }
+            if (!named.startsWith("/") || parts.any { it == "." || it == ".." } || parts.firstOrNull() == OWN_FOLDER) return null
+            val clean = "/" + parts.joinToString("/")
+            if (SHARED_WITH_ANDROID.any { clean == it || clean.startsWith("$it/") }) return File(clean)
+            val inside = root.canonicalFile
+            val file = File(inside, clean)
+            val target = runCatching { Files.readSymbolicLink(file.toPath()).toString() }.getOrNull()
+            if (target?.startsWith(HARD_LINKS) == true) return File(inside, HARD_LINKS + target.substringAfterLast('/'))
+            return file.takeIf { it.canonicalPath == inside.path || it.canonicalPath.startsWith(inside.path + "/") }
+        }
+
+        private const val OWN_FOLDER = ".ayana"
+        private const val HARD_LINKS = "/$OWN_FOLDER/hl/"
 
         /** A name nothing in [folder] has: `photo.jpg`, `photo-2.jpg`, ... */
         internal fun free(folder: File, name: String): File {

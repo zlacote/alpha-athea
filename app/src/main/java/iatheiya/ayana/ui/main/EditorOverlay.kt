@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import iatheiya.ayana.R
+import iatheiya.ayana.session.listAfterBreak
 import iatheiya.ayana.ui.common.TextFollowEffect
 import iatheiya.ayana.ui.common.rememberTextFollow
 import iatheiya.ayana.ui.common.take
@@ -48,7 +49,8 @@ import iatheiya.ayana.ui.theme.MessageStyle
  * Full-screen editing surface, chat-app style: plain text over the whole canvas, a collapse
  * control top-right, send bottom-right. It opens with the cursor (or the selection) where it was
  * in the composer. Enter always starts a new line here, whatever it does in the composer: this
- * is where long commands are written.
+ * is where long commands are written. Markdown shows as it is meant (see [MarkdownLook]), and a
+ * list goes on by itself from line to line.
  */
 @Composable
 fun EditorOverlay(
@@ -113,12 +115,15 @@ fun EditorOverlay(
                 value = value.copy(selection = stretched)
                 onSelectionChange(stretched)
             }
+            val codeBackground = MaterialTheme.colorScheme.surfaceVariant
+            val signs = MaterialTheme.colorScheme.onSurfaceVariant
             BasicTextField(
                 value = value,
                 onValueChange = { raw ->
                     // A selection carried on past an edge, or stretched by a finger, is the
                     // finger's; the field's own idea of it is left out.
-                    val next = follow.take(value, raw) ?: return@BasicTextField
+                    val taken = follow.take(value, raw) ?: return@BasicTextField
+                    val next = listGoneOn(value, taken) ?: taken
                     val changed = next.text != value.text
                     value = next
                     if (changed) {
@@ -141,6 +146,7 @@ fun EditorOverlay(
                     .heightIn(min = viewport - Ui.spaceS * 2)
                     .focusRequester(focus),
                 textStyle = MessageStyle.copy(color = MaterialTheme.colorScheme.onBackground),
+                visualTransformation = remember(codeBackground, signs) { MarkdownLook(codeBackground, signs) },
                 onTextLayout = follow::laidOut,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = KeyboardOptions(
@@ -175,3 +181,14 @@ fun EditorOverlay(
 
 /** The right-hand lane the text leaves free for the collapse and send buttons. */
 private val EDITOR_LANE = Ui.sendButtonInset + Ui.composerButtonSize + Ui.spaceL
+
+/** The list item that a line break just typed begins or ends; null when [now] is anything else. */
+private fun listGoneOn(before: TextFieldValue, now: TextFieldValue): TextFieldValue? {
+    val cursor = now.selection.start
+    val from = before.selection.min
+    val typedBreak = now.selection.collapsed && cursor == from + 1 && now.text.getOrNull(from) == '\n' &&
+        now.text.length == before.text.length - before.selection.length + 1 &&
+        now.text.regionMatches(0, before.text, 0, from)
+    if (!typedBreak) return null
+    return listAfterBreak(now.text, cursor)?.let { TextFieldValue(it.text, TextRange(it.cursor)) }
+}

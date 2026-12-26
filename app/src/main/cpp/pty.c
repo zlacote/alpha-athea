@@ -5,16 +5,21 @@
  * in the child, switches to the requested working directory, and execve()s the
  * container runtime (libayanart.so) directly with caller-supplied argv and envp.
  *
+ * The child keeps nothing but its terminal: sockets and files of the app that
+ * are open without close-on-exec would otherwise reach every program inside.
+ *
  * Echo is disabled on the master side so Ayana's UI renders command bubbles
  * without duplicated input while interactive bash emits OSC 133/7 marks.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <pty.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -62,6 +67,32 @@ static void free_string_array(char **vec) {
         free(vec[i]);
     }
     free(vec);
+}
+
+/*
+ * Runs between fork and exec, so only plain system calls: close() of the C
+ * library would check who owns the descriptor. Closing while reading the
+ * directory is fine, entries are looked up by number.
+ */
+static void close_above_stderr(void) {
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return;
+    char buf[2048] __attribute__((aligned(8)));
+    long n;
+    while ((n = syscall(__NR_getdents64, dir, buf, sizeof(buf))) > 0) {
+        for (long at = 0; at + 19 < n;) {
+            unsigned short len;
+            memcpy(&len, buf + at + 16, sizeof(len));
+            const char *name = buf + at + 19;
+            int fd = 0;
+            int number = name[0] >= '0' && name[0] <= '9';
+            for (const char *c = name; number && *c != '\0'; c++) fd = fd * 10 + (*c - '0');
+            if (number && fd > STDERR_FILENO && fd != dir) syscall(__NR_close, fd);
+            if (len == 0) break;
+            at += len;
+        }
+    }
+    syscall(__NR_close, dir);
 }
 
 JNIEXPORT jintArray JNICALL
@@ -139,6 +170,7 @@ Java_iatheiya_ayana_engine_PtyBridge_spawnPty(JNIEnv *env, jobject thiz,
         if (cwd_copy != NULL && chdir(cwd_copy) != 0) {
             /* Runtime falls back to container root if workDir is absent. */
         }
+        close_above_stderr();
         execve(exec_copy, argv, envp);
         _exit(127);
     }

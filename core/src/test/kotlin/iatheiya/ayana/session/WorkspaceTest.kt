@@ -77,12 +77,12 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `a prepared command waits in the composer on its own line`() = runTest {
+    fun `a prepared command waits in the composer set apart`() = runTest {
         val ws = workspace()
         ws.updateDraft("Something")
         ws.placeCommand("cp '/x/a.txt' ./")
 
-        assertEquals("Something\ncp '/x/a.txt' ./", ws.composer.value.draft)
+        assertEquals("Something\n\ncp '/x/a.txt' ./", ws.composer.value.draft)
         assertTrue(started.single().written.isEmpty())
     }
 
@@ -98,12 +98,32 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `a path goes after a space on the same line`() = runTest {
+    fun `the arrows walk what was sent unless a program chooses with them`() = runTest {
         val ws = workspace()
-        ws.updateDraft("ls")
-        ws.placePath("'/data/a b.txt'")
-
-        assertEquals("ls '/data/a b.txt'", ws.composer.value.draft)
+        val shell = started.single()
+        suspend fun prints(text: String) {
+            shell.printOutput(text)
+            advanceTimeBy(200)
+            runCurrent()
+        }
+        shell.readsLines = true
+        assertTrue(ws.arrowsAreComposers())
+        // A program that reads every key and waits for a line, its cursor in sight.
+        shell.readsLines = false
+        prints(">>> ")
+        assertTrue(ws.arrowsAreComposers())
+        // One that lets the user choose.
+        prints("\u001B[?25l")
+        assertTrue(!ws.arrowsAreComposers())
+        ws.updateDraft("half a word")
+        assertTrue(ws.arrowsAreComposers())
+        ws.updateDraft("")
+        prints("\u001B[?25h\u001B[?1049h")
+        assertTrue(!ws.arrowsAreComposers())
+        // What was sent to it is there to bring back.
+        ws.updateDraft("a question")
+        ws.sendDraft()
+        assertEquals("a question", ws.commandHistory().last())
     }
 
     @Test
@@ -500,15 +520,15 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `a favourite goes on a line of its own`() = runTest {
+    fun `a favourite is set apart from what is written`() = runTest {
         val ws = workspace()
-        ws.insertOnNewLine("ls")
+        ws.insertApart("ls")
         assertEquals("ls", ws.composer.value.draft)
-        ws.insertOnNewLine("pwd")
-        assertEquals("ls\npwd", ws.composer.value.draft)
+        ws.insertApart("pwd")
+        assertEquals("ls\n\npwd", ws.composer.value.draft)
         ws.updateDraft("echo\n")
-        ws.insertOnNewLine("date")
-        assertEquals("echo\ndate", ws.composer.value.draft)
+        ws.insertApart("date")
+        assertEquals("echo\n\ndate", ws.composer.value.draft)
     }
 
     @Test
@@ -542,7 +562,7 @@ class WorkspaceTest {
         override fun savedSessions(): Set<Long> = saved
         override fun save(ifUsed: Boolean): SessionSnapshots.Result {
             asked += ifUsed
-            return if (ifUsed) SessionSnapshots.Result.Same else SessionSnapshots.Result.Saved
+            return if (ifUsed) SessionSnapshots.Result.Same else SessionSnapshots.Result.Saved(0L)
         }
     }
 
@@ -632,6 +652,17 @@ class WorkspaceTest {
         assertNotNull(shown.fullScreen)
         ws.sendRaw("\u001B[A")
         assertEquals("\u001BOA", started.single().written.last())
+        // It is made to draw everything again once it is there to do so.
+        val rows = started.single().sizes
+        rows.clear()
+        advanceTimeBy(1_000)
+        assertEquals(2, rows.size)
+        assertEquals(rows[0] + 1, rows[1])
+        advanceTimeBy(800)
+        assertEquals(3, rows.size)
+        started.single().printOutput("GNU nano")
+        advanceTimeBy(60_000)
+        assertEquals(4, rows.size)
         // It ends as it would have.
         started.single().printOutput("\u001B[?1049l\u001B]133;D;0\u0007")
         advanceTimeBy(200)
@@ -673,7 +704,10 @@ class WorkspaceTest {
             written += data.decodeToString()
         }
 
-        override fun resize(rows: Int, cols: Int) = Unit
+        val sizes = mutableListOf<Int>()
+        override fun resize(rows: Int, cols: Int) {
+            sizes += rows
+        }
 
         override fun terminate() {
             alive.value = false
@@ -902,6 +936,23 @@ class WorkspaceTest {
         advanceTimeBy(1)
         assertEquals(listOf(at), saves)
         assertNotNull(ws)
+    }
+
+    @Test
+    fun `big programs are saved less often`() = runTest {
+        val saves = mutableListOf<Long>()
+        val schedule = SnapshotSchedule({ saves += testScheduler.currentTime / 60_000L; SessionSnapshots.Result.Saved(200_000_000L) }, backgroundScope, StandardTestDispatcher(testScheduler), { true }, 0L) { testScheduler.currentTime }
+        advanceTimeBy(61 * 60_000L)
+        assertEquals(listOf(5L, 35L), saves)
+        schedule.left()
+        advanceTimeBy(30_000L)
+        assertEquals(3, saves.size)
+        // Back and away again at once: not before five minutes have passed.
+        schedule.left()
+        advanceTimeBy(4 * 60_000L)
+        assertEquals(3, saves.size)
+        advanceTimeBy(2 * 60_000L)
+        assertEquals(4, saves.size)
     }
 
     @Test

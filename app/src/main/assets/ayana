@@ -413,7 +413,9 @@ as_other() {
         if [ -n "$out" ]; then
             phone paste
         elif [ -n "$last" ]; then
-            phone copy "$(cat ${words[@]+"${words[@]}"})"
+            # Only the last line break goes; the shell's own way would take all of them.
+            real=$(cat ${words[@]+-- "${words[@]}"}; printf .) && real=${real%.}
+            phone copy "${real%$'\n'}"
         elif [ ${#words[@]} -gt 0 ]; then
             cat -- "${words[@]}" | phone copy
         else

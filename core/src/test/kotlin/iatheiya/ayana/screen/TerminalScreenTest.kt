@@ -444,6 +444,24 @@ class TerminalScreenTest {
     }
 
     @Test
+    fun `the right button is pressed, moved and let go`() {
+        val screen = TerminalScreen(rows = 30, cols = 100)
+        screen.write("\u001B[?1049h")
+        fun right(move: PointerMove, row: Int, col: Int) = screen.pointer(move, MouseButton.RIGHT, row, col).shown()
+        assertNull(right(PointerMove.DOWN, 0, 0))
+        screen.write("\u001B[?1000h\u001B[?1006h")
+        assertEquals("\u001B[<2;3;2M", right(PointerMove.DOWN, 1, 2))
+        // Moves are for a program that asked for them.
+        assertNull(right(PointerMove.HELD, 1, 3))
+        assertEquals("\u001B[<2;4;2m", right(PointerMove.UP, 1, 3))
+        screen.write("\u001B[?1002h")
+        assertEquals("\u001B[<34;4;2M", right(PointerMove.HELD, 1, 3))
+        screen.write("\u001B[?1006l")
+        assertEquals("\u001B[M\"!!", right(PointerMove.DOWN, 0, 0))
+        assertEquals("\u001B[M#!!", right(PointerMove.UP, 0, 0))
+    }
+
+    @Test
     fun `dragging turns the wheel, or presses the arrows without a mouse`() {
         val screen = TerminalScreen(rows = 10, cols = 20)
         assertNull(screen.scroll(0, 0, 3))

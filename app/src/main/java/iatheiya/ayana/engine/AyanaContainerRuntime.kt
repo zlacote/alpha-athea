@@ -144,7 +144,8 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
         val answer = order(if (ifUsed) "auto" else "save") ?: return SessionSnapshots.Result.Failed
         if (answer != "same") AyanaLog.log("snapshot", answer)
         return when {
-            answer.startsWith("saved") -> SessionSnapshots.Result.Saved
+            answer.startsWith("saved") ->
+                SessionSnapshots.Result.Saved(answer.substringAfter("bytes=", "").substringBefore(' ').toLongOrNull() ?: 0L)
             answer == "same" -> SessionSnapshots.Result.Same
             answer == "off" -> SessionSnapshots.Result.Off
             else -> SessionSnapshots.Result.Failed

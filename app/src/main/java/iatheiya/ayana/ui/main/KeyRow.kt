@@ -349,9 +349,9 @@ private fun KeyCell(
     }
 }
 
-/** Presses the key on while the finger stays on it. [held] tells that it did, until the next press. */
+/** Presses a key (or a button) on while the finger stays on it, faster and faster. [held] tells that it did, until the next press. */
 @Composable
-private fun RepeatWhileHeld(source: InteractionSource, held: MutableState<Boolean>, press: () -> Unit) {
+internal fun RepeatWhileHeld(source: InteractionSource, held: MutableState<Boolean>, press: () -> Unit) {
     val current by rememberUpdatedState(press)
     val haptic = LocalHapticFeedback.current
     LaunchedEffect(source) {

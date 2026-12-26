@@ -1,5 +1,8 @@
 package iatheiya.ayana.ui.main
 
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.zIndex
 import iatheiya.ayana.session.Attachments
@@ -346,6 +349,14 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                         )
                         val overlayBottom = bottomBarHeight + Ui.contentPaddingV
                         val fullScreen = current.fullScreen
+                        // Another chat (chosen, or brought back) comes in softly; the first is just there.
+                        val shown = remember { booleanArrayOf(false) }
+                        val coming = remember(current.id) { Animatable(if (shown[0]) 0f else 1f) }
+                        LaunchedEffect(coming) {
+                            shown[0] = true
+                            coming.animateTo(1f, tween(CHAT_IN_MS))
+                        }
+                        val soft = Modifier.graphicsLayer { alpha = coming.value }
                         if (fullScreen != null) key(current.id) {
                             FullScreenView(
                                 program = fullScreen,
@@ -357,8 +368,9 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 contentBottomPadding = (bottomBarHeight - COMPOSER_GAP + Ui.spaceXs).coerceAtLeast(0.dp),
                                 onAreaResized = viewModel::onTranscriptAreaResized,
                                 onTap = viewModel::tapProgram,
+                                onRightButton = viewModel::rightButton,
                                 onScroll = viewModel::scrollProgram,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().then(soft),
                             )
                         } else CompositionLocalProvider(LocalCursorSpot provides cursorSpot) { key(current.id) {
                             // Each chat its own list: nothing of one (its items, its scroll) shows in another.
@@ -393,6 +405,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 onLoadEarlier = viewModel::loadEarlier,
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .then(soft)
                                     .hidesKeyboardOnScroll(state.workspace.settings.scrollHidesKeyboard),
                             )
                         } }
@@ -601,6 +614,9 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
     }
 }
 
+
+/** How long another chat takes to come in. */
+private const val CHAT_IN_MS = 220
 
 /** The editor opened over the screen: it reads the words itself, so typing in it is its own affair. */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)

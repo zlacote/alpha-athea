@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.background
@@ -80,6 +81,8 @@ import iatheiya.ayana.ui.common.AyanaTextFieldDialog
 import iatheiya.ayana.ui.common.ContextMenuLayer
 import iatheiya.ayana.ui.common.ContextMenuRequest
 import iatheiya.ayana.ui.common.PressPoint
+import iatheiya.ayana.ui.common.ShowAddedRow
+import iatheiya.ayana.ui.common.gentleRow
 import iatheiya.ayana.ui.common.remembersPress
 import iatheiya.ayana.ui.common.ContextMenuState
 import iatheiya.ayana.ui.liquid.LocalLiquidBackdrop
@@ -189,9 +192,15 @@ fun FavoritesScreen(
     ) {
       // Under the bar, as under the composer in the chat: what scrolls there dims and blurs away.
       val listBackdrop = rememberLiquidBackdrop(kept = true)
+      val listState = rememberLazyListState()
+      // The heading is the list's first row.
+      ShowAddedRow(listState, remember(favorites) { favorites.map { it.id } }) { id ->
+          shown.indexOfFirst { it.id == id }.let { if (it < 0) it else it + 1 }
+      }
       Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.fillMaxSize().liquidBackdrop(listBackdrop, MaterialTheme.colorScheme.background),
+            state = listState,
+            modifier = Modifier.fillMaxSize().liquidBackdrop(listBackdrop, MaterialTheme.colorScheme.background),
             // The last bubble can always be scrolled clear of the bar over it.
             contentPadding = PaddingValues(bottom = barHeight + Ui.spaceM),
         ) {
@@ -209,32 +218,34 @@ fun FavoritesScreen(
                     )
                 }
             }
-            itemsIndexed(shown, key = { _, it -> it.id }) { index, favorite ->
-                if (index > 0) FavoriteDivider()
+            itemsIndexed(shown, key = { _, it -> "${it.id}:${it.pinned}" }) { index, favorite ->
                 val runLabel = stringResource(R.string.favorites_run)
                 val copyLabel = stringResource(R.string.copy)
                 val editLabel = stringResource(R.string.favorites_edit)
                 val pinLabel = stringResource(if (favorite.pinned) R.string.menu_unpin else R.string.menu_pin)
                 val deleteLabel = stringResource(R.string.menu_delete)
-                FavoriteRow(
-                    favorite = favorite,
-                    selected = contextMenu.request != null && menuFor == favorite.id,
-                    onUse = { onInsert(favorite.text) },
-                    onMenu = { bounds, touch ->
-                        menuFor = favorite.id
-                        contextMenu.show(
-                            ContextMenuRequest(bounds, touch) {
-                                item(icon = Icons.Default.PlayArrow, text = runLabel) { onRun(favorite.text) }
-                                item(icon = Icons.Default.ContentCopy, text = copyLabel) { onCopy(favorite.text) }
-                                item(icon = Icons.Default.Edit, text = editLabel) { editTarget = favorite }
-                                item(icon = Icons.Default.PushPin, text = pinLabel, crossed = favorite.pinned) {
-                                    onTogglePin(favorite.id)
-                                }
-                                item(icon = Icons.Default.Delete, text = deleteLabel, tinted = true) { onDelete(favorite.id) }
-                            },
-                        )
-                    },
-                )
+                Column(gentleRow()) {
+                    if (index > 0) FavoriteDivider()
+                    FavoriteRow(
+                        favorite = favorite,
+                        selected = contextMenu.request != null && menuFor == favorite.id,
+                        onUse = { onInsert(favorite.text) },
+                        onMenu = { bounds, touch ->
+                            menuFor = favorite.id
+                            contextMenu.show(
+                                ContextMenuRequest(bounds, touch) {
+                                    item(icon = Icons.Default.PlayArrow, text = runLabel) { onRun(favorite.text) }
+                                    item(icon = Icons.Default.ContentCopy, text = copyLabel) { onCopy(favorite.text) }
+                                    item(icon = Icons.Default.Edit, text = editLabel) { editTarget = favorite }
+                                    item(icon = Icons.Default.PushPin, text = pinLabel, crossed = favorite.pinned) {
+                                        onTogglePin(favorite.id)
+                                    }
+                                    item(icon = Icons.Default.Delete, text = deleteLabel, tinted = true) { onDelete(favorite.id) }
+                                },
+                            )
+                        },
+                    )
+                }
             }
         }
         Box(

@@ -26,6 +26,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import iatheiya.ayana.ui.theme.glassInk
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -459,6 +460,8 @@ private fun DraftPanel(
                     SendCircleButton(
                         enabled = true,
                         onClick = onSend,
+                        // Nothing written, it is the Enter key: some commands ask for it many times.
+                        repeats = draft.isBlank(),
                         onBounds = onSendBounds,
                     )
                 }
@@ -663,8 +666,13 @@ internal fun SendCircleButton(
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Held down, it is pressed again and again, as a key is. */
+    repeats: Boolean = false,
     onBounds: (Rect) -> Unit = {},
 ) {
+    val source = remember { MutableInteractionSource() }
+    val held = remember { mutableStateOf(false) }
+    if (repeats) RepeatWhileHeld(source, held, onClick)
     val background by animateColorAsState(
         targetValue = if (enabled) MaterialTheme.colorScheme.primary else Color.Transparent,
         animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
@@ -675,7 +683,13 @@ internal fun SendCircleButton(
         animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
         label = "sendTint",
     )
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(Ui.composerButtonSize)) {
+    IconButton(
+        // Held, it has done its work by the time the finger leaves.
+        onClick = { if (held.value) held.value = false else onClick() },
+        enabled = enabled,
+        interactionSource = source,
+        modifier = modifier.size(Ui.composerButtonSize),
+    ) {
         Box(
             Modifier
                 .size(Ui.sendCircleSize)

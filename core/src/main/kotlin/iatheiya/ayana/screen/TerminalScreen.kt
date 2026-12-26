@@ -11,7 +11,7 @@ import java.util.Base64
  * It is a small terminal of the xterm kind, which is what the shell says it is (TERM is
  * xterm-256color): the parts of xterm that such programs rely on are here, and the questions they
  * ask are answered (see [takeReplies]). What it does not know it swallows whole, so that no piece
- * of a sequence is ever shown as text. A finger is the program's mouse: see [press] and [scroll].
+ * of a sequence is ever shown as text. A finger is the program's mouse: see [press], [pointer] and [scroll].
  */
 class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { System.nanoTime() / 1_000_000 }) {
 
@@ -56,6 +56,10 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     @Volatile
     var altActive = false
         private set
+
+    /** Whether the cursor is hidden: a program that lets one choose with the arrows hides it. */
+    @get:Synchronized
+    val cursorHidden: Boolean get() = !cursorVisible
 
     /** The program wants the arrows, Home and End in their other form (see [keyBytes]). */
     @Volatile
@@ -133,10 +137,22 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     /** The bytes of a click with the left button on a cell; null when the program does not want them. */
     @Synchronized
     fun press(row: Int, col: Int): ByteArray? {
+        val down = pointer(PointerMove.DOWN, MouseButton.LEFT, row, col) ?: return null
+        return down + (pointer(PointerMove.UP, MouseButton.LEFT, row, col) ?: return down)
+    }
+
+    /**
+     * The bytes of one movement of a mouse: a button goes down on a cell, is moved over another
+     * while held, or is let go. Null for what the program does not want to hear of.
+     */
+    @Synchronized
+    fun pointer(move: PointerMove, button: MouseButton, row: Int, col: Int): ByteArray? {
         if (!altActive || mouse == 0) return null
-        val down = mouseEvent(BUTTON_LEFT, row, col, released = false) ?: return null
-        if (mouse == 9) return down
-        return down + (mouseEvent(BUTTON_LEFT, row, col, released = true) ?: return null)
+        return when (move) {
+            PointerMove.DOWN -> mouseEvent(button.code, row, col, released = false)
+            PointerMove.UP -> if (mouse == 9) null else mouseEvent(button.code, row, col, released = true)
+            PointerMove.HELD -> if (mouse < 1002) null else mouseEvent(button.code + MOVED, row, col, released = false)
+        }
     }
 
     /**
@@ -1038,7 +1054,8 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         const val MAX_REPLIES = 4096
         const val MAX_MARKS = 16
 
-        const val BUTTON_LEFT = 0
+        /** Added to a button's number while it is moved. */
+        const val MOVED = 32
         const val BUTTON_NONE = 3
         const val WHEEL_UP = 64
         const val WHEEL_DOWN = 65
@@ -1067,3 +1084,9 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         fun defaultTabs(cols: Int) = BooleanArray(cols) { it > 0 && it % TAB_WIDTH == 0 }
     }
 }
+
+/** The buttons of a mouse a finger can stand for. */
+enum class MouseButton(internal val code: Int) { LEFT(0), RIGHT(2) }
+
+/** What a held button does. */
+enum class PointerMove { DOWN, HELD, UP }

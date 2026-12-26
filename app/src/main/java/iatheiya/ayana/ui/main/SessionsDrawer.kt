@@ -12,6 +12,8 @@ import iatheiya.ayana.ui.liquid.GlassTuning
 import iatheiya.ayana.ui.common.ContextMenuLayer
 import iatheiya.ayana.ui.common.ContextMenuRequest
 import iatheiya.ayana.ui.common.ContextMenuState
+import iatheiya.ayana.ui.common.ShowAddedRow
+import iatheiya.ayana.ui.common.gentleRow
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -120,17 +122,7 @@ fun SessionsDrawerContent(
     // Surface (not a bare background) so inner text picks up the proper
     // content color instead of the default dark one.
     val listState = rememberLazyListState()
-    // A session just made goes to the end of the list: the list glides down to it, so it is seen
-    // however many there are. Only on a new one, never on first showing the list.
-    var knownIds by remember { mutableStateOf<Set<Long>?>(null) }
-    LaunchedEffect(ordered) {
-        val ids = ordered.mapTo(HashSet()) { it.id }
-        val before = knownIds
-        knownIds = ids
-        if (before == null) return@LaunchedEffect
-        val added = ordered.indexOfLast { it.id !in before }
-        if (added >= 0) listState.animateScrollToItem(added)
-    }
+    ShowAddedRow(listState, remember(ordered) { ordered.map { it.id } }) { id -> ordered.indexOfFirst { it.id == id } }
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues().calculateBottomPadding()
     // The list as it is: what the soft edges blur.
@@ -176,12 +168,7 @@ fun SessionsDrawerContent(
                                 onRename = { onRenameSession(session.id) },
                                 onTogglePin = { onTogglePin(session.id) },
                                 onDelete = { onDeleteSession(session.id) },
-                                // A session deleted fades away and the rest close up after it.
-                                modifier = Modifier.animateItem(
-                                    fadeInSpec = tween(ROW_FADE_MS),
-                                    placementSpec = tween(ROW_MOVE_MS, easing = FastOutSlowInEasing),
-                                    fadeOutSpec = tween(ROW_FADE_MS),
-                                ),
+                                modifier = gentleRow(),
                             )
                         }
                     }
@@ -376,10 +363,6 @@ private val DRAWER_TITLE_FADE = 20.dp
 private val DRAWER_TITLE_BLUR = 8.dp
 /** Room between that edge and the first session at rest. */
 private val DRAWER_FIRST_GAP = 0.dp
-/** How long a session takes to fade in or out of the list, and the rest to close up. */
-private const val ROW_FADE_MS = 220
-private const val ROW_MOVE_MS = 260
-
 /** The ring of an idle session's dot. */
 private val DOT_RING = 1.5.dp
 

@@ -20,6 +20,8 @@ import iatheiya.ayana.parse.StreamEvent
 import iatheiya.ayana.parse.StreamParser
 import iatheiya.ayana.parse.applyTo
 import iatheiya.ayana.screen.FullScreenRouter
+import iatheiya.ayana.screen.MouseButton
+import iatheiya.ayana.screen.PointerMove
 import iatheiya.ayana.screen.ProgramSearch
 import iatheiya.ayana.screen.TerminalScreen
 import iatheiya.ayana.transcript.TranscriptBuilder
@@ -298,8 +300,28 @@ class Workspace(
             pipe.router?.route(was.screen.toByteArray())
             pipe.router?.screen?.copied = null // that was then
             programStartedLocked(id, pipe)
+            scope.launch(dispatcher) { drawAgain(id, pipe) }
         }
         dirtySessions.add(id)
+    }
+
+    /**
+     * Such a program only draws what changes, and what it had drawn is gone with the old terminal.
+     * All of it is drawn again when the size changes, so the program sees another one for a moment,
+     * until it is there to see it.
+     */
+    private suspend fun drawAgain(id: Long, pipe: SessionPipe) {
+        repeat(DRAW_AGAIN_TIMES) {
+            delay(DRAW_AGAIN_MS)
+            val (engine, screen) = synchronized(lock) { backends[id] to pipe.router?.screen }
+            if (engine == null || screen?.altActive != true || screen.rows < 2) return
+            val before = pipe.heard
+            engine.resize(screen.rows - 1, screen.cols)
+            // Many programs wait a little for the last of several sizes.
+            delay(OTHER_SIZE_MS)
+            engine.resize(screen.rows, screen.cols)
+            if (pipe.heard != before) return
+        }
     }
 
     private fun takeSnapshot(snapshots: SessionSnapshots, ifUsed: Boolean): SessionSnapshots.Result {
@@ -309,7 +331,7 @@ class Workspace(
             }
         }
         val result = snapshots.save(ifUsed)
-        if (result == SessionSnapshots.Result.Saved) {
+        if (result is SessionSnapshots.Result.Saved) {
             synchronized(lock) {
                 metas.replaceAll { id, meta -> meta.copy(atSnapshot = states[id]) }
                 persistIndexLocked()
@@ -482,8 +504,7 @@ class Workspace(
     }
 
     /**
-     * Sends the program the answers to what it asked the terminal. Outside the lock: a program that
-     * does not read what it is sent can hold up the writing, and nothing else may wait for that.
+     * Sends the program the answers to what it asked the terminal.
      */
     private fun answerProgram(id: Long) {
         val (screen, backend) = synchronized(lock) { pipes[id]?.router?.screen to backends[id] }
@@ -506,6 +527,7 @@ class Workspace(
             }
         }
         val bytes = output.toByteArray()
+        if (bytes.isNotEmpty()) pipe.heard++
         val router = pipe.router
         val wasFullScreen = router?.screen?.altActive == true
         // A full-screen program's output is shown as its screen, so it is not journaled as transcript text.
@@ -816,9 +838,9 @@ class Workspace(
     }
 
     /**
-     * A full-screen program gets the typed text and Enter as raw input: no command bubble, no
-     * history. Text of several lines goes as a paste to a program that knows one, so that it does
-     * not indent each line again or take a line break for a key.
+     * A full-screen program gets the typed text and Enter as raw input: no command bubble. Text of
+     * several lines goes as a paste to a program that knows one, so that it does not indent each
+     * line again or take a line break for a key.
      */
     private fun sendToFullScreen(id: Long): Boolean {
         val backend = backends[id] ?: return false
@@ -828,6 +850,7 @@ class Workspace(
         val paste = '\r' in typed && pipes[id]?.router?.screen?.bracketedPaste == true
         val text = if (paste) PASTE_START + typed.replace(PASTE_END, "") + PASTE_END else typed
         backend.write((text + "\r").toByteArray(Charsets.UTF_8))
+        metas[id]?.draft?.trimCommand()?.takeIf { it.isNotEmpty() }?.let(::rememberLocked)
         mutateMeta(id) { it.copy(draft = "") }
         return true
     }
@@ -841,22 +864,21 @@ class Workspace(
         return true
     }
 
-    /** Appends text to the draft, e.g. a favourite that should be edited before running. */
+    /** Appends text to the draft as it is, as if typed (a key of the row). */
     fun insertIntoDraft(text: String) {
         val id = _state.value.currentSessionId ?: return
         mutateMeta(id) { it.copy(draft = it.draft + text) }
     }
 
     /**
-     * Puts [text] on a line of its own at the end of the draft: after a line break when the last
-     * line already holds something, right there when the draft is empty or ends with a break.
+     * Puts something ready made (a favourite, a chosen file) at the end of the draft: right there
+     * when nothing is written yet, otherwise as a paragraph of its own, after an empty line.
      */
-    fun insertOnNewLine(text: String) {
+    fun insertApart(text: String) {
         val id = _state.value.currentSessionId ?: return
         mutateMeta(id) { meta ->
-            val draft = meta.draft
-            val separator = if (draft.isEmpty() || draft.endsWith('\n')) "" else "\n"
-            meta.copy(draft = draft + separator + text)
+            val written = meta.draft.trimEnd()
+            meta.copy(draft = if (written.isEmpty()) text else "$written\n\n$text")
         }
     }
 
@@ -897,7 +919,6 @@ class Workspace(
         }
     }
 
-    /** Commands sent in the current session, oldest first, for walking back with the up key. */
     /** The commands sent in all sessions, oldest first: Up recalls from any session. */
     fun commandHistory(): List<String> = synchronized(lock) { sharedHistory.toList() }
 
@@ -916,19 +937,24 @@ class Workspace(
     /** A tap on a cell of the full-screen program: a click with the left button, if it uses the mouse. */
     fun tapProgram(row: Int, col: Int) = toProgram { it.press(row, col) }
 
+    /** The right button on a cell of the full-screen program: pressed, moved or let go. */
+    fun rightButton(move: PointerMove, row: Int, col: Int) = toProgram { it.pointer(move, MouseButton.RIGHT, row, col) }
+
     /** The finger moved the text by [lines] at a cell, towards its end if positive. */
     fun scrollProgram(row: Int, col: Int, lines: Int) = toProgram { it.scroll(row, col, lines) }
 
-    private fun toProgram(event: (TerminalScreen) -> ByteArray?) {
-        val id = _state.value.currentSessionId ?: return
+    /** False when the program does not want to hear of it. */
+    private fun toProgram(event: (TerminalScreen) -> ByteArray?): Boolean {
+        val id = _state.value.currentSessionId ?: return false
         val (backend, bytes) = synchronized(lock) {
-            val pipe = pipes[id] ?: return
-            val bytes = pipe.router?.screen?.let(event) ?: return
+            val pipe = pipes[id] ?: return false
+            val bytes = pipe.router?.screen?.let(event) ?: return false
             pipe.activity.touched(clock())
             backends[id] to bytes
         }
         schedule?.used()
         backend?.write(bytes)
+        return true
     }
 
     /** Opens the search of the full-screen program itself. */
@@ -955,6 +981,21 @@ class Workspace(
             if (pipes[id]?.router?.screen?.altActive == true) return true
             val lines = backends[id]?.readsLines
             if (lines != null) !lines else _state.value.sessions.any { it.id == id && it.running }
+        }
+    }
+
+    /**
+     * Whether the arrows and their like are the composer's now: they walk what was sent before and
+     * move the caret. They always are while something is written there. With an empty field a
+     * full-screen program gets them, and so does one that lets the user choose with them (it hides
+     * the cursor then); one that only waits for a line does not.
+     */
+    fun arrowsAreComposers(): Boolean {
+        if (!takesKeys()) return true
+        val id = _state.value.currentSessionId ?: return true
+        return synchronized(lock) {
+            val screen = pipes[id]?.router?.screen
+            metas[id]?.draft?.isNotEmpty() == true || (screen != null && !screen.altActive && !screen.cursorHidden)
         }
     }
 
@@ -1025,8 +1066,7 @@ class Workspace(
             val history = histories.getOrPut(id) { mutableListOf() }
             history.add(text)
             if (history.size > HISTORY_CAP) history.removeAt(0)
-            sharedHistory.add(text)
-            if (sharedHistory.size > SHARED_HISTORY_CAP) sharedHistory.removeAt(0)
+            rememberLocked(text)
             refreshSession(id)
             seq
         }
@@ -1035,6 +1075,12 @@ class Workspace(
         AyanaLog.log("send", "command #$seq, ${payload.length} chars")
         backend.write(payload.toByteArray(Charsets.UTF_8))
         return true
+    }
+
+    /** Up brings it back, in any session. */
+    private fun rememberLocked(text: String) {
+        sharedHistory.add(text)
+        if (sharedHistory.size > SHARED_HISTORY_CAP) sharedHistory.removeAt(0)
     }
 
     private fun isWorking(): Boolean = synchronized(lock) { pipes.values.any { it.commandOpen != null } }
@@ -1107,27 +1153,11 @@ class Workspace(
     // ------------------------------------------------------------- placement
 
     /**
-     * Puts a command the app prepared (a file copied, moved or linked) into the composer on a line
-     * of its own, or runs it at once when the setting says so.
+     * Puts a command the app prepared (a file copied, moved or linked) into the composer, or runs
+     * it at once when the setting says so.
      */
     fun placeCommand(command: String) {
-        if (_state.value.settings.attachSendsNow) {
-            executeDirectly(command)
-            return
-        }
-        val draft = currentDraft()
-        insertIntoDraft(if (draft.isEmpty() || draft.endsWith("\n")) command else "\n$command")
-    }
-
-    /** Puts an already quoted path into the composer, after a space on the same line. */
-    fun placePath(quotedPath: String) {
-        val draft = currentDraft()
-        insertIntoDraft(if (draft.isEmpty() || draft.last().isWhitespace()) quotedPath else " $quotedPath")
-    }
-
-    private fun currentDraft(): String {
-        val state = _state.value
-        return synchronized(lock) { state.currentSessionId?.let { metas[it]?.draft }.orEmpty() }
+        if (_state.value.settings.attachSendsNow) executeDirectly(command) else insertApart(command)
     }
 
     // ----------------------------------------------------------------- search
@@ -1480,6 +1510,10 @@ class Workspace(
 
         /** How long programs may take to come back, before a new snapshot replaces the one they come from. */
         const val COMING_BACK_MS = 15_000L
+
+        const val DRAW_AGAIN_MS = 700L
+        const val OTHER_SIZE_MS = 400L
+        const val DRAW_AGAIN_TIMES = 30
         /** A shell that ends sooner than this after starting is not started again. */
         const val MIN_SHELL_LIFE_MS = 3_000L
         const val INITIAL_COLS = 80

@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Any file Ayana can read may be handed over; each only when asked for, by name. -->
+<!-- Files of the container and those it has from Android. Each is handed over only when a program
+     asks for it by name, and nothing else of the app can be named (PhoneFunctions.place). -->
 <paths>
-    <root-path name="file" path="/" />
+    <files-path name="container" path="." />
+    <external-path name="sdcard" path="." />
+    <root-path name="storage" path="storage" />
+    <root-path name="system" path="system" />
+    <root-path name="system_ext" path="system_ext" />
+    <root-path name="product" path="product" />
+    <root-path name="vendor" path="vendor" />
+    <root-path name="odm" path="odm" />
+    <root-path name="apex" path="apex" />
 </paths>

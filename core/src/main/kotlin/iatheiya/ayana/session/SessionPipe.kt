@@ -23,6 +23,9 @@ internal class SessionPipe(
     /** Sends a full-screen program's output to its screen; null while the session has no shell. */
     var router: FullScreenRouter? = null
 
+    /** Counts what came from the shell. */
+    @Volatile var heard = 0
+
     /** What the screen shows of the program that has it now, and the program as the UI sees it. */
     var frames: MutableStateFlow<ScreenSnapshot>? = null
     var program: ProgramScreen? = null

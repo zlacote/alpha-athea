@@ -225,15 +225,17 @@ internal class AndroidHostBridge(
                 }
 
                 val argv = ArrayList<String>(argc)
+                var room = MAX_REQUEST_B64_BYTES
                 for (i in 0 until argc) {
                     val line = try {
-                        readBoundedLine(input, MAX_ARG_B64_BYTES)
+                        readBoundedLine(input, room)
                     } catch (_: LineTooLongException) {
-                        sendErrorText("android: argument too large\n", 2)
+                        sendErrorText("android: the arguments are too large\n", 2)
                         return
                     } catch (_: IOException) {
                         return
                     } ?: return
+                    room -= line.length
                     val decoded = try {
                         String(Base64.getDecoder().decode(line), StandardCharsets.UTF_8)
                     } catch (_: IllegalArgumentException) {
@@ -456,7 +458,8 @@ internal class AndroidHostBridge(
         private const val DEFAULT_MAX_PRE_AUTH = 8
         private const val MAX_HELLO_LINE_BYTES = 128
         private const val MAX_CMD_LINE_BYTES = 32
-        private const val MAX_ARG_B64_BYTES = 2 shl 20
+        /** All arguments of one request together. */
+        private const val MAX_REQUEST_B64_BYTES = 2 shl 20
         private const val MAX_ARGS = 256
         private const val STREAM_CHUNK_BYTES = 32768
         private const val TOYBOX_WAIT_S = 5L

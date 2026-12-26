@@ -55,6 +55,28 @@ class AyanaCommandTest {
     private fun assertAsked(vararg words: String) = assertArrayEquals(words, asked.removeAt(asked.lastIndex).toTypedArray())
 
     @Test
+    fun `a file is looked for in the container alone`() {
+        val top = dir.newFolder("app")
+        val root = File(top, "rootfs").apply { mkdirs() }
+        File(top, "secret").writeText("s")
+        File(root, "root").mkdirs()
+        val note = File(root, "root/note").apply { writeText("n") }
+        File(root, ".ayana/hl").mkdirs()
+        val kept = File(root, ".ayana/hl/7").apply { writeText("k") }
+        fun link(name: String, to: String) = java.nio.file.Files.createSymbolicLink(File(root, "root/$name").toPath(), File(to).toPath())
+        link("second", "/.ayana/hl/7")
+        link("out", "../../secret")
+        val real = root.canonicalFile
+        assertEquals(File(real, "root/note"), PhoneFunctions.place(root, "/root/note"))
+        assertEquals(kept.canonicalFile, PhoneFunctions.place(root, "/root/second"))
+        assertEquals(File("/system/bin/sh"), PhoneFunctions.place(root, "/system/bin/sh"))
+        for (named in listOf("/root/out", "/root/../../secret", "/../secret", "/system/../data/x", "/.ayana/hl/7", "//.ayana/hl/7", "root/note")) {
+            assertEquals(named, null, PhoneFunctions.place(root, named))
+        }
+        assertTrue(note.isFile)
+    }
+
+    @Test
     fun `words arrive as they are`() {
         assertEquals(0, run("phone", "copy", "two  words", "*").code)
         assertAsked("copy", "two  words *")
