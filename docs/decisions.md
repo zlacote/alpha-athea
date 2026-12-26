@@ -764,7 +764,11 @@ review suggested that loopback-only namespaces could use plain local
 sockets; they cannot, because their ports must not collide with the first
 namespace's, so the helper serves them too. Nested sockets are virtual
 descriptors whose placeholders are connected to the helper, so readiness
-and blocking are the kernel's own. *Rejected:* Android `VpnService` for a
+and blocking are the kernel's own. *Corrected when built:* namespaces with
+only a loopback interface do use real loopback sockets. The collision of ports
+is solved by the port table that exists anyway (C13), whose one owner is the
+keeper; the kernel then answers for everything else, at full speed. The
+helper is left for namespaces with a way out. *Rejected:* Android `VpnService` for a
 full own stack - only one VPN per device (conflicts with the user's VPN)
 and slows all traffic; refusing nested namespaces - A2; socket emulation
 inside each process - no single owner.

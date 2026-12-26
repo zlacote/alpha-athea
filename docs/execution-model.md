@@ -461,6 +461,17 @@ yet: propagation between namespaces and the new mount API.
 - `si_pid` in signals delivered to translated processes is rewritten by the
   runtime's handler trampoline (4.4) before the program's handler runs.
 
+**Built:** process namespaces made by `unshare` (for the children), `clone`
+and entered by `setns` (`/proc/<pid>/ns/pid`, `pid_for_children`), up to 32 deep.
+The first process is number 1, with the kernel's protection from signals it has
+no handler for; it takes over orphans, and its end ends the rest. A process
+outside sees a process inside by its own number, the other way round it is 0. A `/proc`
+mounted inside shows the processes of that namespace only, with `NSpid` and the
+like. Known differences: all processes but the first keep the number they have
+outside, so numbers inside are unique but not small; the rest of a namespace is
+ended by the keeper a moment after its first process, not in the same instant;
+orphans of a process that came in by `setns` go to the outside.
+
 ### 3.4 IPC, UTS, time, cgroup
 - SysV shared memory, semaphores (with `SEM_UNDO`) and message queues are
   objects of the keeper, as they are objects of the kernel on Linux: the
@@ -502,23 +513,44 @@ yet: propagation between namespaces and the new mount API.
 ### 3.5 Network namespace
 - The first namespace shares the app's network (as Docker's host network):
   its sockets are real kernel sockets at native speed. Interface listing
-  (`RTM_GETLINK` is denied) is synthesized from permitted queries
-  (`RTM_GETADDR`, ioctls). DNS goes through Android's resolver (below).
-- **Every further namespace** (created by `unshare`/`clone` inside the
-  container: podman networks, systemd `PrivateNetwork=`, browser
-  sandboxes) **is owned by one network helper**, a separate process with a
-  userspace TCP/IP stack. It holds the interfaces, routes, bridges, veth
-  pairs, connection tracking and netfilter rules of all nested namespaces,
-  and reaches the outside through real sockets of the first namespace
-  (address translation, as a NAT router would). It also answers DNS at the
-  same address as the first namespace's proxy (below), inside each nested
-  namespace that has a route out; an isolated one (systemd's
-  `PrivateNetwork=`, `--network=none`) gets no answer, as on Linux. This includes namespaces
-  that only have a loopback interface: their ports must not collide with
-  the first namespace's, so they cannot simply use real loopback sockets.
-  Sockets of such namespaces are virtual descriptors (4.9) backed by a
-  connection to the helper, so blocking, `poll` and `epoll` work natively
-  in the kernel. One owner for all network state, as one kernel on Linux.
+  (`RTM_GETLINK` is denied) is put together from permitted queries, see
+  below. DNS goes through Android's resolver (below).
+- **A further namespace starts with a loopback interface and nothing else**,
+  as on Linux, and most stay that way (`bwrap --unshare-all`, browser
+  sandboxes, systemd's `PrivateNetwork=`, `--network=none`). Its sockets are
+  real loopback sockets, so speed, blocking, `poll` and all errors are the
+  kernel's own. Three things keep them apart from the phone's:
+  - A socket belongs to the namespace it was made in, wherever it is passed. The
+    number of the namespace is kept with the socket itself (in an option the
+    kernel only stores for it, `SO_MAX_PACING_RATE`), and accepted sockets
+    have it too. The socket is bound to the device `lo`, so nobody from
+    outside the phone reaches it even on the wildcard address.
+  - The keeper gives a port of the namespace one free port of the phone
+    (20000-32767) for as long as it is used, the same for all addresses, and
+    every call translates it in both directions. A port nobody listens on gets
+    one as well, so "connection refused" is the kernel's answer. Names of
+    abstract unix sockets are translated in the same way.
+  - `lo` is down at first. Its state, and what cannot be reached, are answered
+    from the namespace's row: bringing it up adds `127.0.0.1` and `::1`,
+    everything beyond is unreachable.
+- **Questions about interfaces** (`ip`, `getifaddrs`, `os.networkInterfaces()`)
+  go over an rtnetlink socket. In a further namespace the program gets a message
+  socket the keeper answers. In the first one it gets the same where Android
+  refuses `RTM_GETLINK`: links are put together from the ioctls Android allows,
+  other questions are handed to the kernel. Android keeps hardware addresses to
+  itself, so they read as zeroes.
+- Known differences: no other interfaces or addresses can be added yet; a
+  local port chosen by the kernel for an outgoing TCP connection is shown as
+  it is; before Linux 5.7, where an app may not bind a socket to a device, a
+  server on `::` is reached over IPv4 only.
+- **Namespaces with a way out** (podman networks, veth pairs, bridges): to be
+  owned by one network helper, a separate process with a userspace TCP/IP
+  stack. It holds the interfaces, routes, bridges, veth pairs, connection
+  tracking and netfilter rules of these namespaces, reaches the outside through
+  real sockets of the first namespace (address translation, as a NAT router
+  would), and answers DNS at the same address as the first namespace's proxy
+  (below). Their sockets are virtual descriptors (4.9) backed by a connection
+  to the helper, so blocking, `poll` and `epoll` work natively in the kernel.
 - Netfilter (iptables, nftables over netlink): rules of nested namespaces
   act with full semantics in the helper. Rules of the first namespace are
   enforced where the engine sees traffic decisions (connect, bind, accept,
@@ -2371,9 +2403,10 @@ has (dispatch entries, the keeper, the shared state).
 they are built in the order given here.
 - **Step 10:** snapshots and restore (9). Built, big programs with threads and
   sockets included; what is left is listed in section 9.
-- **Step 12a:** isolation. Built: mount, user, host-name and IPC namespaces,
-  mounts of their own, cgroup v2 (3.4). To come: process namespaces and the
-  network helper for nested networks, see below.
+- **Step 12a:** isolation. Built: mount, user, host-name, IPC and process
+  namespaces, networks of their own with a loopback interface, mounts of their
+  own, cgroup v2 (3.3-3.5). To come: the network helper for nested networks with
+  a way out, see below.
 - **Step 12b:** disk images, overlay and FUSE owners; then systemd as init.
 - **Step 11:** virtual ptrace (4.7). Built, except for following new threads.
 - **Step 9:** 32-bit (arm) build.
@@ -2409,12 +2442,9 @@ The order: 3, 4, 7; milestones 5 and 6 when their design is agreed.
 
 ### Open namespace limitations (tracked to roadmap)
 
-1. `CLONE_NEWNET` makes a namespace with a number of its own, whose programs
-   still use the phone's network. By explicit user decision this is not
-   refused in the meantime. Closed by the rest of **Step 12a**.
-2. `unshare(CLONE_NEWPID)` succeeds without effect (same decision);
-   `CLONE_NEWPID` in `clone` returns `EINVAL`. Closed by the rest of
-   **Step 12a**.
+1. A network of its own has only a loopback interface: no veth pairs, bridges
+   or addresses can be added (3.5). Closed by the rest of **Step 12a**.
+2. Processes of a namespace keep their large numbers, except the first (3.3).
 3. `CLONE_NEWIPC` gives a number of its own; System V objects and message
    queues are not kept apart by it.
 4. A vfork child that enters another mount namespace sees its parent's mounts
