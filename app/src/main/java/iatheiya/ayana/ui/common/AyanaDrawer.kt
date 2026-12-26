@@ -30,6 +30,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
@@ -157,6 +159,13 @@ fun AyanaDrawer(
             throw cancelled
         }
     }
+    val density = LocalDensity.current
+    val blurs = remember(density) {
+        List(BLUR_STEPS) { step ->
+            val radius = with(density) { BLUR.toPx() } * (step + 1) / BLUR_STEPS
+            BlurEffect(radius, radius)
+        }
+    }
     CompositionLocalProvider(LocalAyanaDrawer provides state) {
         Box(
             Modifier
@@ -166,7 +175,14 @@ fun AyanaDrawer(
             // Each on a layer of its own: the drawer sliding and the shade deepening change only
             // their layers, so the screen under them (its glass, its soft edges, everything they
             // record) is not drawn again on every frame of a swipe.
-            Box(Modifier.fillMaxSize().graphicsLayer()) { content() }
+            Box(
+                Modifier.fillMaxSize().graphicsLayer {
+                    // Out of focus as the drawer comes over it. In steps: each is a picture to be
+                    // blurred anew, and between two neighbours no eye sees a difference.
+                    val step = (state.progress.value * BLUR_STEPS).roundToInt()
+                    renderEffect = if (step == 0) null else blurs[step - 1]
+                },
+            ) { content() }
             // Only whether it is out at all is read while composing; how far, only while drawing and
             // placing, so a swipe moves it frame by frame without building anything again.
             val out by remember(state) { derivedStateOf { state.progress.value > 0f } }
@@ -203,8 +219,12 @@ fun AyanaDrawer(
 /** The drawer around this content, for what must keep its swipes from it ([AyanaDrawerState.swipeOwners]). */
 val LocalAyanaDrawer = compositionLocalOf<AyanaDrawerState?> { null }
 
-/** Deep enough to be seen on a screen that is mostly black: what is lit on it goes clearly down. */
-private const val SCRIM_ALPHA = 0.7f
+/** Deep enough to be seen on a screen that is mostly black, with the blur still showing through it. */
+private const val SCRIM_ALPHA = 0.55f
+
+/** How far out of focus the screen goes beside the open drawer: a little. */
+private val BLUR = 5.dp
+private const val BLUR_STEPS = 12
 
 /** The least a back gesture closes the drawer to while it lasts. */
 private const val FOLLOW_FLOOR = 0.001f

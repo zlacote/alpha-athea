@@ -1,5 +1,6 @@
 package iatheiya.ayana.session
 
+import iatheiya.ayana.screen.MouseButton
 import iatheiya.ayana.core.model.CommandBlock
 import iatheiya.ayana.core.model.OutputBlock
 import iatheiya.ayana.core.terminal.EngineEvent
@@ -851,7 +852,7 @@ class WorkspaceTest {
         val ws = workspace()
         started.single().printOutput("\u001B[?1049h")
         runCurrent()
-        ws.tapProgram(2, 4)
+        ws.tapProgram(MouseButton.LEFT, 2, 4)
         assertTrue(started.single().written.isEmpty())
         ws.scrollProgram(2, 4, 2)
         assertEquals(listOf("\u001B[B\u001B[B"), started.single().written)
@@ -859,7 +860,7 @@ class WorkspaceTest {
         started.single().written.clear()
         started.single().printOutput("\u001B[?1002h\u001B[?1006h")
         runCurrent()
-        ws.tapProgram(2, 4)
+        ws.tapProgram(MouseButton.LEFT, 2, 4)
         ws.scrollProgram(2, 4, -6)
         assertEquals(
             listOf("\u001B[<0;5;3M\u001B[<0;5;3m", "\u001B[<64;5;3M\u001B[<64;5;3M"),

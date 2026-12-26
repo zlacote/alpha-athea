@@ -7,7 +7,7 @@ import androidx.compose.animation.splineBasedDecay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.Box
@@ -40,8 +40,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -51,6 +51,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalHapticFeedback
+import iatheiya.ayana.screen.MouseButton
 import iatheiya.ayana.screen.PointerMove
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -64,6 +65,7 @@ import iatheiya.ayana.session.ProgramScreen
 import iatheiya.ayana.ui.theme.codeStyle
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -90,10 +92,10 @@ fun FullScreenView(
     contentTopPadding: Dp,
     contentBottomPadding: Dp,
     onAreaResized: (rows: Int, cols: Int) -> Unit,
-    /** A finger tapped a cell. */
-    onTap: (row: Int, col: Int) -> Unit,
-    /** A finger held on a cell is the right button; false when the program has no use for one. */
-    onRightButton: (move: PointerMove, row: Int, col: Int) -> Boolean,
+    /** A tap on a cell: with one finger the left button, with two the right one, with three the middle one. */
+    onTap: (button: MouseButton, row: Int, col: Int) -> Unit,
+    /** Fingers held on a cell keep that button down; false when the program has no use for it. */
+    onHold: (move: PointerMove, button: MouseButton, row: Int, col: Int) -> Boolean,
     /** A finger on a cell moved the text by so many lines, towards its end if positive. */
     onScroll: (row: Int, col: Int, lines: Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -145,17 +147,25 @@ fun FullScreenView(
         }
     }
 
+    /** While a button of the mouse is held, two fingers moving apart are not a pinch. */
+    val holding = remember { booleanArrayOf(false) }
     val resized = rememberUpdatedState(onFontSizeChange)
     val pinch = if (!pinchZoomEnabled) Modifier else Modifier.pointerInput(chosenSp, density) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             var pinched = false
+            var apart = 1f
             try {
                 do {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val size = currentPainter.value?.textSize
-                    if (size != null && event.changes.count { it.pressed } >= 2) {
-                        pinched = true
+                    val fingers = event.changes.count { it.pressed }
+                    if (size != null && fingers >= 2 && !holding[0] && !pinched) {
+                        // Two fingers that come down and stay where they are is the right button.
+                        apart *= event.calculateZoom()
+                        val moved = abs(apart - 1f) * event.calculateCentroidSize(useCurrent = false)
+                        pinched = moved > viewConfiguration.touchSlop / 2
+                    } else if (size != null && fingers >= 2 && pinched) {
                         zoom.floatValue = (zoom.floatValue * event.calculateZoom())
                             .coerceIn(MIN_PROGRAM_FONT_SP.sp.toPx() / size, MAX_PROGRAM_FONT_SP.sp.toPx() / size)
                     }
@@ -174,7 +184,7 @@ fun FullScreenView(
     }
 
     val tap = rememberUpdatedState(onTap)
-    val rightButton = rememberUpdatedState(onRightButton)
+    val hold = rememberUpdatedState(onHold)
     val haptic = LocalHapticFeedback.current
     val scroll = rememberUpdatedState(onScroll)
     val touch = Modifier.pointerInput(program.frames) {
@@ -203,47 +213,72 @@ fun FullScreenView(
 
                 val speed = VelocityTracker()
                 speed.addPointerInputChange(down)
-                var waiting = true
-                suspend fun AwaitPointerEventScope.slop() = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
-                    change.consume()
-                    moved(over)
-                }.also { waiting = false }
-                var drag = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { slop() }
-                if (waiting) {
-                    val finger = currentEvent.changes.singleOrNull()?.takeIf { it.id == down.id && !it.isConsumed }
-                    val still = finger != null && (finger.position - down.position).getDistance() < viewConfiguration.touchSlop
-                    if (still && !stopped && rightButton.value(PointerMove.DOWN, row, col)) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        var at = row to col
-                        try {
-                            do {
-                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                                if (change.isConsumed) break
-                                change.consume()
-                                val now = cellAt(change.position)
-                                if (now != at) rightButton.value(PointerMove.HELD, now.first, now.second)
-                                at = now
-                            } while (change.pressed)
-                        } finally {
-                            // However the touch ends, the program is not left with a button down.
-                            rightButton.value(PointerMove.UP, at.first, at.second)
+                // What the touch is: a move of one finger scrolls, and fingers that come down and stay
+                // are a button of the mouse, as many as they are; the first says where it is.
+                var fingers = 1
+                fun button() = BUTTONS[minOf(fingers, BUTTONS.size) - 1]
+                val from = hashMapOf(down.id to down.position)
+                var last = down.uptimeMillis
+                // No button any more, only a scroll: a finger that moved aside, or that has nothing to press.
+                var scrollOnly = stopped
+                var dragged: PointerInputChange? = null
+                while (dragged == null) {
+                    val changes = if (scrollOnly) {
+                        awaitPointerEvent().changes
+                    } else {
+                        val left = down.uptimeMillis + viewConfiguration.longPressTimeoutMillis - last
+                        withTimeoutOrNull(left.coerceAtLeast(1)) { awaitPointerEvent().changes }
+                    }
+                    if (changes == null) {
+                        if (hold.value(PointerMove.DOWN, button(), row, col)) break
+                        scrollOnly = true
+                        continue
+                    }
+                    if (changes.any { it.isConsumed }) return@awaitEachGesture
+                    if (changes.none { it.pressed }) {
+                        if (!scrollOnly) {
+                            changes.forEach { it.consume() }
+                            tap.value(button(), row, col)
                         }
                         return@awaitEachGesture
                     }
-                    drag = slop()
+                    last = changes.first().uptimeMillis
+                    val touching = changes.filter { it.pressed }
+                    fingers = maxOf(fingers, touching.size)
+                    val strayed = touching.filter {
+                        (it.position - from.getOrPut(it.id) { it.position }).getDistance() > viewConfiguration.touchSlop
+                    }
+                    if (strayed.isEmpty()) continue
+                    if (fingers > 1) return@awaitEachGesture
+                    scrollOnly = true
+                    val by = strayed.first().position.y - down.position.y
+                    if (abs(by) > viewConfiguration.touchSlop) {
+                        dragged = strayed.first()
+                        dragged.consume()
+                        moved(by - sign(by) * viewConfiguration.touchSlop)
+                    }
                 }
-                if (drag == null) {
-                    // Lifted where it came down, and not at once taken for something else. A touch
-                    // that only stops the text gliding is no tap.
-                    val last = currentEvent.changes.firstOrNull { it.id == down.id }
-                    val lifted = last != null && !last.pressed && !last.isConsumed && currentEvent.changes.size == 1
-                    if (lifted && !stopped && last.uptimeMillis - down.uptimeMillis < viewConfiguration.longPressTimeoutMillis) {
-                        last.consume()
-                        tap.value(row, col)
+                if (dragged == null) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    val button = button()
+                    var at = row to col
+                    holding[0] = true
+                    try {
+                        do {
+                            val changes = awaitPointerEvent().changes
+                            changes.forEach { it.consume() }
+                            val now = changes.firstOrNull { it.id == down.id && it.pressed }?.let { cellAt(it.position) } ?: at
+                            if (now != at) hold.value(PointerMove.HELD, button, now.first, now.second)
+                            at = now
+                        } while (changes.any { it.pressed })
+                    } finally {
+                        holding[0] = false
+                        // However the touch ends, the program is not left with a button down.
+                        hold.value(PointerMove.UP, button, at.first, at.second)
                     }
                     return@awaitEachGesture
                 }
-                val whole = verticalDrag(drag.id) { change ->
+                val whole = verticalDrag(dragged.id) { change ->
                     speed.addPointerInputChange(change)
                     moved(change.positionChange().y)
                     change.consume()
@@ -332,6 +367,9 @@ private fun rememberLook(): ProgramLook {
         ProgramLook(regular, bold, italic, boldItalic, foreground, background)
     }
 }
+
+/** The buttons of the mouse by how many fingers they take. */
+private val BUTTONS = listOf(MouseButton.LEFT, MouseButton.RIGHT, MouseButton.MIDDLE)
 
 /** As many columns fit unless the user chose a size: opencode and the like need about that many. */
 private const val FITTING_COLUMNS = 64

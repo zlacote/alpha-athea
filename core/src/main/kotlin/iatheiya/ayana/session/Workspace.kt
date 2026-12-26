@@ -934,11 +934,11 @@ class Workspace(
         backend?.write((screen?.keyBytes(payload) ?: payload).toByteArray(Charsets.UTF_8))
     }
 
-    /** A tap on a cell of the full-screen program: a click with the left button, if it uses the mouse. */
-    fun tapProgram(row: Int, col: Int) = toProgram { it.press(row, col) }
+    /** A click on a cell of the full-screen program, if it uses the mouse. */
+    fun tapProgram(button: MouseButton, row: Int, col: Int) = toProgram { it.press(button, row, col) }
 
-    /** The right button on a cell of the full-screen program: pressed, moved or let go. */
-    fun rightButton(move: PointerMove, row: Int, col: Int) = toProgram { it.pointer(move, MouseButton.RIGHT, row, col) }
+    /** A button on a cell of the full-screen program: pressed, moved while down, or let go. */
+    fun holdProgram(move: PointerMove, button: MouseButton, row: Int, col: Int) = toProgram { it.pointer(move, button, row, col) }
 
     /** The finger moved the text by [lines] at a cell, towards its end if positive. */
     fun scrollProgram(row: Int, col: Int, lines: Int) = toProgram { it.scroll(row, col, lines) }

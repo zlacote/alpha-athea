@@ -134,11 +134,11 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         return if (applicationCursorKeys && cursorKey) "\u001BO" + sequence[2] else sequence
     }
 
-    /** The bytes of a click with the left button on a cell; null when the program does not want them. */
+    /** The bytes of a click with a button on a cell; null when the program does not want them. */
     @Synchronized
-    fun press(row: Int, col: Int): ByteArray? {
-        val down = pointer(PointerMove.DOWN, MouseButton.LEFT, row, col) ?: return null
-        return down + (pointer(PointerMove.UP, MouseButton.LEFT, row, col) ?: return down)
+    fun press(button: MouseButton, row: Int, col: Int): ByteArray? {
+        val down = pointer(PointerMove.DOWN, button, row, col) ?: return null
+        return down + (pointer(PointerMove.UP, button, row, col) ?: return down)
     }
 
     /**
@@ -1086,7 +1086,7 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
 }
 
 /** The buttons of a mouse a finger can stand for. */
-enum class MouseButton(internal val code: Int) { LEFT(0), RIGHT(2) }
+enum class MouseButton(internal val code: Int) { LEFT(0), MIDDLE(1), RIGHT(2) }
 
 /** What a held button does. */
 enum class PointerMove { DOWN, HELD, UP }

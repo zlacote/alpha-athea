@@ -3,13 +3,34 @@ package iatheiya.ayana.session
 /** A text and the place of the cursor in it. */
 data class TypedText(val text: String, val cursor: Int)
 
-/** Where a list item's line has what: `indent`, the marker (`-`, `+`, `*`, `12.`, `3)`), a space, the words. */
-private val ITEM = Regex("^([ \\t]*)([-+*]|\\d{1,9}[.)]) (.*)$")
+/**
+ * The opening of a list item in a line: a sign (`-`, `+`, `*`) or a number (`12.`, `3)`) from
+ * [indent] to [markerEnd], and where its words begin. A number and a plus open an item with no
+ * space after them as well, when a word follows at once (`+milk`, `1.milk`), as people write them;
+ * the other signs do not, being the start of an option or of a file mask as often.
+ */
+class ListItem internal constructor(private val line: String, val indent: Int, val markerEnd: Int, val wordsAt: Int) {
+    val isNumbered get() = line[indent].isDigit()
+    val marker get() = line.substring(indent, markerEnd)
+    val isEmpty get() = line.indices.none { it >= wordsAt && !line[it].isWhitespace() }
+}
 
-/** The place in [line] of the sign that stands for a dot, or -1 when it opens no such item. */
-fun bulletIn(line: String): Int {
-    val item = ITEM.matchEntire(line) ?: return -1
-    return if (item.groupValues[2].first().isDigit()) -1 else item.groupValues[1].length
+fun listItemIn(line: String): ListItem? {
+    var at = 0
+    while (at < line.length && (line[at] == ' ' || line[at] == '\t')) at++
+    val indent = at
+    val isDigit = { place: Int -> place < line.length && line[place] in '0'..'9' }
+    if (isDigit(at)) {
+        while (isDigit(at)) at++
+        if (at - indent > LONGEST_NUMBER || at >= line.length || (line[at] != '.' && line[at] != ')')) return null
+    } else if (at >= line.length || line[at] !in "-+*") {
+        return null
+    }
+    at++
+    val after = line.getOrNull(at) ?: return null
+    if (after == ' ' || after == NO_BREAK_SPACE) return ListItem(line, indent, at, at + 1)
+    val asWritten = after.isLetter() && line[indent] != '-' && line[indent] != '*'
+    return if (asWritten) ListItem(line, indent, at, at) else null
 }
 
 /**
@@ -21,18 +42,23 @@ fun listAfterBreak(text: String, cursor: Int): TypedText? {
     val breakAt = cursor - 1
     if (breakAt < 0 || text.getOrNull(breakAt) != '\n') return null
     val lineStart = text.lastIndexOf('\n', breakAt - 1) + 1
-    val (indent, marker, words) = ITEM.matchEntire(text.substring(lineStart, breakAt))?.destructured ?: return null
+    val line = text.substring(lineStart, breakAt)
+    val item = listItemIn(line) ?: return null
     val rest = text.substring(cursor)
-    if (words.isBlank()) {
+    if (item.isEmpty) {
         // Words after the cursor are an item split at its start, not an empty one.
         if (rest.substringBefore('\n').isNotBlank()) return null
         return TypedText(text.substring(0, lineStart) + rest, lineStart)
     }
-    val number = marker.dropLast(1).toIntOrNull()
-    val next = if (number == null) marker else "${number + 1}${marker.last()}"
+    val indent = line.substring(0, item.indent)
+    val sign = item.marker.last()
+    val number = if (item.isNumbered) item.marker.dropLast(1).toInt() else null
+    val next = if (number == null) item.marker else "${number + 1}$sign"
     val opening = "$indent$next "
-    val below = if (number == null) rest else renumbered(rest, indent, marker.last(), number + 1)
-    return TypedText(text.substring(0, cursor) + opening + below, cursor + opening.length)
+    val below = if (number == null) rest else renumbered(rest, indent, sign, number + 1)
+    // The space the item was written without is put in, so it is one for whoever reads it.
+    val above = text.substring(0, lineStart) + line.substring(0, item.markerEnd) + " " + line.substring(item.wordsAt) + "\n" + opening
+    return TypedText(above + below, above.length)
 }
 
 /** [rest] is the end of an item and what follows: the items right below it, numbered from [from], move on by one. */
@@ -47,3 +73,6 @@ private fun renumbered(rest: String, indent: String, sign: Char, from: Int): Str
     }
     return lines.joinToString("\n")
 }
+
+private const val LONGEST_NUMBER = 8
+private const val NO_BREAK_SPACE = '\u00a0'

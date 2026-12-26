@@ -27,6 +27,7 @@ import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.relocation.BringIntoViewModifierNode
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 
 /**
@@ -42,6 +43,8 @@ import androidx.compose.ui.text.input.TextFieldValue
  */
 class TextFollow(val scroll: ScrollState) {
     internal var layout by mutableStateOf<TextLayoutResult?>(null)
+    /** How places in the text stand in [layout], when that shows it changed (see [laidOut]). */
+    private var mapping: OffsetMapping = OffsetMapping.Identity
     internal var active by mutableIntStateOf(-1)
     internal var dragging by mutableStateOf(false)
     internal var ticket by mutableIntStateOf(0)
@@ -101,7 +104,7 @@ class TextFollow(val scroll: ScrollState) {
     fun offsetUnderFinger(): Int? {
         val at = finger ?: return null
         val result = layout ?: return null
-        return result.getOffsetForPosition(Offset(at.x - textLeft, at.y + scroll.value - textTop))
+        return result.placeAt(Offset(at.x - textLeft, at.y + scroll.value - textTop))
     }
 
     /**
@@ -123,9 +126,23 @@ class TextFollow(val scroll: ScrollState) {
         roomBelow = below
     }
 
-    fun laidOut(result: TextLayoutResult) {
+    fun laidOut(result: TextLayoutResult, shownAs: OffsetMapping = OffsetMapping.Identity) {
+        mapping = shownAs
         layout = result
     }
+
+    internal fun TextLayoutResult.placeAt(position: Offset): Int =
+        mapping.transformedToOriginal(getOffsetForPosition(position))
+
+    /** The line [place] of the text is on; the last one for a place past the text laid out. */
+    internal fun TextLayoutResult.lineOf(place: Int): Int {
+        val length = layoutInput.text.length
+        val end = mapping.transformedToOriginal(length)
+        return getLineForOffset(if (place >= end) length else mapping.originalToTransformed(place.coerceAtLeast(0)).coerceIn(0, length))
+    }
+
+    /** The text laid out reaches [place]. */
+    internal fun TextLayoutResult.holds(place: Int): Boolean = place <= mapping.transformedToOriginal(layoutInput.text.length)
 
     /** Brings [offset] into view, as the caret is: for a place set from outside the field. */
     fun reveal(offset: Int) {
@@ -243,7 +260,7 @@ fun TextFollowEffect(follow: TextFollow) {
                 } else {
                     scroll.value + view - follow.textTop - 1f
                 }
-                val reached = layout.getOffsetForPosition(Offset(finger.x - follow.textLeft, edgeY))
+                val reached = with(follow) { layout.placeAt(Offset(finger.x - textLeft, edgeY)) }
                 if (reached != reachedLast) {
                     reachedLast = reached
                     follow.onExtend?.invoke(follow.selectionTo(reached))
@@ -257,14 +274,11 @@ fun TextFollowEffect(follow: TextFollow) {
         if (ticket == 0) return@LaunchedEffect
         val moved = follow.active
         // The layout that already holds the change.
-        val layout = snapshotFlow { follow.layout }.filterNotNull().first { moved <= it.layoutInput.text.length }
+        val layout = snapshotFlow { follow.layout }.filterNotNull().first { with(follow) { it.holds(moved) } }
         val scroll = follow.scroll
         // An end that jumped (select all, a double tap far away) is shown at once, as the caret is;
         // only an end dragged a line at a time scrolls the text along at the edge.
-        val length = layout.layoutInput.text.length
-        val jumped = follow.from < 0 || kotlin.math.abs(
-            layout.getLineForOffset(moved.coerceIn(0, length)) - layout.getLineForOffset(follow.from.coerceIn(0, length)),
-        ) > JUMP_LINES
+        val jumped = follow.from < 0 || with(follow) { kotlin.math.abs(layout.lineOf(moved) - layout.lineOf(from)) } > JUMP_LINES
         val dragging = follow.dragging && !jumped
         val offset = moved
         // A finger stretching the selection inside the field has it exactly where the finger is:
@@ -273,7 +287,7 @@ fun TextFollowEffect(follow: TextFollow) {
         while (true) {
             if (follow.carrying) return@LaunchedEffect
             val now = follow.layout ?: layout
-            val line = now.getLineForOffset(offset.coerceIn(0, now.layoutInput.text.length))
+            val line = with(follow) { now.lineOf(offset) }
             val top = follow.textTop + now.getLineTop(line)
             val bottom = follow.textTop + now.getLineBottom(line)
             val lineHeight = (bottom - top).coerceAtLeast(1f)

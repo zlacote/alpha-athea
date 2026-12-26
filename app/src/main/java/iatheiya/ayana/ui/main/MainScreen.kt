@@ -368,7 +368,7 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
                                 contentBottomPadding = (bottomBarHeight - COMPOSER_GAP + Ui.spaceXs).coerceAtLeast(0.dp),
                                 onAreaResized = viewModel::onTranscriptAreaResized,
                                 onTap = viewModel::tapProgram,
-                                onRightButton = viewModel::rightButton,
+                                onHold = viewModel::holdProgram,
                                 onScroll = viewModel::scrollProgram,
                                 modifier = Modifier.fillMaxSize().then(soft),
                             )

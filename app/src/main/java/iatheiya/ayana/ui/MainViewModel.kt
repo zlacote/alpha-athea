@@ -1,5 +1,6 @@
 package iatheiya.ayana.ui
 
+import iatheiya.ayana.screen.MouseButton
 import iatheiya.ayana.screen.PointerMove
 import iatheiya.ayana.session.SearchHit
 import iatheiya.ayana.ui.main.WallpaperCache
@@ -442,10 +443,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun tapProgram(row: Int, col: Int) = workspace.tapProgram(row, col)
+    fun tapProgram(button: MouseButton, row: Int, col: Int) = workspace.tapProgram(button, row, col)
 
-    /** False when the program has no use for the right button. */
-    fun rightButton(move: PointerMove, row: Int, col: Int): Boolean = workspace.rightButton(move, row, col)
+    /** False when the program has no use for the button. */
+    fun holdProgram(move: PointerMove, button: MouseButton, row: Int, col: Int): Boolean = workspace.holdProgram(move, button, row, col)
 
     fun scrollProgram(row: Int, col: Int, lines: Int) = workspace.scrollProgram(row, col, lines)
 

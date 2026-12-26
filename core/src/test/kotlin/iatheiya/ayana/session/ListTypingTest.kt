@@ -37,7 +37,7 @@ class ListTypingTest {
 
     @Test
     fun `anything else is a plain line break`() {
-        for (plain in listOf("ls|", "-la|", "1.5 x|", "|- one", "- |one", "", "a -\n|").filter { '|' in it }) {
+        for (plain in listOf("ls|", "-la|", "*.txt|", "+|", "1.|", "+7|", "192.168.0.1 x|", "1.5 x|", "|- one", "- |one", "", "a -\n|").filter { '|' in it }) {
             assertNull(plain, enter(plain))
         }
         assertNull(listAfterBreak("- a", 3))
@@ -45,11 +45,9 @@ class ListTypingTest {
     }
 
     @Test
-    fun `a dot stands for the sign of an item`() {
-        assertEquals(0, bulletIn("+ a"))
-        assertEquals(2, bulletIn("  * "))
-        assertEquals(-1, bulletIn("1. a"))
-        assertEquals(-1, bulletIn("-a"))
-        assertEquals(-1, bulletIn("**a** b"))
+    fun `a missing space is put in`() {
+        assertEquals("+ one\n+ |", enter("+one|"))
+        assertEquals("1. one\n2. |", enter("1.one|"))
+        assertEquals("1. o\n2. |ne", enter("1.o|ne"))
     }
 }

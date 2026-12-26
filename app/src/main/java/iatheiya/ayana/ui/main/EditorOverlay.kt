@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material3.Icon
@@ -49,7 +50,7 @@ import iatheiya.ayana.ui.theme.MessageStyle
  * Full-screen editing surface, chat-app style: plain text over the whole canvas, a collapse
  * control top-right, send bottom-right. It opens with the cursor (or the selection) where it was
  * in the composer. Enter always starts a new line here, whatever it does in the composer: this
- * is where long commands are written. Markdown shows as it is meant (see [MarkdownLook]), and a
+ * is where long commands are written. Markdown shows as it is meant (see [markdownLook]), and a
  * list goes on by itself from line to line.
  */
 @Composable
@@ -104,12 +105,16 @@ fun EditorOverlay(
             // the field's own text nor the last text it sent out. Its own text comes back a frame
             // after it is typed, and must not be taken for a change from elsewhere.
             val sent = remember { ArrayDeque<String>() }
-            val echo = sent.indexOf(draft)
-            if (echo >= 0) {
-                // Our own text, coming back: what was sent before it is past.
-                repeat(echo + 1) { sent.removeFirst() }
-            } else if (draft != value.text) {
-                value = TextFieldValue(draft, TextRange(draft.length))
+            val seen = remember { arrayOf(draft) }
+            if (seen[0] != draft) {
+                seen[0] = draft
+                val echo = sent.indexOf(draft)
+                if (echo >= 0) {
+                    // Our own text, coming back: what was sent before it is past.
+                    repeat(echo + 1) { sent.removeFirst() }
+                } else if (draft != value.text) {
+                    value = TextFieldValue(draft, TextRange(draft.length))
+                }
             }
             follow.onExtend = { stretched ->
                 value = value.copy(selection = stretched)
@@ -117,6 +122,8 @@ fun EditorOverlay(
             }
             val codeBackground = MaterialTheme.colorScheme.surfaceVariant
             val signs = MaterialTheme.colorScheme.onSurfaceVariant
+            val caret = value.selection.end.takeIf { value.selection.collapsed }
+            val look = remember(value.text, caret, codeBackground, signs) { markdownLook(value.text, caret, codeBackground, signs) }
             BasicTextField(
                 value = value,
                 onValueChange = { raw ->
@@ -146,8 +153,8 @@ fun EditorOverlay(
                     .heightIn(min = viewport - Ui.spaceS * 2)
                     .focusRequester(focus),
                 textStyle = MessageStyle.copy(color = MaterialTheme.colorScheme.onBackground),
-                visualTransformation = remember(codeBackground, signs) { MarkdownLook(codeBackground, signs) },
-                onTextLayout = follow::laidOut,
+                visualTransformation = remember(look) { VisualTransformation { look } },
+                onTextLayout = { follow.laidOut(it, look.offsetMapping) },
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.None,
@@ -185,10 +192,15 @@ private val EDITOR_LANE = Ui.sendButtonInset + Ui.composerButtonSize + Ui.spaceL
 /** The list item that a line break just typed begins or ends; null when [now] is anything else. */
 private fun listGoneOn(before: TextFieldValue, now: TextFieldValue): TextFieldValue? {
     val cursor = now.selection.start
-    val from = before.selection.min
-    val typedBreak = now.selection.collapsed && cursor == from + 1 && now.text.getOrNull(from) == '\n' &&
-        now.text.length == before.text.length - before.selection.length + 1 &&
-        now.text.regionMatches(0, before.text, 0, from)
-    if (!typedBreak) return null
+    if (!now.selection.collapsed || now.text.getOrNull(cursor - 1) != '\n') return null
+    // What stood before the place of the break and after it is as it was; only a word the keyboard
+    // was still working on may have been put right by the same key.
+    val kept = now.text.length - cursor
+    val replacedTo = before.text.length - kept
+    if (replacedTo < before.selection.max || !now.text.regionMatches(cursor, before.text, replacedTo, kept)) return null
+    val word = before.composition
+    val from = if (word != null && word.max == replacedTo) minOf(word.min, before.selection.min) else before.selection.min
+    if (from >= cursor || !now.text.regionMatches(0, before.text, 0, from)) return null
+    if (now.text.indexOf('\n', from) != cursor - 1 || (word == null && from != cursor - 1)) return null
     return listAfterBreak(now.text, cursor)?.let { TextFieldValue(it.text, TextRange(it.cursor)) }
 }

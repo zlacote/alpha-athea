@@ -425,22 +425,23 @@ class TerminalScreenTest {
     @Test
     fun `each form of the mouse has its own bytes`() {
         val screen = TerminalScreen(rows = 30, cols = 300)
-        assertNull(screen.press(0, 0))
+        assertNull(screen.press(MouseButton.LEFT, 0, 0))
         screen.write("\u001B[?1049h")
-        assertNull(screen.press(0, 0))
+        assertNull(screen.press(MouseButton.LEFT, 0, 0))
         screen.write("\u001B[?1000h")
-        assertEquals("\u001B[M !!\u001B[M#!!", screen.press(0, 0).shown())
+        assertEquals("\u001B[M !!\u001B[M#!!", screen.press(MouseButton.LEFT, 0, 0).shown())
         // The oldest form has no way to name a cell this far.
-        assertNull(screen.press(1, 250))
+        assertNull(screen.press(MouseButton.LEFT, 1, 250))
         screen.write("\u001B[?1006h")
-        assertEquals("\u001B[<0;251;2M\u001B[<0;251;2m", screen.press(1, 250).shown())
+        assertEquals("\u001B[<0;251;2M\u001B[<0;251;2m", screen.press(MouseButton.LEFT, 1, 250).shown())
+        assertEquals("\u001B[<1;3;2M\u001B[<1;3;2m", screen.press(MouseButton.MIDDLE, 1, 2).shown())
         screen.write("\u001B[?1006l\u001B[?1015h")
-        assertEquals("\u001B[32;251;2M\u001B[35;251;2M", screen.press(1, 250).shown())
+        assertEquals("\u001B[32;251;2M\u001B[35;251;2M", screen.press(MouseButton.LEFT, 1, 250).shown())
         screen.write("\u001B[?1015l\u001B[?1000l\u001B[?9h")
-        assertEquals("\u001B[M !!", screen.press(0, 0).shown())
+        assertEquals("\u001B[M !!", screen.press(MouseButton.LEFT, 0, 0).shown())
         // Beside the grid counts as its edge.
         screen.write("\u001B[?1006h\u001B[?1003h")
-        assertEquals("\u001B[<0;300;30M\u001B[<0;300;30m", screen.press(99, 999).shown())
+        assertEquals("\u001B[<0;300;30M\u001B[<0;300;30m", screen.press(MouseButton.LEFT, 99, 999).shown())
     }
 
     @Test
@@ -486,8 +487,8 @@ class TerminalScreenTest {
         assertEquals("\u001B[?1000;1\$y\u001B[?1002;2\$y\u001B[?1016;0\$y", screen.takeReplies().shown())
         val other = TerminalScreen(rows = 3, cols = 9)
         other.write(screen.programModes()!!)
-        assertEquals(screen.press(1, 1).shown(), other.press(1, 1).shown())
+        assertEquals(screen.press(MouseButton.LEFT, 1, 1).shown(), other.press(MouseButton.LEFT, 1, 1).shown())
         screen.reset()
-        assertNull(screen.press(1, 1))
+        assertNull(screen.press(MouseButton.LEFT, 1, 1))
     }
 }
