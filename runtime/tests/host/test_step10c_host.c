@@ -199,6 +199,25 @@ static int open_special(void) {
   return 0;
 }
 
+/* A pair of the program that has a descriptor in its queue: that cannot be made again. */
+static int fd_on_its_way(void) {
+  int sv[2];
+  uint64_t label = AYANA_COLD_LABEL(1ULL);
+  union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } u;
+  memset(&u, 0, sizeof(u));
+  struct iovec io = { (void *)(uintptr_t)"x", 1u };
+  struct msghdr mh = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = u.room, .msg_controllen = sizeof(u.room) };
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 0;
+  for (int i = 0; i < 2; i++) {
+    if (setsockopt(sv[i], SOL_SOCKET, AYANA_COLD_LABEL_OPT, &label, sizeof(label)) != 0) return 0;
+  }
+  u.h.cmsg_level = SOL_SOCKET;
+  u.h.cmsg_type = SCM_RIGHTS;
+  u.h.cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(&u.h), &sv[0], sizeof(int));
+  return sendmsg(sv[0], &mh, 0) == 1;
+}
+
 static int child_main(const char *mode, const char *root) {
   int pg = getpagesize();
   struct ayana_header_page *h = (struct ayana_header_page *)map_at(AYANA_HEADER_ADDR_64, 0x8000);
@@ -242,7 +261,7 @@ static int child_main(const char *mode, const char *root) {
   strcpy((char *)m + 5 * pg, "text");
   mprotect(m + 5 * pg, (size_t)pg, PROT_READ);
 
-  if (!strcmp(mode, "socket")) (void)!socket(AF_PACKET, SOCK_DGRAM, 0);
+  if (!strcmp(mode, "socket") && !fd_on_its_way()) return 9;
   if (!strcmp(mode, "inotify")) (void)!inotify_init1(0);
   if (!strcmp(mode, "unwatched")) { /* it watches a file whose number is gone */
     struct epoll_event ev = { EPOLLIN, { .u64 = 0 } };
