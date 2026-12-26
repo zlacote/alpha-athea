@@ -76,8 +76,8 @@ extern void __attribute__((noreturn)) ayana_cold_switch_stack(uint64_t sp, void 
 extern void __attribute__((noreturn)) ayana_cold_enter(uint64_t frame_sp, uint64_t tls);
 extern long ayana_clone_thread_gate(uint64_t flags, void *child_boot_sp, void *ptid,
                                     void *tls, void *ctid, struct ayana_thread_slot *child_slot);
-extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
-    long code, uint64_t user_sp, struct ayana_stack_pool *pool, struct ayana_thread_slot *slot);
+extern void __attribute__((noreturn)) ayana_thread_exit(long code, struct ayana_stack_pool *pool,
+                                                          struct ayana_thread_slot *slot);
 
 
 
@@ -1024,6 +1024,8 @@ static uint64_t *rt_setup_dispatch_ro_alias(uint64_t *ro_addr, uint64_t *rw_addr
 static __attribute__((noinline))
 void rt_fork_child_begin(struct ayana_thread_slot *slot) {
   struct ayana_thread *t = &slot->thread;
+  /* Another thread may have held the pool's lock: free it before anything gives memory back. */
+  ayana_alloc_pool_post_fork(&g_alloc_pool);
   ayana_stacks_post_fork(&ayana_g_stack_pool, slot);
   ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
   slot->keeper_rfd = -1;
@@ -1036,7 +1038,6 @@ void rt_fork_child_begin(struct ayana_thread_slot *slot) {
   t->is_vfork_child = 0u;
   ayana_min_post_fork(t, t->tid_real);
   ayana_patch_table_post_fork(&g_patch_table);
-  ayana_alloc_pool_post_fork(&g_alloc_pool);
   ayana_patch_spin_post_fork(&g_patch_page_lock);
   ayana_patch_spin_post_fork(&g_cache_io_lock);
   if (t->dispatch_table) {
@@ -1116,6 +1117,9 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
       cslot->keeper_rfd = rfd;
     }
     cslot->thread = *t;
+    /* Nobody's until the new thread writes its own number: with the creator's, the creator's next
+     * syscall could find this slot and run on the stack of the new thread. */
+    cslot->thread.tid_real = 0u;
     cslot->thread.sig_state = &cslot->sig;
     cslot->thread.arena = &cslot->arena;
     cslot->thread.lock_depth = 0u;
@@ -1276,6 +1280,15 @@ static void rt_doorbell_work_cb(uint64_t work, void *ctx) {
   __atomic_fetch_and(&t->header->pending_exit_work, ~AYANA_EXIT_DOORBELL, __ATOMIC_RELEASE);
 }
 
+/* A patched site keeps the program's registers below its sp. A call that takes this very memory
+ * away (a thread that unmaps its own stack before it exits) has to trap: a trap leaves nothing there. */
+#define STUB_FRAME_BYTES 0x190ULL
+static int rt_takes_stub_frame(long nr, const long *a, uint64_t user_sp) {
+  if (nr != NR_MUNMAP && nr != NR_MREMAP && nr != NR_MMAP && nr != NR_MPROTECT && nr != NR_MADVISE) return 0;
+  return (uint64_t)a[0] < user_sp && (uint64_t)a[1] > 0ULL &&
+         (uint64_t)a[0] + (uint64_t)a[1] > user_sp - STUB_FRAME_BYTES;
+}
+
 /* C entry reached from ayana_stub_c_trampoline on the thread's 128 KB runtime
  * stack (execution-model 4.8). Signals stay open, so they interrupt a blocking
  * call; they are deferred and the exit check in start_aarch64.S delivers them.
@@ -1296,11 +1309,12 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
   }
 
   /* Shared syscall() wrapper safety: if a patched site later issues a trap-only
-   * syscall (clone/clone3/exit/rt_sigreturn/execve/sig*), restore `svc #0` at
+   * syscall (clone/clone3/exit/rt_sigreturn/execve/sig*, or one that takes the stub's
+   * frame away), restore `svc #0` at
    * site_pc, mark it permanently unpatchable, emit a 5-insn retry tail in the
    * stub block that restores guest x16/x17/x30 + sp (+160 B) and executes direct
    * `b <site_pc>`, and bounce to that tail via ret x17 -> ZERO registers lost. */
-  int nr_unpatchable = !ayana_patch_can_patch_nr(nr);
+  int nr_unpatchable = !ayana_patch_can_patch_nr(nr) || rt_takes_stub_frame(nr, args6, orig_user_sp);
   int dbg_active = (t->header && __atomic_load_n(&t->header->debug_active, __ATOMIC_ACQUIRE) != 0ULL) ? 1 : 0;
   if (nr_unpatchable || dbg_active) {
     /* Only mark permanently unpatchable for trap-only syscalls; debug-mode
@@ -1598,7 +1612,8 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
         ayana_rfd_pool_free(&g_rfd_pool, slot->keeper_rfd);
         slot->keeper_rfd = -1;
       }
-      ayana_thread_exit_on_user_stack(args[0], (uint64_t)uc->uc_mcontext.sp, &ayana_g_stack_pool, slot);
+      ayana_arena_reset(&slot->arena);
+      ayana_thread_exit(args[0], &ayana_g_stack_pool, slot);
     } else if (target == t->header->gate_entry &&
                ayana_dispatch_base_route((uint32_t)nr, t->cond_flags, t->platform_blocked) ==
                    AYANA_DISP_DIRECT) {

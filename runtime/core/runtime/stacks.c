@@ -40,6 +40,8 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
     uint64_t desired = ((gen + 1ULL) << 32) | (uint64_t)next;
     if (__atomic_compare_exchange_n(&sp->free_head, &head, desired, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      /* A thread finds its slot by its number: the last owner's must not be there any more. */
+      __atomic_store_n(&slot->thread.tid_real, 0u, __ATOMIC_RELAXED);
       __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
       ayana_arena_reset(&slot->arena);
       ayana_sig_thread_init(&slot->sig);

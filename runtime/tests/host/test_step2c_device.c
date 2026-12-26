@@ -14,7 +14,7 @@
  *   5. 2 waves x 8 concurrent threads (16 threads total) created via raw
  *      clone(CLONE_VM|CLONE_THREAD|...) exercising per-thread 128 KB
  *      sigaltstack, guarded copy_to_user EFAULT inside each thread, and
- *      safe exit + lock-free slot reclamation (ayana_thread_exit_on_user_stack)
+ *      safe exit + lock-free slot reclamation (ayana_thread_exit)
  */
 #include <stdint.h>
 #include "ayana/abi.h"

@@ -333,20 +333,20 @@ ayana_thread_child_trampoline:
   b ayana_sigreturn_gate
 
 /*
- * Safe thread exit without standing on freed runtime stack (4.3, B26):
- * void ayana_thread_exit_on_user_stack(long code, uint64_t user_sp,
- *                                      struct ayana_stack_pool *pool,
- *                                      struct ayana_thread_slot *slot)
+ * The end of a thread (4.3, B26):
+ * void ayana_thread_exit(long code, struct ayana_stack_pool *pool, struct ayana_thread_slot *slot)
+ * Gives the slot back as ayana_stacks_free does, but in registers alone: once the slot is in the
+ * list another thread may stand on this stack, and the program's own may be gone already (a
+ * detached thread of musl unmaps it as the last thing before it exits).
  */
 .balign 16
-.globl ayana_thread_exit_on_user_stack
-.type ayana_thread_exit_on_user_stack, %function
-ayana_thread_exit_on_user_stack:
+.globl ayana_thread_exit
+.type ayana_thread_exit, %function
+ayana_thread_exit:
   hint #34                /* bti c */
   mov x19, x0
-  mov x20, x1
-  mov x21, x2
-  mov x22, x3
+  mov x21, x1
+  mov x22, x2
 
   sub sp, sp, #16
   mvn x9, xzr
@@ -360,12 +360,22 @@ ayana_thread_exit_on_user_stack:
   mov x6, xzr
   bl ayana_gate
 
-  bic x9, x20, #15
-  mov sp, x9
-
-  mov x0, x21
-  mov x1, x22
-  bl ayana_stacks_free
+  add  x9, x22, #0x0c           /* &slot->in_use */
+  stlr wzr, [x9]
+  ldr  w10, [x22, #0x04]        /* slot->index */
+  add  x11, x21, #0x18          /* &pool->free_head */
+1:
+  ldar x12, [x11]
+  str  w12, [x22, #0x08]        /* slot->next_free = index in the head */
+  lsr  x13, x12, #32
+  add  x13, x13, #1             /* the head's generation, one on */
+  orr  x13, x10, x13, lsl #32
+2:
+  ldaxr x14, [x11]
+  cmp  x14, x12
+  b.ne 1b
+  stlxr w15, x13, [x11]
+  cbnz w15, 2b
 
   mov x0, #93             /* __NR_exit */
   mov x1, x19

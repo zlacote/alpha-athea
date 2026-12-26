@@ -63,6 +63,8 @@ struct ayana_thread_slot {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_base) == 0x18, "slot alt_stack_base offset");
 _Static_assert(offsetof(struct ayana_thread_slot, alt_stack_size) == 0x20, "slot alt_stack_size offset");
+_Static_assert(offsetof(struct ayana_thread_slot, index)          == 0x04, "slot index offset");
+_Static_assert(offsetof(struct ayana_thread_slot, next_free)      == 0x08, "slot next_free offset");
 _Static_assert(offsetof(struct ayana_thread_slot, in_use)         == 0x0c, "slot in_use offset");
 _Static_assert(offsetof(struct ayana_thread_slot, rt_stack_top)   == 0x28, "slot rt_stack_top offset");
 _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayana_thread, tid_real) == AYANA_SLOT_TID_REAL_OFF, "slot tid_real offset");
@@ -87,6 +89,7 @@ struct ayana_stack_pool {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(struct ayana_stack_pool, base)   == 0x00, "pool base offset");
 _Static_assert(offsetof(struct ayana_stack_pool, carved) == 0x14, "pool carved offset");
+_Static_assert(offsetof(struct ayana_stack_pool, free_head) == 0x18, "pool free_head offset");
 #endif
 
 int ayana_stacks_init(struct ayana_stack_pool *sp,
