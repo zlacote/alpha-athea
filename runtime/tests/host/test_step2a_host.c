@@ -203,19 +203,28 @@ static void test_stacks(void) {
   check("stacks capacity == 4", sp.capacity == 4u);
 
   struct ayana_thread_slot *s0 = ayana_stacks_alloc(&sp);
+  check("only slot known", sp.live == 1u && s0 && sp.only == s0->index + 1u);
   struct ayana_thread_slot *s1 = ayana_stacks_alloc(&sp);
   check("stacks alloc s0, s1", s0 && s1 && s0 != s1);
+  check("two slots: none is the only one", sp.live == 2u && sp.only == 0u);
+  s1->thread.tid_real = 5000u;
+  ayana_stacks_found(&sp, s1);
+  check("found slot remembered by thread number",
+        sp.only == 0u && sp.slot_hint[5000u & ((1u << AYANA_SLOT_HINT_BITS) - 1u)] == s1->index + 1u);
   check("stacks 128KB alt_stack", s0->alt_stack_size == AYANA_SLOT_ALT_SIZE && AYANA_SLOT_ALT_SIZE == 0x20000ULL);
   check("slot_from_sp alt", ayana_stacks_from_sp(&sp, s0->alt_stack_base + 1024) == s0);
   check("slot_from_sp rt",  ayana_stacks_from_sp(&sp, s1->rt_stack_top - 64) == s1);
   check("slot_from_sp out", ayana_stacks_from_sp(&sp, base - 4096) == NULL);
 
   ayana_stacks_free(&sp, s0);
+  ayana_stacks_found(&sp, s1);
+  check("the one left is the only one again", sp.live == 1u && sp.only == s1->index + 1u);
   struct ayana_thread_slot *s0_again = ayana_stacks_alloc(&sp);
   check("stacks lock-free reuse", s0_again == s0 && sp.carved == 2u);
 
   ayana_stacks_post_fork(&sp, s0_again);
-  check("post_fork s1 reclaimed", s1->in_use == 0u && s0_again->in_use == 1u);
+  check("post_fork s1 reclaimed", s1->in_use == 0u && s0_again->in_use == 1u &&
+        sp.live == 1u && sp.only == s0_again->index + 1u);
 
   munmap(raw, raw_sz);
 }

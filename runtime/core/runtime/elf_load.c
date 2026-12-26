@@ -78,6 +78,9 @@ static inline int is_mmap_err(long r) {
   return (r < 0 && r >= -4095L);
 }
 
+/* Programs are loaded while the process has one thread. */
+static struct elf64_phdr g_phdrs[64];
+
 long ayana_elf_load_fd(int fd,
                        uint64_t page_size,
                        uint64_t win_base,
@@ -101,15 +104,15 @@ long ayana_elf_load_fd(int fd,
     return -E_NOEXEC;
   }
 
-  /* Pass 1: find bounding span [lo, hi) of all PT_LOAD segments (no large stack array). */
+  r = pread_exact(fd, g_phdrs, (uint64_t)eh.e_phnum * sizeof(g_phdrs[0]), eh.e_phoff, gate, nrs->nr_pread64);
+  if (r != 0) return r;
+
+  /* Pass 1: find bounding span [lo, hi) of all PT_LOAD segments. */
   uint64_t mask = page_size - 1ULL;
   uint64_t lo = ~0ULL;
   uint64_t hi = 0ULL;
   for (uint16_t i = 0; i < eh.e_phnum; i++) {
-    struct elf64_phdr ph;
-    r = pread_exact(fd, &ph, sizeof(ph), eh.e_phoff + (uint64_t)i * sizeof(ph),
-                    gate, nrs->nr_pread64);
-    if (r != 0) return r;
+    const struct elf64_phdr ph = g_phdrs[i];
     if (ph.p_type != PT_LOAD) continue;
     if (ph.p_memsz < ph.p_filesz) return -E_NOEXEC;
     if ((ph.p_vaddr & mask) != (ph.p_offset & mask)) return -E_NOEXEC;
@@ -146,10 +149,7 @@ long ayana_elf_load_fd(int fd,
   /* Pass 2: map each PT_LOAD segment. */
   uint64_t phdr_addr = 0u;
   for (uint16_t i = 0; i < eh.e_phnum; i++) {
-    struct elf64_phdr ph;
-    r = pread_exact(fd, &ph, sizeof(ph), eh.e_phoff + (uint64_t)i * sizeof(ph),
-                    gate, nrs->nr_pread64);
-    if (r != 0) goto fail;
+    const struct elf64_phdr ph = g_phdrs[i];
     if (ph.p_type == PT_PHDR) phdr_addr = load_bias + ph.p_vaddr;
     if (ph.p_type != PT_LOAD) continue;
 

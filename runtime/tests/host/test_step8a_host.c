@@ -390,9 +390,10 @@ int main(void) {
                   ayana_patch_can_patch_nr(435 /* clone3 */) == 0 &&
                   ayana_patch_can_patch_nr(221 /* execve */) == 0 &&
                   ayana_patch_can_patch_nr(93 /* exit */) == 0 &&
-                  ayana_patch_can_patch_nr(135 /* rt_sigprocmask */) == 0 &&
+                  ayana_patch_can_patch_nr(135 /* rt_sigprocmask */) == 1 &&
+                  ayana_patch_can_patch_nr(133 /* rt_sigsuspend */) == 0 &&
                   ayana_patch_can_patch_nr(139 /* rt_sigreturn */) == 0);
-    check("step8b: ayana_patch_can_patch_nr permits normal syscalls & blocks clone/exec/exit/sig", pol_ok);
+    check("step8b: ayana_patch_can_patch_nr permits normal syscalls & blocks clone/exec/exit/sigreturn", pol_ok);
 
     /* Live W^X atomic page swap via mremap(MREMAP_MAYMOVE | MREMAP_FIXED). */
     long ps = sysconf(_SC_PAGESIZE);

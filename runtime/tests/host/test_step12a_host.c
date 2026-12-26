@@ -490,13 +490,17 @@ static void suite_files(void) {
         is(CG "/a/pids.max", "9\n") && wr(CG "/a/pids.max", "max") == 0);
   check("files: mkdir and rmdir through the symlink", mk("/etc/cg/sym") == 0 && is(CG "/a/sym/cgroup.procs", "") && rm("/etc/cg/sym") == 0 &&
         rd(CG "/a/sym/cgroup.procs") == -ENOENT);
+  check("files: a slash at the end asks for a directory", mk(CG "/a/s/") == 0 && mk("/etc/cg/s/t/") == 0 &&
+        is(CG "/a/s/t/cgroup.procs", "") && rd(CG "/a/pids.max/") == -ENOTDIR &&
+        E(56, AT_FDCWD, (long)CG "/a/s/x/", O_WRONLY | O_CREAT, 0644, 0) == -EISDIR &&
+        rm("/etc/cg/s/t/") == 0 && rm(CG "/a/s/") == 0 && rd(CG "/a/s/cgroup.procs") == -ENOENT);
   check("files: /.ayana stays hidden", rd("/.ayana/cgroup/cgroup.procs") == -ENOENT &&
         E(56, AT_FDCWD, (long)"/.ayana", O_RDONLY | O_DIRECTORY, 0, 0) == -ENOENT &&
         E(56, AT_FDCWD, (long)CG "/../../../.ayana", O_RDONLY | O_DIRECTORY, 0, 0) == -ENOENT);
 
   snprintf(p, sizeof(p), "%s/etc/h", g_base);
-  check("files: also through a symlink", symlink("/.ayana", p) == 0 &&
-        E(56, AT_FDCWD, (long)"/etc/h", O_RDONLY | O_DIRECTORY, 0, 0) == -ENOENT && mk("/etc/h/cgroup2") == -ENOENT);
+  check("files: also through a symlink to the root", symlink("/", p) == 0 &&
+        E(56, AT_FDCWD, (long)"/etc/h/.ayana", O_RDONLY | O_DIRECTORY, 0, 0) == -ENOENT && mk("/etc/h/.ayana/cgroup2") == -ENOENT);
 
   check("files: creating a file is EACCES", E(56, AT_FDCWD, (long)CG "/a/new", O_RDWR | O_CREAT, 0644, 0) == -EACCES);
   check("files: O_TMPFILE is refused", E(56, AT_FDCWD, (long)CG "/a", O_RDWR | O_TMPFILE, 0600, 0) == -EOPNOTSUPP);

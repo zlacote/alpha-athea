@@ -583,19 +583,6 @@ void cgs_start(struct cgs *c, const uint8_t *cells, uint32_t count) {
     if (i != CG_ROOT) (void)mkdir(p, 0755);
     (void)shadow_files(c, i, 0u, 0u);
   }
-  /* A link of the root file system into /sys/fs/cgroup is resolved by the
-   * kernel inside the root directory, where this link leads to the tree. */
-  char link_p[640];
-  char *sys = link_p + snprintf(link_p, sizeof(link_p), "%.*s", (int)(strlen(top) - strlen("/.ayana")), top);
-  static const char *const dirs[] = { "/sys", "/sys/fs" };
-  for (size_t i = 0u; i < 2u; i++) {
-    snprintf(sys, 32u, "%s", dirs[i]);
-    (void)mkdir(link_p, 0755);
-  }
-  snprintf(sys, 32u, "/sys/fs/cgroup");
-  (void)rmdir(link_p);
-  if (symlink("/.ayana/cgroup", link_p) != 0) { /* already there, or not permitted */ }
-
   c->dirty = 1;
   if (restored) {
     refresh_threads(c, CG_ROOT);

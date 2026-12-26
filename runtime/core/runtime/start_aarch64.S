@@ -149,15 +149,30 @@ ayana_uaccess_start:
 ayana_uaccess_copy_from_user:
 ayana_uaccess_copy_to_user:
   hint #34                /* bti c */
-  cbz x2, 2f
-  mov x3, xzr
+  subs x2, x2, #16
+  b.lo 2f
 1:
-  ldrb w4, [x1, x3]
-  strb w4, [x0, x3]
-  add x3, x3, #1
-  cmp x3, x2
-  b.lo 1b
-2:
+  ldp x3, x4, [x1], #16
+  stp x3, x4, [x0], #16
+  subs x2, x2, #16
+  b.hs 1b
+2:                        /* the low four bits of x2 are what is left */
+  tbz x2, #3, 3f
+  ldr x3, [x1], #8
+  str x3, [x0], #8
+3:
+  tbz x2, #2, 4f
+  ldr w3, [x1], #4
+  str w3, [x0], #4
+4:
+  tbz x2, #1, 5f
+  ldrh w3, [x1], #2
+  strh w3, [x0], #2
+5:
+  tbz x2, #0, 6f
+  ldrb w3, [x1]
+  strb w3, [x0]
+6:
   mov x0, xzr
   ret
 
@@ -362,6 +377,12 @@ ayana_thread_exit:
 
   add  x9, x22, #0x0c           /* &slot->in_use */
   stlr wzr, [x9]
+  add  x9, x21, #AYANA_POOL_LIVE_OFF
+3:
+  ldaxr w10, [x9]
+  sub  w10, w10, #1
+  stlxr w11, w10, [x9]
+  cbnz w11, 3b
   ldr  w10, [x22, #0x04]        /* slot->index */
   add  x11, x21, #0x18          /* &pool->free_head */
 1:
@@ -491,23 +512,21 @@ ayana_stub_c_trampoline:
   mov x19, sp
   mov x20, x16
 
-  /* Fast stackless slot lookup: when carved == 1 (single-threaded process, no
-   * second thread has ever been created), slot0 is the only live slot -- ZERO
-   * kernel gettid syscall required. Multi-threaded processes fall through. */
+  /* Which slot is this thread's? One that is alone need not ask the kernel who it is. */
   adrp x1, ayana_g_stack_pool
   add  x1, x1, :lo12:ayana_g_stack_pool
   ldr  x2, [x1, #0x00]          /* pool->base */
-  add  x3, x1, #0x14            /* &pool->carved */
-  ldar w3, [x3]                 /* atomic acquire carved count */
-  cmp  w3, #1
-  b.ne .Lstub_multi_slot
-  add  x5, x2, #0x28, lsl #12   /* slot0 = base + AYANA_SLOT_META_OFF */
-  add  x6, x5, #0x0c            /* &slot0->in_use */
-  ldar w6, [x6]
-  cbnz w6, .Lstub_slot_found
+  add  x3, x1, #AYANA_POOL_ONLY_OFF
+  ldar w5, [x3]
+  cbz  w5, .Lstub_multi_slot
+  sub  w5, w5, #1
+  lsl  x5, x5, #18              /* AYANA_SLOT_SHIFT */
+  add  x5, x2, x5
+  add  x5, x5, #0x28, lsl #12   /* slot = base + (i << 18) + AYANA_SLOT_META_OFF */
+  b    .Lstub_slot_found
 
 .Lstub_multi_slot:
-  /* Multi-threaded stackless leaf lookup: ZERO C calls on guest stack. */
+  /* ZERO C calls on the guest stack: a leaf, then where the slot was last time, then all slots. */
   bl   ayana_gettid_leaf
   cbz  w0, .Lstub_no_slot
   adrp x1, ayana_g_stack_pool
@@ -515,6 +534,22 @@ ayana_stub_c_trampoline:
   ldr  x2, [x1, #0x00]          /* pool->base */
   add  x3, x1, #0x14            /* &pool->carved */
   ldar w3, [x3]                 /* atomic acquire carved count */
+  ubfx x4, x0, #0, #AYANA_SLOT_HINT_BITS
+  add  x4, x1, x4, lsl #2
+  ldr  w4, [x4, #AYANA_POOL_HINT_OFF]
+  sub  w4, w4, #1               /* none: a number that is too high */
+  cmp  w4, w3
+  b.hs .Lstub_all_slots
+  lsl  x5, x4, #18
+  add  x5, x2, x5
+  add  x5, x5, #0x28, lsl #12
+  add  x6, x5, #0x0c            /* &slot->in_use */
+  ldar w6, [x6]
+  cbz  w6, .Lstub_all_slots
+  ldr  w6, [x5, #AYANA_SLOT_TID_REAL_OFF]
+  cmp  w6, w0
+  b.eq .Lstub_slot_found
+.Lstub_all_slots:
   mov  w4, wzr                  /* i = 0 */
 .Lstub_slot_loop:
   cmp  w4, w3

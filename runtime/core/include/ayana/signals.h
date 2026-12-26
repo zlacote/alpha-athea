@@ -236,6 +236,10 @@ static inline int ayana_sig_should_defer(const struct ayana_thread *t,
 }
 
 /* Sync kernel-inherited SIG_IGN dispositions into virtual sig_table after execve. */
+/* The signals a program started by this thread finds ignored. */
+uint64_t ayana_sig_ignored_after_exec(const struct ayana_thread *t, const struct ayana_sig_table *tbl);
+/* A program started inside takes them over; the first one asks the kernel. */
+void ayana_sig_inherit_ignored(struct ayana_thread *t, struct ayana_sig_table *tbl, uint64_t ignored);
 void ayana_sig_sync_inherited_ign(struct ayana_thread *t,
                                   struct ayana_sig_table *tbl,
                                   long nr_rt_sigaction);

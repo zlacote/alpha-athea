@@ -32,8 +32,6 @@ int ayana_patch_can_patch_nr(long nr) {
     case 94:  /* exit_group */
     case 132: /* sigaltstack */
     case 133: /* rt_sigsuspend */
-    case 134: /* rt_sigaction */
-    case 135: /* rt_sigprocmask */
     case 139: /* rt_sigreturn */
     case 220: /* clone */
     case 221: /* execve */
@@ -191,6 +189,15 @@ int ayana_patch_alloc_retry_tail(struct ayana_patch_table *pt, uint64_t site_pc,
   return 0;
 }
 
+/* The tables are looked through often, by every munmap for one, and are mostly empty. */
+static uint32_t sites_end(const struct ayana_patch_table *pt) {
+  return __atomic_load_n(&pt->sites_end, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t pages_end(const struct ayana_patch_table *pt) {
+  return __atomic_load_n(&pt->pages_end, __ATOMIC_ACQUIRE);
+}
+
 int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
                            uint64_t *out_stub_pc, uint32_t *out_branch_insn,
                            uint32_t out_stub_insns[AYANA_PATCH_STUB_INSNS]) {
@@ -200,7 +207,7 @@ int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
 
   pt_lock(pt);
   int reuse_slot = -1;
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+  for (uint32_t i = 0; i < sites_end(pt); i++) {
     if (pt->sites[i].in_use && pt->sites[i].site_pc == site_pc) {
       uint32_t bi = pt->sites[i].block_idx;
       if (bi < AYANA_PATCH_MAX_BLOCKS && !pt->blocks[bi].retired) {
@@ -255,6 +262,7 @@ int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
   s->stub_pc = stub_pc;
   s->orig_insn = AYANA_AARCH64_SVC0_INSN;
   if (is_new) pt->site_count++;
+  if ((uint32_t)sslot >= sites_end(pt)) __atomic_store_n(&pt->sites_end, (uint32_t)sslot + 1u, __ATOMIC_RELEASE);
 
   *out_stub_pc = stub_pc;
   *out_branch_insn = br_insn;
@@ -265,7 +273,7 @@ int ayana_patch_alloc_site(struct ayana_patch_table *pt, uint64_t site_pc,
 int ayana_patch_has_site(const struct ayana_patch_table *pt, uint64_t site_pc) {
   if (!pt) return 0;
   site_pc = ayana_strip_tag(site_pc);
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+  for (uint32_t i = 0; i < sites_end(pt); i++) {
     if (pt->sites[i].in_use && pt->sites[i].site_pc == site_pc) {
       uint32_t bi = pt->sites[i].block_idx;
       if (bi < AYANA_PATCH_MAX_BLOCKS && !pt->blocks[bi].retired) return 1;
@@ -319,13 +327,14 @@ void ayana_patch_record_page(struct ayana_patch_table *pt, uint64_t page_addr,
   page_addr = ayana_strip_tag(page_addr);
   pt_lock(pt);
   int free_i = -1;
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+  for (uint32_t i = 0; i < pages_end(pt); i++) {
     if (pt->pages[i].in_use && pt->pages[i].page_addr == page_addr) {
       pt_unlock(pt);
       return;
     }
     if (!pt->pages[i].in_use && free_i < 0) free_i = (int)i;
   }
+  if (free_i < 0 && pages_end(pt) < AYANA_PATCH_MAX_PAGES) free_i = (int)pages_end(pt);
   if (free_i >= 0) {
     struct ayana_patched_page *p = &pt->pages[free_i];
     p->page_addr = page_addr;
@@ -339,6 +348,7 @@ void ayana_patch_record_page(struct ayana_patch_table *pt, uint64_t page_addr,
     p->ctime_sec = ctime_sec;
     p->cache_valid = cache_valid;
     __atomic_store_n(&p->in_use, 1u, __ATOMIC_RELEASE);
+    if ((uint32_t)free_i >= pages_end(pt)) __atomic_store_n(&pt->pages_end, (uint32_t)free_i + 1u, __ATOMIC_RELEASE);
   } else {
     __atomic_fetch_add(&pt->overflow_pages, 1u, __ATOMIC_RELAXED);
   }
@@ -349,7 +359,7 @@ int ayana_patch_find_page(const struct ayana_patch_table *pt, uint64_t page_addr
                           struct ayana_patched_page *out) {
   if (!pt || page_addr == 0ULL) return 0;
   page_addr = ayana_strip_tag(page_addr);
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+  for (uint32_t i = 0; i < pages_end(pt); i++) {
     if (__atomic_load_n(&pt->pages[i].in_use, __ATOMIC_ACQUIRE) &&
         pt->pages[i].page_addr == page_addr) {
       if (out) *out = pt->pages[i];
@@ -365,7 +375,7 @@ void ayana_patch_untrack_range(struct ayana_patch_table *pt, uint64_t addr, uint
   uint64_t hi = lo + len;
   if (hi < lo) hi = ~0ULL;
   pt_lock(pt);
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_PAGES; i++) {
+  for (uint32_t i = 0; i < pages_end(pt); i++) {
     if (pt->pages[i].in_use &&
         pt->pages[i].page_addr >= lo && pt->pages[i].page_addr < hi) {
       __atomic_store_n(&pt->pages[i].in_use, 0u, __ATOMIC_RELEASE);
@@ -379,12 +389,18 @@ void ayana_patch_untrack_range(struct ayana_patch_table *pt, uint64_t addr, uint
       __atomic_store_n(&pt->unpatchable[i], 0ULL, __ATOMIC_RELEASE);
     }
   }
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+  for (uint32_t i = 0; i < sites_end(pt); i++) {
     if (pt->sites[i].in_use &&
         pt->sites[i].site_pc >= lo && pt->sites[i].site_pc < hi) {
       pt->sites[i].in_use = 0u;
     }
   }
+  uint32_t e = sites_end(pt);
+  while (e > 0u && !pt->sites[e - 1u].in_use) e--;
+  __atomic_store_n(&pt->sites_end, e, __ATOMIC_RELEASE);
+  e = pages_end(pt);
+  while (e > 0u && !pt->pages[e - 1u].in_use) e--;
+  __atomic_store_n(&pt->pages_end, e, __ATOMIC_RELEASE);
   pt_unlock(pt);
 }
 
@@ -393,7 +409,7 @@ int ayana_patch_has_site_in_range(const struct ayana_patch_table *pt, uint64_t a
   uint64_t lo = ayana_strip_tag(addr);
   uint64_t hi = lo + len;
   if (hi < lo) hi = ~0ULL;
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+  for (uint32_t i = 0; i < sites_end(pt); i++) {
     if (!pt->sites[i].in_use) continue;
     uint32_t bi = pt->sites[i].block_idx;
     if (bi < AYANA_PATCH_MAX_BLOCKS && pt->blocks[bi].retired) continue;
@@ -411,7 +427,7 @@ uint32_t ayana_patch_collect_sites_in_range(const struct ayana_patch_table *pt,
   uint64_t hi = lo + len;
   if (hi < lo) hi = ~0ULL;
   uint32_t n = 0u;
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES && n < max_pcs; i++) {
+  for (uint32_t i = 0; i < sites_end(pt) && n < max_pcs; i++) {
     if (!pt->sites[i].in_use) continue;
     uint32_t bi = pt->sites[i].block_idx;
     if (bi < AYANA_PATCH_MAX_BLOCKS && pt->blocks[bi].retired) continue;
@@ -441,7 +457,7 @@ int ayana_patch_stub_to_site(const struct ayana_patch_table *pt, uint64_t pc,
                              uint64_t *out_site_pc, int *out_is_retired) {
   if (!pt) return 0;
   pc = ayana_strip_tag(pc);
-  for (uint32_t i = 0; i < AYANA_PATCH_MAX_SITES; i++) {
+  for (uint32_t i = 0; i < sites_end(pt); i++) {
     if (!pt->sites[i].in_use) continue;
     uint64_t lo = pt->sites[i].stub_pc;
     if (pc >= lo && pc < lo + AYANA_PATCH_STUB_BYTES) {

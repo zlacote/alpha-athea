@@ -11,6 +11,21 @@ static inline struct ayana_thread_slot *slot_at_index(const struct ayana_stack_p
   return (struct ayana_thread_slot *)(uintptr_t)(slot_base + AYANA_SLOT_META_OFF);
 }
 
+static void count_in(struct ayana_stack_pool *sp, const struct ayana_thread_slot *slot) {
+  uint32_t before = __atomic_fetch_add(&sp->live, 1u, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&sp->only, before == 0u ? slot->index + 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void ayana_stacks_found(struct ayana_stack_pool *sp, const struct ayana_thread_slot *slot) {
+  /* A thread that is alone cannot get company behind its back. */
+  if (__atomic_load_n(&sp->live, __ATOMIC_ACQUIRE) == 1u) {
+    __atomic_store_n(&sp->only, slot->index + 1u, __ATOMIC_RELEASE);
+    return;
+  }
+  uint32_t *h = &sp->slot_hint[slot->thread.tid_real & ((1u << AYANA_SLOT_HINT_BITS) - 1u)];
+  if (__atomic_load_n(h, __ATOMIC_RELAXED) != slot->index + 1u) __atomic_store_n(h, slot->index + 1u, __ATOMIC_RELAXED);
+}
+
 int ayana_stacks_init(struct ayana_stack_pool *sp,
                       uint64_t base, uint64_t size,
                       ayana_mprotect_fn mprotect_cb,
@@ -23,6 +38,8 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
   sp->capacity = (uint32_t)(size >> AYANA_SLOT_SHIFT);
   __atomic_store_n(&sp->carved, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&sp->free_head, (uint64_t)AYANA_SLOT_NONE, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->live, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->only, 0u, __ATOMIC_RELEASE);
   sp->mprotect_cb = mprotect_cb;
   sp->alloc_pool = alloc_pool;
   return 0;
@@ -51,6 +68,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
       slot->thread.is_vfork_child = 0u;
       slot->thread.robust_list_head = 0ULL;
       slot->thread.robust_list_len = 0ULL;
+      count_in(sp, slot);
       return slot;
     }
   }
@@ -86,6 +104,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   slot->keeper_rfd = -1;
   ayana_arena_init(&slot->arena, sp->alloc_pool);
   __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
+  count_in(sp, slot);
   return slot;
 }
 
@@ -93,6 +112,7 @@ void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *sl
   if (!sp || !slot || slot->magic != AYANA_SLOT_MAGIC) return;
   ayana_arena_reset(&slot->arena);
   __atomic_store_n(&slot->in_use, 0u, __ATOMIC_RELEASE);
+  __atomic_fetch_sub(&sp->live, 1u, __ATOMIC_ACQ_REL);
 
   uint64_t head = __atomic_load_n(&sp->free_head, __ATOMIC_ACQUIRE);
   for (;;) {
@@ -146,4 +166,6 @@ void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
     head_idx = i;
   }
   __atomic_store_n(&sp->free_head, (uint64_t)head_idx, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->live, keep_slot ? 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->only, keep_slot ? keep_slot->index + 1u : 0u, __ATOMIC_RELEASE);
 }

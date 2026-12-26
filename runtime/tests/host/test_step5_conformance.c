@@ -971,10 +971,10 @@ int main(void) {
    *     symlink-to-/.ayana escape defense.
    * ------------------------------------------------------------------ */
   {
-    char d_dev[300], d_shm[320];
-    snprintf(d_dev, sizeof(d_dev), "%s/dev", rootdir);
-    snprintf(d_shm, sizeof(d_shm), "%s/dev/shm", rootdir);
-    mkdir(d_dev, 0755);
+    char d_sh_ay[300], d_shm[320];
+    snprintf(d_sh_ay, sizeof(d_sh_ay), "%s/.ayana", rootdir);
+    snprintf(d_shm, sizeof(d_shm), "%s" AYANA_SHM_DIR, rootdir);
+    mkdir(d_sh_ay, 0700);
     mkdir(d_shm, 0777);
     long a_shm[6] = { AT_FDCWD, (long)(uintptr_t)"/dev/shm/sem.pymp", O_CREAT | O_RDWR | O_TRUNC, 0600, 0, 0 };
     long sfd = ayana_engine_syscall(&t, 56 /* openat */, a_shm, 0);
@@ -989,8 +989,8 @@ int main(void) {
       unlink(real_sem);
     }
     rmdir(d_shm);
-    rmdir(d_dev);
-    check("dev_shm: /dev/shm backed by rootfs/dev/shm for POSIX semaphores", shm_ok);
+    rmdir(d_sh_ay);
+    check("dev_shm: /dev/shm is a directory of the container, for POSIX semaphores", shm_ok);
 
     long a_mkop[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/op_dir", 0755, 0, 0, 0 };
     long mk_op_r = ayana_engine_syscall(&t, 34 /* mkdirat */, a_mkop, 0);
@@ -1019,18 +1019,17 @@ int main(void) {
     mkdir(d_cc2, 0700);
     int csf = open(f_cc2, O_CREAT | O_RDWR, 0600);
     if (csf >= 0) close(csf);
-    int sym_r = symlink("/.ayana/cache/secret.sites", s_esc);
-
-    long a_esc_o[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/sneak_ay", O_RDONLY, 0, 0, 0 };
-    long esc_or = ayana_engine_syscall(&t, 56 /* openat */, a_esc_o, 0);
-    uint8_t sx_esc[256];
-    long a_esc_s[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/sneak_ay", 0, 0x7ff, (long)(uintptr_t)sx_esc, 0 };
-    long esc_sr = ayana_engine_syscall(&t, 291 /* statx */, a_esc_s, 0);
+    /* No link in a container names the folder: the kernel follows links by itself. */
+    long a_esc[6] = { (long)(uintptr_t)"/.ayana/cache/secret.sites", AT_FDCWD, (long)(uintptr_t)"/tmp/sneak_ay", 0, 0, 0 };
+    long esc_r = ayana_engine_syscall(&t, 36 /* symlinkat */, a_esc, 0);
+    struct stat est;
     long a_forge[6] = { (long)(uintptr_t)"../.ayana/cache", AT_FDCWD, (long)(uintptr_t)"/tmp/forge_ay", 0, 0, 0 };
     long forge_r = ayana_engine_syscall(&t, 36 /* symlinkat */, a_forge, 0);
+    long a_direct[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/../.ayana/cache/secret.sites", O_RDONLY, 0, 0, 0 };
+    long direct_r = ayana_engine_syscall(&t, 56 /* openat */, a_direct, 0);
 
-    check("ayana_sec: symlink escape into /.ayana/cache returns -ENOENT & symlinkat refused",
-          sym_r == 0 && esc_or == -ENOENT && esc_sr == -ENOENT && forge_r == -EPERM);
+    check("ayana_sec: no link into /.ayana can be made, and its files are -ENOENT",
+          esc_r == -EPERM && lstat(s_esc, &est) != 0 && forge_r == -EPERM && direct_r == -ENOENT);
 
     unlink(s_esc);
     unlink(f_cc2);

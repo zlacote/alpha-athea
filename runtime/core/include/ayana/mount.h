@@ -22,9 +22,19 @@ enum ayana_mount_kind {
 };
 
 #define AYANA_MNT_F_RDONLY         (1u << 0)
-#define AYANA_MNT_F_TRIPWIRE       (1u << 1) /* fixed container mount (0000 dir on disk) */
 #define AYANA_MNT_F_SHARED_STORAGE (1u << 2) /* /sdcard vfat-like semantics (3.1) */
 #define AYANA_MNT_F_RUNTIME        (1u << 3) /* added at run time via mount() (4.6) */
+
+/* The directories of Android a container has under the same name: X(path, flags). In the root of
+ * the container each is an empty directory without rights. The kernel, which resolves paths there,
+ * gives EACCES where one leads into such a mount, and never a wrong file (4.6). The keeper makes
+ * them so when it starts, and says in the shared state whether all of them are. */
+#define AYANA_ANDROID_MOUNTS(X) \
+  X("/proc", 0u) X("/sys", 0u) X("/dev", 0u) X("/system", 0u) X("/apex", 0u) X("/vendor", 0u) \
+  X("/linkerconfig", 0u) X("/system_ext", 0u) X("/product", 0u) X("/odm", 0u) \
+  X("/storage", AYANA_MNT_F_SHARED_STORAGE) X("/sdcard", AYANA_MNT_F_SHARED_STORAGE)
+
+#define AYANA_SHM_DIR "/.ayana/shm" /* behind /dev/shm, which Android does not have */
 
 struct ayana_mount_row {
   uint32_t active;
@@ -54,11 +64,11 @@ struct ayana_mount_scratch {
 
 struct ayana_mount_table {
   uint32_t lock;
-  uint32_t count;
+  uint32_t rows_end; /* no row in use from here on, and nothing in them */
   uint32_t active_ns;
   uint32_t has_runtime_mounts;
   int32_t  root_fd;
-  uint32_t pad;
+  uint32_t points_closed; /* the mount points in the root are closed: only a missing file is ENOENT */
   char     root_real[AYANA_MOUNT_RPATH_MAX];
   char     root_kreal[AYANA_MOUNT_RPATH_MAX];
   char     chroot_prefix[AYANA_MOUNT_VPREFIX_MAX];
@@ -124,40 +134,41 @@ long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
                             char *out_virt,
                             uint32_t out_cap);
 
-/* Resolve (dirfd, raw_path) into sc->virt and sc->real (using sc->cwd/tmp).
- * Returns 1 if mapped, 0 if mount virtualization is inactive, or negative errno. */
-int  ayana_mount_resolve_at(const struct ayana_mount_table *mt,
-                            long dirfd,
-                            const char *raw_path,
-                            struct ayana_mount_scratch *sc,
-                            struct ayana_mount_match *out_match,
-                            ayana_gate_fn gate,
-                            const struct ayana_mount_syscalls *nrs);
+/* What a call wants of the last component of a path. */
+enum ayana_path_end {
+  AYANA_PATH_FOLLOW   = 0, /* what a link there leads to */
+  AYANA_PATH_NOFOLLOW = 1, /* the link itself, unless the path ends in `/` */
+  AYANA_PATH_PARENT   = 2, /* the name in its directory: to make, remove or rename it */
+};
 
-/* Open a path using openat2(RESOLVE_IN_ROOT) on root DIR mounts when possible
- * (section 4.6), falling back cleanly on legacy prefixed symlinks, tripwire
- * EACCES, cross-mount EXDEV, or ENOSYS. */
-/* Resolve an existing path (or its parent directory when `nofollow` is set or
- * the final leaf does not exist yet) inside root_fd using openat2(O_PATH,
- * RESOLVE_IN_ROOT) so absolute symlinks inside the container rootfs
- * (e.g. /etc/alternatives, /var/run -> /run, /etc/ssl/certs) never escape
- * to Android's root. Updates `sc->real` if resolved. */
-int ayana_mount_refine_real(const struct ayana_mount_table *mt,
-                            struct ayana_mount_match *m,
-                            int nofollow,
-                            struct ayana_mount_scratch *sc,
-                            ayana_gate_fn gate,
-                            const struct ayana_mount_syscalls *nrs);
+/* Finds what (dirfd, raw_path) names in the container, with its links and mounts: sc->virt is the
+ * path there without links, `.` and `..`, sc->real the same place for the kernel, *m its mount.
+ * raw_path may be sc->tmp, which is left as it is. The last component may be missing. A path that
+ * only a directory can have (`x/`) keeps that in sc->real. Ayana's own folder is -ENOENT.
+ * Returns 1, 0 when the table is not in use, or a negative errno. */
+int  ayana_mount_locate(const struct ayana_mount_table *mt,
+                        long dirfd,
+                        const char *raw_path,
+                        enum ayana_path_end end,
+                        struct ayana_mount_scratch *sc,
+                        struct ayana_mount_match *m,
+                        ayana_gate_fn gate,
+                        const struct ayana_mount_syscalls *nrs);
 
-/* Fast kernel RESOLVE_IN_ROOT O_PATH open inside root_fd (no readlinkat).
- * Returns >= 0 O_PATH fd, negative kernel errno (-ENOENT, -ENOTDIR, -ELOOP,
- * -EACCES tripwire, ...), or -ENOSYS if ineligible (e.g. runtime mounts). */
-long ayana_mount_open_opath(const struct ayana_mount_table *mt,
-                            const struct ayana_mount_match *m,
-                            int nofollow,
-                            const struct ayana_mount_scratch *sc,
-                            ayana_gate_fn gate,
-                            const struct ayana_mount_syscalls *nrs);
+/* Opens it with the one call of the kernel that resolves inside a root directory (4.6). -EAGAIN:
+ * only ayana_mount_locate can tell. With O_PATH the result may be a closed mount point itself (a
+ * directory of mode 0). Leaves the place the letters of the path name in sc->virt. */
+long ayana_mount_open_in_root(const struct ayana_mount_table *mt,
+                              long dirfd,
+                              const char *raw_path,
+                              uint64_t flags,
+                              uint64_t mode,
+                              struct ayana_mount_scratch *sc,
+                              ayana_gate_fn gate,
+                              const struct ayana_mount_syscalls *nrs);
+
+/* What open(2) with these flags wants of the last component. */
+enum ayana_path_end ayana_mount_open_end(uint64_t flags);
 
 long ayana_mount_open(const struct ayana_mount_table *mt,
                       long dirfd,

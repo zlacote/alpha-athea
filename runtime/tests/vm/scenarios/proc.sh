@@ -6,3 +6,16 @@ printf '#!/tmp/outer -a\n' > /tmp/nested
 printf '#!/bin/sh -e\necho "$@"\n' > /tmp/outer
 chmod 755 /tmp/count /tmp/nested /tmp/outer
 ./start_many 40
+echo "== ignored signals over exec"
+# Without clone3 glibc ignores its own two signals (32, 33) in what posix_spawn starts.
+ignored() { while read -r _ m; do printf '%x\n' $((0x$m & ~0x180000000)); done; }
+(trap '' USR1 PIPE SEGV
+grep SigIgn /proc/self/status
+trap - PIPE
+grep SigIgn /proc/self/status; bash -c 'grep SigIgn /proc/self/status; trap "" HUP; (exec grep SigIgn /proc/self/status)'
+python3 -c '
+import os, signal
+for d in ([], [signal.SIGUSR1], [signal.SIGPIPE, signal.SIGXFSZ]):
+    os.waitpid(os.posix_spawn("/bin/grep", ["grep", "SigIgn", "/proc/self/status"], os.environ, setsigdef=d), 0)'
+trap - USR1 SEGV
+grep SigIgn /proc/self/status) | ignored

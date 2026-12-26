@@ -82,7 +82,6 @@ internal class RootfsInstaller(private val context: Context) {
             File(rootfsDir, "usr/local/bin"),
             File(rootfsDir, "usr/local/libexec"),
             File(rootfsDir, "tmp"),
-            File(rootfsDir, "dev/shm"),
             File(rootfsDir, "var/lib/apt/lists/partial"),
             File(rootfsDir, "var/cache/apt/archives/partial"),
         )
@@ -90,7 +89,6 @@ internal class RootfsInstaller(private val context: Context) {
             if (!dir.isDirectory) dir.mkdirs()
         }
         runCatching { Os.chmod(File(rootfsDir, "tmp").path, 0x3ff) } // 01777
-        runCatching { Os.chmod(File(rootfsDir, "dev/shm").path, 0x3ff) } // 01777
     }
 
     /** The files Ayana adds to the container, each kept as the app has it. */
@@ -223,7 +221,8 @@ internal class RootfsInstaller(private val context: Context) {
                 }
                 '2' -> {
                     removeEntry(target)
-                    Os.symlink(link, target.path)
+                    // The kernel follows links by itself: none may lead into Ayana's own folder.
+                    if (".ayana" !in link.split('/')) Os.symlink(link, target.path)
                     skipBytes(input, size + pad512(size))
                 }
                 '1' -> {

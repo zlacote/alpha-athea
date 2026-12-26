@@ -1275,7 +1275,7 @@ static void test_s10g_1_to_3_proc_state_prune_and_android_mounts(void) {
   for (int i = 0; mnt_ok && i < 4; i++) {
     struct ayana_mount_match mm;
     memset(&mm, 0, sizeof(mm));
-    if (ayana_mount_resolve_at(&mt, AT_FDCWD, sys_paths[i], msc, &mm, translated_gate, &mnrs) <= 0 ||
+    if (ayana_mount_locate(&mt, AT_FDCWD, sys_paths[i], AYANA_PATH_FOLLOW, msc, &mm, translated_gate, &mnrs) <= 0 ||
         mm.kind != AYANA_MNT_PASSTHROUGH ||
         strcmp(msc->real, sys_paths[i]) != 0) {
       mnt_ok = 0;

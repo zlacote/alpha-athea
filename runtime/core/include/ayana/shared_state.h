@@ -142,7 +142,11 @@ struct ayana_shstate_header {
   uint64_t file_size;
   uint64_t global_seq;
   struct ayana_shstate_table_dir tables[AYANA_SHSTATE_MAX_TABLES];
+  uint32_t flags;
+  uint32_t pad;
 };
+
+#define AYANA_SHSTATE_F_POINTS_CLOSED (1u << 0) /* see AYANA_ANDROID_MOUNTS in mount.h */
 
 struct ayana_shstate_view {
   int      fd;

@@ -14,7 +14,11 @@
 /* Slot fields that start_aarch64.S reads and writes; checked against the
  * structure below, so the assembly cannot drift from the C layout. */
 #define AYANA_SLOT_TID_REAL_OFF      8916
-#define AYANA_SLOT_SAVED_RET_PC_OFF  9136
+#define AYANA_SLOT_SAVED_RET_PC_OFF  9152
+#define AYANA_POOL_LIVE_OFF          0x30
+#define AYANA_POOL_ONLY_OFF          0x34
+#define AYANA_POOL_HINT_OFF          0x38
+#define AYANA_SLOT_HINT_BITS         10
 
 #ifndef __ASSEMBLER__
 
@@ -71,8 +75,8 @@ _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayan
 _Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
-_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9152u, "slot keeper_rfd offset");
-_Static_assert(sizeof(struct ayana_thread_slot) == 9160u + sizeof(struct ayana_vfork_ident), "slot exact size");
+_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9168u, "slot keeper_rfd offset");
+_Static_assert(sizeof(struct ayana_thread_slot) == 9176u + sizeof(struct ayana_vfork_ident), "slot exact size");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x3000u, "slot leaves room for the capture record (cold.h)");
 #endif
 
@@ -84,12 +88,18 @@ struct ayana_stack_pool {
   uint64_t free_head;
   ayana_mprotect_fn mprotect_cb;
   struct ayana_alloc_pool *alloc_pool;
+  uint32_t live;  /* slots in use */
+  uint32_t only;  /* the one slot in use, + 1; 0: ask the kernel which thread this is */
+  uint32_t slot_hint[1u << AYANA_SLOT_HINT_BITS]; /* by thread number: where its slot, + 1, was last */
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(offsetof(struct ayana_stack_pool, base)   == 0x00, "pool base offset");
 _Static_assert(offsetof(struct ayana_stack_pool, carved) == 0x14, "pool carved offset");
 _Static_assert(offsetof(struct ayana_stack_pool, free_head) == 0x18, "pool free_head offset");
+_Static_assert(offsetof(struct ayana_stack_pool, live) == AYANA_POOL_LIVE_OFF, "pool live offset");
+_Static_assert(offsetof(struct ayana_stack_pool, only) == AYANA_POOL_ONLY_OFF, "pool only offset");
+_Static_assert(offsetof(struct ayana_stack_pool, slot_hint) == AYANA_POOL_HINT_OFF, "pool slot_hint offset");
 #endif
 
 int ayana_stacks_init(struct ayana_stack_pool *sp,
@@ -100,6 +110,9 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
 struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp);
 
 void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *slot);
+
+/* Called by a thread that had to be looked for: the next time is quicker. */
+void ayana_stacks_found(struct ayana_stack_pool *sp, const struct ayana_thread_slot *slot);
 
 struct ayana_thread_slot *ayana_stacks_from_sp(const struct ayana_stack_pool *sp,
                                                uint64_t ptr);

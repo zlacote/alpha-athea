@@ -13,6 +13,23 @@
 #include "ayana/brk.h"
 #include "ayana/engine.h"
 
+/* Places in struct stat of the kernel. */
+#if defined(__x86_64__) /* host tests */
+#define AYANA_STAT_MODE_OFF  24u
+#define AYANA_STAT_NLINK_OFF 16u
+#define AYANA_STAT_UID_OFF   28u
+#define AYANA_STAT_GID_OFF   32u
+#define AYANA_STAT_RDEV_OFF  40u
+#define AYANA_STAT_SIZE      144u
+#else
+#define AYANA_STAT_MODE_OFF  16u
+#define AYANA_STAT_NLINK_OFF 20u
+#define AYANA_STAT_UID_OFF   24u
+#define AYANA_STAT_GID_OFF   28u
+#define AYANA_STAT_RDEV_OFF  32u
+#define AYANA_STAT_SIZE      128u
+#endif
+
 #define AYANA_MAX_GROUPS 32u
 
 /* Linux capability bit numbers. */

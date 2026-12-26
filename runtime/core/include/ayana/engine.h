@@ -46,6 +46,8 @@ struct ayana_vfork_shadow {
   uint32_t virt_dumpable;
   uint64_t rlimit_nofile_cur;
   uint64_t rlimit_nofile_max;
+  uint64_t sig_ignored; /* signal actions the child has set, for the program it starts */
+  uint64_t sig_default;
   struct ayana_vfork_ident *ident;
 };
 

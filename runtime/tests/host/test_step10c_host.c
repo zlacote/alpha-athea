@@ -607,19 +607,7 @@ static void test_save_refusals(void) {
 
 /* ---- The decision ----------------------------------------------------------- */
 
-/* The runtime uses arm64 numbers; a few open flags differ on x86. */
-static uint64_t host_flags(uint64_t f) {
-#if defined(__x86_64__)
-  uint64_t r = f & ~(uint64_t)(040000 | 0100000 | 0200000 | 0400000);
-  if (f & 040000u) r |= O_DIRECTORY;
-  if (f & 0100000u) r |= O_NOFOLLOW;
-  if (f & 0200000u) r |= O_DIRECT;
-  return r;
-#else
-  return f;
-#endif
-}
-
+/* The runtime uses the call numbers of arm64. */
 static long gate(long nr, long a, long b, long c, long d, long e, long f) {
   static const short map[][2] = {
     { 25, SYS_fcntl }, { 56, SYS_openat }, { 57, SYS_close }, { 63, SYS_read }, { 64, SYS_write },
@@ -632,13 +620,6 @@ static long gate(long nr, long a, long b, long c, long d, long e, long f) {
   };
   for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
     if (map[i][0] != nr) continue;
-    uint64_t how[3];
-    if (nr == 56) c = (long)host_flags((uint64_t)c);
-    if (nr == 437) {
-      memcpy(how, (const void *)(uintptr_t)c, sizeof(how));
-      how[0] = host_flags(how[0]);
-      c = (long)(uintptr_t)how;
-    }
     long r = syscall(map[i][1], a, b, c, d, e, f);
     return r < 0 ? -errno : r;
   }

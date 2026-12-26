@@ -80,6 +80,8 @@ struct ayana_patch_table {
   uint32_t overflow_unpatch;
   uint32_t overflow_paths;
   uint32_t overflow_logged;
+  uint32_t sites_end; /* no entry in use from here on */
+  uint32_t pages_end;
   struct ayana_patch_block  blocks[AYANA_PATCH_MAX_BLOCKS];
   struct ayana_patch_site   sites[AYANA_PATCH_MAX_SITES];
   struct ayana_patched_page pages[AYANA_PATCH_MAX_PAGES];

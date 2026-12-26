@@ -117,6 +117,14 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
     tbl->actions[sig - 1] = new_act;
   }
   sig_unlock(tbl);
+  if (t->is_vfork_child) {
+    /* The table is the parent's. */
+    const uint64_t bit = ayana_sig_bit(sig);
+    if (((t->vfork.sig_ignored | t->vfork.sig_default) & bit) != 0ULL) {
+      ayana_memset(&old_act, 0, sizeof(old_act));
+      if ((t->vfork.sig_ignored & bit) != 0ULL) old_act.handler = AYANA_SIG_IGN;
+    }
+  }
 
   if (user_oact) {
     long cr = t->ops->copy_to_user(user_oact, &old_act, sizeof(old_act));
@@ -133,6 +141,12 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
   if (user_act) {
     if (!t->is_vfork_child) {
       sync_pub_signals(t, tbl, NULL);
+    } else {
+      const uint64_t bit = ayana_sig_bit(sig);
+      t->vfork.sig_ignored &= ~bit;
+      t->vfork.sig_default &= ~bit;
+      if (new_act.handler == AYANA_SIG_IGN) t->vfork.sig_ignored |= bit;
+      else t->vfork.sig_default |= bit;
     }
     /* Protected signals stay owned by the runtime in the real kernel (4.4, F3). */
     if (!is_protected_sig(sig) && t->ops && t->ops->gate) {
@@ -280,6 +294,24 @@ int ayana_sig_finish_saved_mask(struct ayana_thread *t,
   ts->has_saved_mask = 0u;
   sync_pub_signals(t, NULL, ts);
   return 1;
+}
+
+uint64_t ayana_sig_ignored_after_exec(const struct ayana_thread *t, const struct ayana_sig_table *tbl) {
+  uint64_t ign = 0ULL;
+  if (!t || !tbl) return ign;
+  for (uint32_t i = 0; i < AYANA_NSIG; i++) {
+    if (tbl->actions[i].handler == AYANA_SIG_IGN) ign |= 1ULL << i;
+  }
+  if (t->is_vfork_child) ign = (ign & ~t->vfork.sig_default) | t->vfork.sig_ignored;
+  return ign;
+}
+
+void ayana_sig_inherit_ignored(struct ayana_thread *t, struct ayana_sig_table *tbl, uint64_t ignored) {
+  if (!t || !tbl || ignored == 0ULL) return;
+  for (uint32_t i = 0; i < AYANA_NSIG; i++) {
+    if ((ignored & (1ULL << i)) != 0ULL) tbl->actions[i].handler = AYANA_SIG_IGN;
+  }
+  sync_pub_signals(t, tbl, NULL);
 }
 
 void ayana_sig_sync_inherited_ign(struct ayana_thread *t,

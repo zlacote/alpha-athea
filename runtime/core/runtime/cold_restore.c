@@ -20,7 +20,11 @@
 #define O_NOCTTY_V     0400u
 #define O_TRUNC_V      01000u
 #define O_NONBLOCK_V   04000u
+#if defined(__x86_64__) /* host tests */
+#define O_NOFOLLOW_V   0400000u
+#else
 #define O_NOFOLLOW_V   0100000u
+#endif
 #define O_CLOEXEC_V    02000000u
 #define O_PATH_V       010000000u
 

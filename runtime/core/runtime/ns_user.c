@@ -18,13 +18,6 @@
 #define S_ISUID_V  0004000u
 #define S_ISGID_V  0002000u
 
-/* Linux aarch64 struct stat offsets (asm-generic/stat.h). */
-#define STAT64_MODE_OFF  16u
-#define STAT64_NLINK_OFF 20u
-#define STAT64_UID_OFF   24u
-#define STAT64_GID_OFF  28u
-#define STAT64_RDEV_OFF 32u
-
 /* Linux struct statx offsets (uapi/linux/stat.h). */
 #define STATX_UID_OFF        20u
 #define STATX_GID_OFF        24u
@@ -456,9 +449,9 @@ void ayana_stat_patch_aarch64(void *stat_buf, uint32_t real_uid, uint32_t real_g
   if (!stat_buf) return;
   uint8_t *b = (uint8_t *)stat_buf;
   uint32_t uid = 0u, gid = 0u, mode = 0u;
-  ayana_memcpy(&uid, b + STAT64_UID_OFF, 4u);
-  ayana_memcpy(&gid, b + STAT64_GID_OFF, 4u);
-  ayana_memcpy(&mode, b + STAT64_MODE_OFF, 4u);
+  ayana_memcpy(&uid, b + AYANA_STAT_UID_OFF, 4u);
+  ayana_memcpy(&gid, b + AYANA_STAT_GID_OFF, 4u);
+  ayana_memcpy(&mode, b + AYANA_STAT_MODE_OFF, 4u);
 
   if (is_shared_storage) {
     uid = 0u;
@@ -478,17 +471,17 @@ void ayana_stat_patch_aarch64(void *stat_buf, uint32_t real_uid, uint32_t real_g
       }
       if (meta_opt->flags & AYANA_META_F_HAS_RDEV) {
         uint64_t rdev = make_kdev(meta_opt->rdev_major, meta_opt->rdev_minor);
-        ayana_memcpy(b + STAT64_RDEV_OFF, &rdev, 8u);
+        ayana_memcpy(b + AYANA_STAT_RDEV_OFF, &rdev, 8u);
       }
       if ((meta_opt->flags & AYANA_META_F_HAS_NLINK) && meta_opt->nlink > 0u) {
         uint32_t nl = meta_opt->nlink;
-        ayana_memcpy(b + STAT64_NLINK_OFF, &nl, 4u);
+        ayana_memcpy(b + AYANA_STAT_NLINK_OFF, &nl, 4u);
       }
     }
   }
-  ayana_memcpy(b + STAT64_UID_OFF, &uid, 4u);
-  ayana_memcpy(b + STAT64_GID_OFF, &gid, 4u);
-  ayana_memcpy(b + STAT64_MODE_OFF, &mode, 4u);
+  ayana_memcpy(b + AYANA_STAT_UID_OFF, &uid, 4u);
+  ayana_memcpy(b + AYANA_STAT_GID_OFF, &gid, 4u);
+  ayana_memcpy(b + AYANA_STAT_MODE_OFF, &mode, 4u);
 }
 
 void ayana_statx_patch(void *statx_buf, uint32_t real_uid, uint32_t real_gid,

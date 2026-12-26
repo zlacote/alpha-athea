@@ -31,6 +31,7 @@
 #include "ayana/ns_user.h"
 
 #include "ayana/keeper_ipc.h"
+#include "ayana/mount.h"
 #include "ayana/uaccess.h"
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
@@ -2309,6 +2310,78 @@ struct hl_recount_item {
   uint32_t count;
 };
 
+#define POINT_NAME(path, flags) &path[1],
+static const char *const g_mount_points[] = { AYANA_ANDROID_MOUNTS(POINT_NAME) };
+#undef POINT_NAME
+#define N_MOUNT_POINTS (sizeof(g_mount_points) / sizeof(g_mount_points[0]))
+
+static int is_mount_point_name(const char *name) {
+  for (size_t i = 0u; i < N_MOUNT_POINTS; i++) if (strcmp(name, g_mount_points[i]) == 0) return 1;
+  return 0;
+}
+
+/* Removes what an image may bring along in a directory that is covered by a mount: directories,
+ * links and empty files. 1 when nothing is left. */
+static int empty_covered_dir(int dfd, const char *name, int depth) {
+  int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  DIR *d = fdopendir(fd);
+  if (!d) { close(fd); return 0; }
+  int left = 0;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    struct stat st;
+    int gone = 0;
+    if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) gone = 0;
+    else if (S_ISDIR(st.st_mode)) {
+      gone = depth < 8 && empty_covered_dir(fd, de->d_name, depth + 1) && unlinkat(fd, de->d_name, AT_REMOVEDIR) == 0;
+    } else if (S_ISLNK(st.st_mode) || (S_ISREG(st.st_mode) && st.st_size == 0)) {
+      gone = unlinkat(fd, de->d_name, 0) == 0;
+    }
+    if (!gone) left = 1;
+  }
+  closedir(d);
+  return !left;
+}
+
+static int close_mount_point(int rfd, dev_t dev, const char *name) {
+  struct stat st;
+  if (fstatat(rfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    return errno == ENOENT && mkdirat(rfd, name, 0) == 0;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_dev != dev) return 0;
+  if ((st.st_mode & 07777u) == 0u) return 1;
+  return empty_covered_dir(rfd, name, 0) && fchmodat(rfd, name, 0, 0) == 0;
+}
+
+/* The mount points in the root of the container (AYANA_ANDROID_MOUNTS), and what is behind
+ * /dev/shm. A root user passes through a closed directory, so there nothing is closed. */
+static void keeper_prepare_mount_points(struct keeper_ctx *k) {
+  if (k->root_real[0] == '\0' || strcmp(k->root_real, "/") == 0) return;
+  int rfd = open(k->root_real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  struct stat st;
+  if (rfd < 0) return;
+  (void)mkdirat(rfd, ".ayana", 0700);
+  const char *shm = &AYANA_SHM_DIR[1];
+  if ((fstatat(rfd, shm, &st, AT_SYMLINK_NOFOLLOW) != 0 && renameat(rfd, "dev/shm", rfd, shm) != 0 &&
+       mkdirat(rfd, shm, 0777) != 0) || fchmodat(rfd, shm, 01777, 0) != 0) {
+    fprintf(stderr, "ayana-keeper: no room behind /dev/shm: %s\n", strerror(errno));
+  }
+  int all = geteuid() != 0 && fstat(rfd, &st) == 0;
+  for (size_t i = 0u; all && i < N_MOUNT_POINTS; i++) {
+    if (!close_mount_point(rfd, st.st_dev, g_mount_points[i])) {
+      fprintf(stderr, "ayana-keeper: /%s of the container is not empty: paths are looked up the slow way\n",
+              g_mount_points[i]);
+      all = 0;
+    }
+  }
+  close(rfd);
+  struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)k->sh_rw;
+  if (all) hdr->flags |= AYANA_SHSTATE_F_POINTS_CLOSED;
+  else hdr->flags &= ~AYANA_SHSTATE_F_POINTS_CLOSED;
+}
+
 static void hl_walk_count(const char *dir_path, struct hl_recount_item *items,
                           size_t item_cnt, int depth, int *incomplete) {
   if (depth > 32) {
@@ -2329,12 +2402,7 @@ static void hl_walk_count(const char *dir_path, struct hl_recount_item *items,
       break;
     }
     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-    if (depth == 0 && (strcmp(de->d_name, ".ayana") == 0 ||
-                       strcmp(de->d_name, "proc") == 0 ||
-                       strcmp(de->d_name, "sys") == 0 ||
-                       strcmp(de->d_name, "dev") == 0)) {
-      continue;
-    }
+    if (depth == 0 && (strcmp(de->d_name, ".ayana") == 0 || is_mount_point_name(de->d_name))) continue;
     char child[1024];
     int cn = snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
     if (cn <= 0 || (size_t)cn >= sizeof(child)) {
@@ -6424,6 +6492,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.cg = cgs_new(k.root_real, &cg_ops);
   rc = init_or_recover_shstate(&k, cfg);
   if (rc < 0) goto out;
+  keeper_prepare_mount_points(&k);
 
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
   if (k.listen_fd < 0) { rc = k.listen_fd; goto out; }

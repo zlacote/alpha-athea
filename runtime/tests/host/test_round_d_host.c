@@ -196,7 +196,7 @@ static void test_d2_raised_capacities(void) {
       break;
     }
   }
-  check("d2: mount_table supports >64 runtime mounts (80 added)", mnt_ok && mt.count >= 80u);
+  check("d2: mount_table supports >64 runtime mounts (80 added)", mnt_ok && mt.rows_end >= 80u);
 
   static struct ayana_prog_seccomp_state ps;
   ayana_prog_seccomp_init(&ps);

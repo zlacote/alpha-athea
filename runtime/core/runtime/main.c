@@ -134,7 +134,7 @@ static struct ayana_elf_info g_init_interp_info;
 static struct ayana_min_setup_cfg g_init_scfg;
 static struct ayana_filter_config g_init_fcfg;
 static struct ayana_state_token g_init_tok;
-static struct ayana_patch_table g_patch_table;
+static struct ayana_patch_table g_patch_table; /* starts empty; clearing it would cost its 350 KB */
 static struct ayana_cold_src g_cold_src;
 static struct ayana_syscall_mask g_trap_mask;
 static uint32_t g_patch_page_lock = 0u;
@@ -479,36 +479,84 @@ uint64_t rt_alloc_stub_block_near(uint64_t vma_lo, uint64_t vma_hi,
   return 0ULL;
 }
 
+/* Code is changed in copies of its pages, which then take the places of the pages. Collecting
+ * the changes of many sites first costs one copy per page instead of two per site.
+ * Everything here runs under rt_patch_lock. */
+#define RT_EDIT_PAGES 128u
+static struct {
+  uint64_t tmp; /* RT_EDIT_PAGES pages, or 0 */
+  uint64_t ps;
+  uint32_t n;
+  uint64_t dst[RT_EDIT_PAGES];
+  uint8_t  is_stub[RT_EDIT_PAGES];
+} g_edit;
+
+static void rt_edit_forget(void) {
+  if (g_edit.tmp != 0ULL) ayana_gate(NR_MUNMAP, (long)g_edit.tmp, (long)(RT_EDIT_PAGES * g_edit.ps), 0, 0, 0, 0);
+  g_edit.tmp = 0ULL;
+}
+
+/* Change `len` bytes at `addr`, within one page, when the edits are committed. */
+static __attribute__((noinline))
+int rt_edit(uint64_t addr, const void *bytes, uint32_t len, int is_stub, uint64_t ps) {
+  uint64_t page = addr & ~(ps - 1ULL), off = addr - page;
+  if (off + len > ps) return -22;
+  if (g_edit.tmp == 0ULL) {
+    long m = ayana_gate(NR_MMAP, 0L, (long)(RT_EDIT_PAGES * ps), PROT_READ_V | PROT_WRITE_V,
+                        MAP_PRIVATE_V | MAP_ANONYMOUS_V, -1L, 0L);
+    if (m < 0 && m >= -4095L) return (int)m;
+    g_edit.tmp = (uint64_t)m;
+    g_edit.ps = ps;
+    g_edit.n = 0u;
+  }
+  uint32_t i = g_edit.n;
+  while (i > 0u && g_edit.dst[i - 1u] != page) i--;
+  if (i == 0u) {
+    if (g_edit.n == RT_EDIT_PAGES) return -28;
+    i = g_edit.n + 1u;
+    if (ayana_uaccess_copy_from_user((void *)(uintptr_t)(g_edit.tmp + (uint64_t)(i - 1u) * ps),
+                                     (const void *)(uintptr_t)page, ps) != 0) return -14;
+    g_edit.dst[i - 1u] = page;
+    g_edit.is_stub[i - 1u] = is_stub ? 1u : 0u;
+    g_edit.n = i;
+  }
+  ayana_memcpy((void *)(uintptr_t)(g_edit.tmp + (uint64_t)(i - 1u) * ps + off), bytes, len);
+  return 0;
+}
+
+/* Put the copies in place, stubs before the code that jumps to them. The list of pages stays
+ * for the caller to read. */
+static __attribute__((noinline))
+int rt_edit_commit(void) {
+  if (g_edit.tmp == 0ULL) return 0;
+  const uint64_t ps = g_edit.ps;
+  const uint32_t n = g_edit.n;
+  int rc = 0;
+  if (n != 0u) {
+    ayana_dcache_clean_pou((const void *)(uintptr_t)g_edit.tmp, n * ps);
+    if (ayana_gate(NR_MPROTECT, (long)g_edit.tmp, (long)(n * ps), PROT_READ_V | PROT_EXEC_V, 0, 0, 0) != 0) rc = -13;
+  }
+  for (int stubs = 1; stubs >= 0 && rc == 0; stubs--) {
+    for (uint32_t i = 0u, k; i < n && rc == 0; i = k) {
+      k = i + 1u;
+      if (g_edit.is_stub[i] != (uint8_t)stubs) continue;
+      while (k < n && g_edit.is_stub[k] == (uint8_t)stubs && g_edit.dst[k] == g_edit.dst[k - 1u] + ps) k++;
+      const uint64_t to = g_edit.dst[i], len = (uint64_t)(k - i) * ps;
+      if ((uint64_t)ayana_gate(NR_MREMAP, (long)(g_edit.tmp + (uint64_t)i * ps), (long)len, (long)len,
+                               MREMAP_MAYMOVE_V | MREMAP_FIXED_V, (long)to, 0L) != to) rc = -12;
+      else ayana_icache_inv_pou((const void *)(uintptr_t)to, len);
+    }
+  }
+  rt_edit_forget(); /* what has been moved is no longer there */
+  return rc;
+}
+
 static __attribute__((noinline))
 int rt_atomic_patch_page(uint64_t page_addr, uint64_t page_size,
                          uint64_t page_off, const void *patch_bytes, uint32_t patch_len) {
-  if (page_off + patch_len > page_size) return -22;
-  long tmp = ayana_gate(NR_MMAP, 0L, (long)page_size,
-                        PROT_READ_V | PROT_WRITE_V,
-                        MAP_PRIVATE_V | MAP_ANONYMOUS_V, -1L, 0L);
-  if (tmp < 0 && tmp >= -4095L) return (int)tmp;
-
-  if (ayana_uaccess_copy_from_user((void *)(uintptr_t)tmp,
-                                   (const void *)(uintptr_t)page_addr,
-                                   page_size) != 0) {
-    ayana_gate(NR_MUNMAP, tmp, (long)page_size, 0, 0, 0, 0);
-    return -14;
-  }
-  ayana_memcpy((uint8_t *)(uintptr_t)tmp + page_off, patch_bytes, patch_len);
-  ayana_dcache_clean_pou((const void *)(uintptr_t)tmp, page_size);
-
-  if (ayana_gate(NR_MPROTECT, tmp, (long)page_size, PROT_READ_V | PROT_EXEC_V, 0, 0, 0) != 0) {
-    ayana_gate(NR_MUNMAP, tmp, (long)page_size, 0, 0, 0, 0);
-    return -13;
-  }
-  long mr = ayana_gate(NR_MREMAP, tmp, (long)page_size, (long)page_size,
-                       MREMAP_MAYMOVE_V | MREMAP_FIXED_V, (long)page_addr, 0L);
-  if ((uint64_t)mr != page_addr) {
-    ayana_gate(NR_MUNMAP, tmp, (long)page_size, 0, 0, 0, 0);
-    return -12;
-  }
-  ayana_icache_inv_pou((const void *)(uintptr_t)page_addr, page_size);
-  return 0;
+  int rc = rt_edit(page_addr + page_off, patch_bytes, patch_len, 0, page_size);
+  if (rc != 0) { rt_edit_forget(); return rc; }
+  return rt_edit_commit();
 }
 
 static int rt_patch_write_cb(uint64_t page_addr, uint64_t page_size,
@@ -551,6 +599,19 @@ static char *append_hex_u64(char *dst, char *end, uint64_t v) {
   } while (v != 0ULL);
   while (n > 0 && dst < end) *dst++ = tmp[--n];
   return dst;
+}
+
+static __attribute__((noinline))
+void rt_prepatch_commit(const struct ayana_vma_info *vma, uint32_t edits) {
+  if (rt_edit_commit() != 0) return;
+  for (uint32_t i = 0u; i < g_edit.n; i++) {
+    if (g_edit.is_stub[i]) continue;
+    ayana_patch_record_page(&g_patch_table, g_edit.dst[i], vma->start, vma->end,
+                            vma->file_off, vma->ino, vma->dev_maj, vma->dev_min,
+                            vma->file_size, vma->ctime_sec, vma->cache_valid);
+  }
+  __atomic_fetch_add(&g_patch_table.patched_live, edits, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&g_patch_table.prepatched_live, edits, __ATOMIC_RELEASE);
 }
 
 static __attribute__((noinline))
@@ -624,7 +685,17 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct ayana_vma_i
   }
 
   uint32_t got = (uint32_t)((size_t)sr / sizeof(uint64_t));
+  /* In order of address, so that neighbouring pages are changed together. */
+  for (uint32_t gap = got / 2u; gap > 0u; gap /= 2u) {
+    for (uint32_t i = gap; i < got; i++) {
+      uint64_t v = g_prepatch_offs[i];
+      uint32_t k = i;
+      for (; k >= gap && g_prepatch_offs[k - gap] > v; k -= gap) g_prepatch_offs[k] = g_prepatch_offs[k - gap];
+      g_prepatch_offs[k] = v;
+    }
+  }
   rt_patch_lock();
+  uint32_t edits = 0u;
   for (uint32_t i = 0u; i < got; i++) {
     uint64_t spc = 0ULL;
     if (!ayana_patch_site_off_to_pc(vma, g_prepatch_offs[i], &spc)) continue;
@@ -646,18 +717,16 @@ void rt_prepatch_vma_from_cache(struct ayana_thread *t, const struct ayana_vma_i
       }
     }
     if (sidx < 0) continue;
-    uint64_t stub_page = stub_pc & ~(ps - 1ULL);
-    if (rt_atomic_patch_page(stub_page, ps, stub_pc - stub_page,
-                             stub_insns, AYANA_PATCH_STUB_BYTES) != 0) continue;
-    uint64_t cpage = spc & ~(ps - 1ULL);
-    if (rt_atomic_patch_page(cpage, ps, spc - cpage, &br_insn, 4u) == 0) {
-      ayana_patch_record_page(&g_patch_table, cpage, vma->start, vma->end,
-                              vma->file_off, vma->ino, vma->dev_maj, vma->dev_min,
-                              vma->file_size, vma->ctime_sec, vma->cache_valid);
-      __atomic_fetch_add(&g_patch_table.patched_live, 1u, __ATOMIC_RELEASE);
-      __atomic_fetch_add(&g_patch_table.prepatched_live, 1u, __ATOMIC_RELEASE);
+    if (rt_edit(stub_pc, stub_insns, AYANA_PATCH_STUB_BYTES, 1, ps) != 0 ||
+        rt_edit(spc, &br_insn, 4u, 0, ps) != 0) break;
+    edits++;
+    if (g_edit.n + 2u > RT_EDIT_PAGES) {
+      rt_prepatch_commit(vma, edits);
+      edits = 0u;
     }
   }
+  if (edits != 0u) rt_prepatch_commit(vma, edits);
+  else rt_edit_forget();
   rt_patch_unlock();
   rt_cache_io_unlock();
 }
@@ -748,6 +817,17 @@ void rt_try_learn_and_patch_site(struct ayana_thread_slot *slot, long nr, uint64
     return;
   }
 
+  /* The sites known from earlier runs all at once; mostly this one is among them. */
+  if (!from_cache && vma.cache_valid) {
+    rt_patch_unlock();
+    rt_prepatch_vma_from_cache(t, &vma, ps);
+    rt_patch_lock();
+    if (ayana_patch_has_site(&g_patch_table, site_pc)) {
+      rt_patch_unlock();
+      return;
+    }
+  }
+
   uint64_t stub_pc = 0ULL;
   uint32_t br_insn = 0u;
   uint32_t stub_insns[AYANA_PATCH_STUB_INSNS];
@@ -769,18 +849,10 @@ void rt_try_learn_and_patch_site(struct ayana_thread_slot *slot, long nr, uint64
     return;
   }
 
-  /* 1. Atomically install the 64-byte stub into its stub block page. */
-  uint64_t stub_page = stub_pc & ~(ps - 1ULL);
-  if (rt_atomic_patch_page(stub_page, ps, stub_pc - stub_page,
-                           stub_insns, AYANA_PATCH_STUB_BYTES) != 0) {
-    ayana_patch_mark_unpatchable(&g_patch_table, site_pc);
-    rt_patch_unlock();
-    return;
-  }
-
-  /* 2. Atomically replace `svc #0` at `site_pc` with `b <stub_pc>`. */
+  /* The stub, and then `b <stub_pc>` for `svc #0`. */
   int patched_ok = 0;
-  if (rt_atomic_patch_page(code_page, ps, site_pc - code_page, &br_insn, 4u) == 0) {
+  if (rt_edit(stub_pc, stub_insns, AYANA_PATCH_STUB_BYTES, 1, ps) == 0 &&
+      rt_edit(site_pc, &br_insn, 4u, 0, ps) == 0 && rt_edit_commit() == 0) {
     if (!from_cache) {
       ayana_patch_record_page(&g_patch_table, code_page, vma.start, vma.end,
                               vma.file_off, vma.ino, vma.dev_maj, vma.dev_min,
@@ -789,14 +861,11 @@ void rt_try_learn_and_patch_site(struct ayana_thread_slot *slot, long nr, uint64
     __atomic_fetch_add(&g_patch_table.patched_live, 1u, __ATOMIC_RELEASE);
     patched_ok = 1;
   } else {
+    rt_edit_forget();
     ayana_patch_mark_unpatchable(&g_patch_table, site_pc);
   }
   rt_patch_unlock();
 
-  /* Report learned offset to keeper and pre-patch cached sites outside rt_patch_lock. */
-  if (patched_ok && !from_cache && vma.cache_valid) {
-    rt_prepatch_vma_from_cache(t, &vma, ps);
-  }
   if (patched_ok && vma.cache_valid && slot->keeper.fd >= 0) {
     rt_report_learned_site(slot, ((uint64_t)vma.dev_maj << 8) | (uint64_t)vma.dev_min,
                            vma.ino, vma.file_size, vma.ctime_sec,
@@ -1298,6 +1367,7 @@ long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
                            uint64_t stub_ret_pc, uint64_t kind, uint64_t orig_user_sp) {
   if (!slot) return -38L;
   struct ayana_thread *t = &slot->thread;
+  if (__atomic_load_n(&ayana_g_stack_pool.only, __ATOMIC_ACQUIRE) == 0u) ayana_stacks_found(&ayana_g_stack_pool, slot);
 
   struct ayana_cold_capture *cap =
       rt_capture_enter(slot, AYANA_COLD_FROM_STUB, (uint64_t)(uintptr_t)args6, nr);
@@ -1660,7 +1730,7 @@ static void parse_census_csv(const char *s, struct ayana_syscall_mask *m) {
   }
 }
 
-static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayana_thread_slot *slot0, int install_filter) {
+static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayana_thread_slot *slot0, int from_token, int install_filter) {
   struct ayana_stack_t ss;
   ss.ss_sp = slot0->alt_stack_base;
   ss.ss_flags = 0;
@@ -1690,8 +1760,11 @@ static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayan
   uint64_t unblock = AYANA_SIG_PROTECTED_MASK;
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&unblock, 0, 8, 0, 0);
 
-  ayana_sig_sync_inherited_ign(&slot0->thread, ayana_min_get_sig_table(&slot0->thread), NR_RT_SIGACTION);
-
+  if (from_token) {
+    ayana_sig_inherit_ignored(&slot0->thread, ayana_min_get_sig_table(&slot0->thread), g_init_tok.sig_ignored);
+  } else {
+    ayana_sig_sync_inherited_ign(&slot0->thread, ayana_min_get_sig_table(&slot0->thread), NR_RT_SIGACTION);
+  }
   if (!install_filter) return;
 
   ayana_memset(&g_init_fcfg, 0, sizeof(g_init_fcfg));
@@ -2233,7 +2306,6 @@ void ayana_rt_main(uint64_t *orig_sp) {
                         rt_mprotect_cb, &g_alloc_pool) != 0) {
     rt_die("stack pool init failed");
   }
-  ayana_patch_table_init(&g_patch_table);
   g_patch_enabled = 1u;
   g_patch_stats = 0u;
   if (envp) {
@@ -2417,7 +2489,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   if (restoring) {
     ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, 0, (long)(uintptr_t)&g_cold_start_mask, 8, 0, 0);
   }
-  rt_install_signals_and_seccomp(slot0, need_filter);
+  rt_install_signals_and_seccomp(slot0, from_token, need_filter);
   if (restoring) {
     g_cold_env.ctx = slot0;
     ayana_cold_switch_stack((slot0->rt_stack_top - 0x2000ULL) & ~15ULL, rt_cold_main, &g_cold_env);

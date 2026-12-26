@@ -173,10 +173,10 @@ static void test_user_creds_and_dac(void) {
   check("capset raise perm bit -> EPERM", ayana_creds_capset(&c_suid, &t, &ch, cd) == -EPERM);
 
   /* Stat patching: app uid 10515 -> 0, xattr overrides uid/gid/mode/rdev. */
-  uint8_t st[128];
+  uint8_t st[AYANA_STAT_SIZE];
   memset(st, 0, sizeof(st));
   uint32_t au = 10515u, mo = 0100640u;
-  memcpy(st + 24, &au, 4); memcpy(st + 28, &au, 4); memcpy(st + 16, &mo, 4);
+  memcpy(st + AYANA_STAT_UID_OFF, &au, 4); memcpy(st + AYANA_STAT_GID_OFF, &au, 4); memcpy(st + AYANA_STAT_MODE_OFF, &mo, 4);
   struct ayana_xattr_meta xm;
   memset(&xm, 0, sizeof(xm));
   xm.magic = AYANA_XATTR_META_MAGIC;
@@ -184,7 +184,7 @@ static void test_user_creds_and_dac(void) {
   xm.uid = 1000u; xm.mode = 0440u;
   ayana_stat_patch_aarch64(st, 10515u, 10515u, &xm, 0);
   uint32_t out_u = 0, out_g = 0, out_m = 0;
-  memcpy(&out_u, st + 24, 4); memcpy(&out_g, st + 28, 4); memcpy(&out_m, st + 16, 4);
+  memcpy(&out_u, st + AYANA_STAT_UID_OFF, 4); memcpy(&out_g, st + AYANA_STAT_GID_OFF, 4); memcpy(&out_m, st + AYANA_STAT_MODE_OFF, 4);
   check("stat_patch: uid=1000 gid=0 mode=0100440",
         out_u == 1000u && out_g == 0u && out_m == 0100440u);
 }
@@ -507,7 +507,7 @@ static void test_step3b_anomalies_ab(void) {
   int32_t pg_after = 0;
   long a_gp2[6] = { 0, 0x540fL, (long)(uintptr_t)&pg_after, 0, 0, 0 };
   long a_gpg0[6] = { 0, 0, 0, 0, 0, 0 };
-  uint8_t a64_st[128];
+  uint8_t a64_st[AYANA_STAT_SIZE];
   memset(a64_st, 0, sizeof(a64_st));
   struct ayana_xattr_meta nlm;
   memset(&nlm, 0, sizeof(nlm));
@@ -516,8 +516,8 @@ static void test_step3b_anomalies_ab(void) {
   nlm.nlink = 3u;
   ayana_stat_patch_aarch64(a64_st, 10515u, 10515u, &nlm, 0);
   uint32_t patched_nl = 0u;
-  memcpy(&patched_nl, a64_st + 20u, 4u);
-  check("stat_patch: aarch64 nlink offset 20 patched to 3", patched_nl == 3u);
+  memcpy(&patched_nl, a64_st + AYANA_STAT_NLINK_OFF, 4u);
+  check("stat_patch: nlink patched to 3", patched_nl == 3u);
   check("pid_reassign: vpid 1->2 updates pgid/sid and matches TIOCGPGRP",
         ayana_engine_syscall(&tp, 172 /* getpid */, a_gpg0, 0) == 2 &&
         ayana_engine_syscall(&tp, 155 /* getpgid(0) */, a_gpg0, 0) == 2 &&

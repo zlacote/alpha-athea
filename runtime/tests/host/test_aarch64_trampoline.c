@@ -215,8 +215,10 @@ static void clobber_caller_regs_and_flags(void) {
       ::: "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc");
 }
 
+static struct ayana_thread_slot *g_disp_slot;
 long ayana_stub_dispatch_c(struct ayana_thread_slot *slot, long nr, long *args6,
                            uint64_t stub_ret_pc, uint64_t kind, uint64_t orig_user_sp) {
+  g_disp_slot = slot;
   (void)stub_ret_pc;
   uint64_t cur_sp = 0ULL;
   __asm__ volatile("mov %0, sp" : "=r"(cur_sp));
@@ -458,7 +460,7 @@ int main(void) {
     disp[i] = hdr->engine_entry;
   }
 
-  /* 2. Initialise 1-slot stack pool (carved == 1 fast path) + alloc pool. */
+  /* 2. Initialise 1-slot stack pool  + alloc pool. */
   void *sp_raw = mmap(NULL, AYANA_SLOT_STRIDE * 3u, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   check("qemu: mmap stack pool", sp_raw != MAP_FAILED);
@@ -470,7 +472,7 @@ int main(void) {
   check("qemu: stacks_init + alloc slot0",
         ayana_stacks_init(&ayana_g_stack_pool, sp_aligned, AYANA_SLOT_STRIDE * 2u, NULL, &apool) == 0);
   struct ayana_thread_slot *slot0 = ayana_stacks_alloc(&ayana_g_stack_pool);
-  check("qemu: slot0 allocated (carved == 1)", slot0 != NULL && ayana_g_stack_pool.carved == 1u);
+  check("qemu: slot0 allocated (the only one)", slot0 != NULL && ayana_g_stack_pool.carved == 1u);
   slot0->thread.tid_real = (uint32_t)syscall(__NR_gettid);
 
   /* 3. Map 128 KB code+stub region (64 KB guest sites + 64 KB stub block). */
@@ -541,6 +543,23 @@ int main(void) {
     if ((uint64_t)g_disp_last_args[i] != in1.x[i]) args_ok = 0;
   }
   check("qemu: stub dispatch receives exact guest x0..x5 syscall arguments", args_ok);
+
+  /* ---- Test 1b: with a second slot in use this thread's is found, however well it was remembered ---- */
+  struct ayana_thread_slot *slot1 = ayana_stacks_alloc(&ayana_g_stack_pool);
+  uint32_t *hint = &ayana_g_stack_pool.slot_hint[slot0->thread.tid_real & ((1u << AYANA_SLOT_HINT_BITS) - 1u)];
+  for (uint32_t h = 0u; slot1 && h < 5u; h++) {
+    *hint = h; /* nothing, this slot, the other one, none so high */
+    g_disp_slot = NULL;
+    memset(&out1, 0, sizeof(out1));
+    run_trampoline_probe(entry1_pc, &in1, &out1);
+    int same = 1;
+    for (int i = 1; i < 30; i++) same &= (out1.x[i] == in1.x[i]);
+    check("qemu: the thread's slot among several",
+          g_disp_slot == slot0 && same && out1.x[0] == SENTINEL_RET && out1.nzcv == in1.nzcv);
+  }
+  ayana_stacks_free(&ayana_g_stack_pool, slot1);
+  ayana_stacks_found(&ayana_g_stack_pool, slot0);
+  check("qemu: alone again", slot1 && ayana_g_stack_pool.only == slot0->index + 1u);
 
   /* ---- Test 2: Retry tail (.Lstub_retry_site) restores ALL regs incl. x0, x16, x17, x30, sp, NZCV ---- */
   struct reg_frame in2, out2;

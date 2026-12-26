@@ -393,6 +393,30 @@ static void test_signals(void) {
         ayana_sig_rt_sigaction(&vf, &tbl, AYANA_SIGUSR1, &dfl_act, &got_old, 8, 0x7f00002000ULL, 134) == 0 &&
         got_old.handler == 0x5500112200ULL &&
         tbl.actions[AYANA_SIGUSR1 - 1].handler == 0x5500112200ULL);
+
+  /* 10. What a started program finds ignored: a vfork child has its own changes on top. */
+  const uint64_t usr1 = 1ULL << (AYANA_SIGUSR1 - 1), pipe = 1ULL << (13 - 1), segv = 1ULL << (11 - 1);
+  struct ayana_ksigaction ign_act = { AYANA_SIG_IGN, 0, 0, 0 };
+  check("ignored: set by the parent",
+        ayana_sig_rt_sigaction(&t, &tbl, 13, &ign_act, NULL, 8, 0x7f00002000ULL, 134) == 0 &&
+        ayana_sig_ignored_after_exec(&t, &tbl) == pipe &&
+        ayana_sig_ignored_after_exec(&vf, &tbl) == pipe);
+  check("ignored: the vfork child sees and passes on its own actions",
+        ayana_sig_rt_sigaction(&vf, &tbl, AYANA_SIGUSR1, &ign_act, &got_old, 8, 0x7f00002000ULL, 134) == 0 &&
+        got_old.handler == AYANA_SIG_DFL &&
+        ayana_sig_rt_sigaction(&vf, &tbl, AYANA_SIGUSR1, NULL, &got_old, 8, 0x7f00002000ULL, 134) == 0 &&
+        got_old.handler == AYANA_SIG_IGN &&
+        ayana_sig_rt_sigaction(&vf, &tbl, 13, &dfl_act, NULL, 8, 0x7f00002000ULL, 134) == 0 &&
+        ayana_sig_rt_sigaction(&vf, &tbl, 11, &ign_act, NULL, 8, 0x7f00002000ULL, 134) == 0 &&
+        ayana_sig_ignored_after_exec(&vf, &tbl) == (usr1 | segv) &&
+        ayana_sig_ignored_after_exec(&t, &tbl) == pipe);
+  static struct ayana_sig_table started;
+  ayana_sig_table_init(&started);
+  ayana_sig_inherit_ignored(&t, &started, usr1 | segv);
+  check("ignored: the started program has them",
+        started.actions[AYANA_SIGUSR1 - 1].handler == AYANA_SIG_IGN &&
+        started.actions[11 - 1].handler == AYANA_SIG_IGN &&
+        started.actions[13 - 1].handler == AYANA_SIG_DFL);
 }
 
 int main(void) {

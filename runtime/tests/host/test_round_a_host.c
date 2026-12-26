@@ -96,6 +96,7 @@ static long spy_gate(long nr, long a0, long a1, long a2, long a3, long a4, long 
     case 56:  h = __NR_openat; break;
     case 57:  h = __NR_close; break;
     case 61:  h = __NR_getdents64; break;
+    case 78:  h = __NR_readlinkat; break;
     case 120: h = __NR_sched_getscheduler; break;
     case 121: h = __NR_sched_getparam; break;
     case 127: h = __NR_sched_rr_get_interval; break;
