@@ -81,6 +81,7 @@ enum ayana_addr_kind {
 #define AYANA_COND_STOPPABLE      (1u << 5)
 #define AYANA_COND_TIME_OFFSET    (1u << 6)
 #define AYANA_COND_SNAPSHOT_WATCH (1u << 7)
+#define AYANA_COND_NET            (1u << 8) /* in a network of its own */
 
 enum ayana_dispatch_kind {
   AYANA_DISP_DIRECT       = 0,

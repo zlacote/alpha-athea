@@ -28,19 +28,39 @@ open("/run/t/first", "w").write(str(show()))
 while not os.path.exists("/run/t/go"): time.sleep(0.2)
 open("/run/t/first2", "w").write(str(show()) + end())
 X
+
+cat > $R/root/lone.py <<'X'
+import os, socket as s, subprocess, time
+subprocess.run(["python3", "-S", "/root/netcalls.py", "up"])
+l = s.socket(); l.bind(("127.0.0.1", 80)); l.listen()
+n = s.socket(s.AF_UNIX); n.bind("\0lone"); n.listen()
+def ask(f, to):
+    try: x = s.socket(f); x.settimeout(3); x.connect(to); return x.getpeername()
+    except OSError as e: return e.errno
+def taken():
+    l.settimeout(3)
+    try: return l.accept()[0].getsockname()
+    except OSError as e: return str(e)
+def show(): return l.getsockname(), ask(s.AF_INET, ("127.0.0.1", 80)), taken(), ask(s.AF_INET, ("127.0.0.1", 81)), ask(s.AF_INET, ("8.8.8.8", 80)), ask(s.AF_UNIX, "\0lone"), s.if_nameindex()
+open("/run/t/lone", "w").write(str(show()))
+while not os.path.exists("/run/t/go"): time.sleep(0.2)
+open("/run/t/lone2", "w").write(str(show()))
+X
 mkdir -p $R/mnt; start_keeper; ctl "snapshot enable" > /dev/null
 cat > $W/s1 <<'X'
 W 1500
 S PS1='> '; mkdir -p /run/t /root/b; mount -t tmpfs none /run/t; chmod 777 /run/t; echo hello > /run/t/shell; mount --bind /etc /root/b; python3 -c 'import socket; socket.sethostname("changed")'; cd /run/t; exec 7<shell; echo linked > /root/l1; ln /root/l1 /root/l2; exec 8</root/l2; echo shared > /dev/shm/s; exec 9</dev/shm/s
 S python3 -S /root/inner.py &
 S unshare -pf --mount-proc python3 -S /root/first.py &
+S unshare -n python3 -S /root/lone.py &
 W 9000
-S cat /run/t/inner; echo; cat /run/t/first; echo; echo all set
+S cat /run/t/inner; echo; cat /run/t/first; echo; cat /run/t/lone; echo; echo all set
 W 60000
 X
 term $W/s1 $W/o1 -- /bin/bash --norc -i &
 for i in $(seq 60); do grep -q '^all set' $W/o1 && break; sleep 0.5; done; sleep 1
 has "the inner process" $W/o1 "^(0, 'inner', '/mnt', 'within.n', \['0', '1000', '1'\], True)"
+has "a network of its own" $W/o1 "^(('127.0.0.1', 80), ('127.0.0.1', 80), ('127.0.0.1', 80), 111, 101, b'.x00lone', \[(1, 'lo')\])"
 has "the first process of a namespace" $W/o1 "^(1, 0, True, '1', False, 2, (0, 0))"
 ctl "snapshot save full" > $W/save; ctl "snapshot plan 1" > $W/plan
 cat $W/k.log
@@ -53,8 +73,8 @@ cat > $W/s2 <<'X'
 W 5000
 S echo "pwd=$PWD host=$(uname -n)"; read -u 7 L; read -u 8 H; read -u 9 M; echo "fd=$L $H $M new=$(cat /run/t/shell)"; [ -e /root/b/passwd ] && echo bound; grep -c ' /run/t tmpfs' /proc/mounts
 W 1500
-S touch /run/t/go; sleep 1; cat /run/t/again; echo; cat /run/t/first2; echo; jobs
-W 1500
+S touch /run/t/go; sleep 5; cat /run/t/again; echo; cat /run/t/first2; echo; cat /run/t/lone2; echo; jobs
+W 5500
 S cd /; exec 7<&-; umount /run/t; ls -A /run/t | wc -l; umount /root/b; ls /root/b | wc -l; echo over
 W 1000
 S exit
@@ -66,6 +86,7 @@ has "files of the tmpfs" $W/o2 "^fd=hello linked shared new=hello"
 has "the bind mount" $W/o2 "^bound"
 has "the namespaces" $W/o2 "^(0, 'inner', '/mnt', 'within.n', \['0', '1000', '1'\], True)still True"
 has "the process namespace" $W/o2 "^(1, 0, True, '1', False, 2, (0, 0))alive"
+has "the network and who listens there" $W/o2 "^(('127.0.0.1', 80), ('127.0.0.1', 80), ('127.0.0.1', 80), 111, 101, b'.x00lone', \[(1, 'lo')\])"
 has "all of it can be undone" $W/o2 "^over"
 cat -v $W/o2 | tail -30
 ctl "snapshot delete all" > /dev/null; sleep 1; check "nothing is left" "$(ls -A $R/.ayana/tmpfs | wc -l)" 0

@@ -37,6 +37,8 @@ struct ayana_cold_hooks {
   /* start one of the other threads; it waits until enter() lets it go on */
   /* Bind a socket to an address as the program sees it, or connect it. */
   long (*name)(struct ayana_cold_env *e, int bind, long fd, const void *sa, uint32_t len);
+  /* A socket of the network namespace that had this number in the snapshot. */
+  void (*net)(struct ayana_cold_env *e, long fd, uint32_t saved);
   /* Note what a watch of an inotify descriptor is for. */
   void (*note)(struct ayana_cold_env *e, int32_t fd, int32_t wd, const char *path);
   long (*thread)(struct ayana_cold_env *e, const struct ayana_cold_thread *th,

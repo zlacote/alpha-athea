@@ -1989,11 +1989,16 @@ static long rt_cold_apply(struct ayana_cold_env *e, const struct ayana_cold_proc
                           const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,
                           const char *chr, uint32_t chr_len) {
   struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  ayana_min_net_ns_enter(&slot->thread);
   return ayana_min_cold_apply(&slot->thread, p, cr, sg, th, exe, exe_len, chr, chr_len);
 }
 
 static long rt_cold_name(struct ayana_cold_env *e, int bind, long fd, const void *sa, uint32_t len) {
   return ayana_min_cold_name(&((struct ayana_thread_slot *)e->ctx)->thread, bind, fd, sa, len);
+}
+
+static void rt_cold_net(struct ayana_cold_env *e, long fd, uint32_t saved) {
+  ayana_min_cold_net(&((struct ayana_thread_slot *)e->ctx)->thread, fd, saved);
 }
 
 static void rt_cold_note(struct ayana_cold_env *e, int32_t fd, int32_t wd, const char *path) {
@@ -2096,7 +2101,7 @@ static void rt_cold_go(struct ayana_cold_env *e, const uint64_t *gpr, const uint
 }
 
 static const struct ayana_cold_hooks g_cold_hooks = {
-    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_name, rt_cold_note, rt_cold_thread,
+    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_name, rt_cold_net, rt_cold_note, rt_cold_thread,
     rt_cold_go,
 };
 
@@ -2617,7 +2622,10 @@ void ayana_rt_main(uint64_t *orig_sp) {
     if (krc < 0) rt_die("keeper initial registration failed");
     if (from_token) ayana_min_sync_vfd_cond(t);
   }
-  if (!restoring) ayana_min_pid_ns_enter(t);
+  if (!restoring) {
+    ayana_min_pid_ns_enter(t);
+    ayana_min_net_ns_enter(t);
+  }
   uint64_t *own_tbl_rw = rt_setup_dispatch_ro_alias(
       own_tbl, (uint64_t *)(uintptr_t)AYANA_DISPATCH_RW_ADDR_64, page_size, NULL);
   ayana_min_set_disp_rw(t, own_tbl_rw);

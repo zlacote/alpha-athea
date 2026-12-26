@@ -34,6 +34,8 @@ int main(int argc, char **argv) {
       cfg.container_id = strtoull(argv[++i], NULL, 0);
     } else if (strcmp(argv[i], "--max-procs") == 0 && i + 1 < argc) {
       cfg.max_procs = (uint32_t)strtoul(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--hide-links") == 0) {
+      cfg.hide_links = 1;
     } else if (strcmp(argv[i], "--control") == 0) {
       cfg.control = 1;
     } else if (strcmp(argv[i], "--test-hooks") == 0) {

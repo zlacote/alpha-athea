@@ -43,6 +43,7 @@
 #include "cgroup_srv.h"
 #include "mounts.h"
 #include "userns.h"
+#include "net.h"
 #include "proc_text.h"
 #include "hold.h"
 #include "cold_save.h"
@@ -347,6 +348,11 @@ struct keeper_vfd_slot {
   char     content[AYANA_KEEPER_VFD_BUF];
   uint32_t content_len;
   uint8_t  ctl_reply_ready;
+  uint32_t kind;     /* AYANA_VFD_KIND_* */
+  uint32_t net_ns;   /* of an rtnetlink socket */
+  uint32_t net_port;
+  uint32_t net_uid;
+  uint8_t  net_may_change;
   struct cgs_file cg;      /* used for control files of /sys/fs/cgroup */
   struct cg_buf   cg_text; /* their content can exceed the fixed buffer */
 };
@@ -458,11 +464,13 @@ struct vptrace_waiter {
 
 struct keeper_port_slot {
   int                  in_use;
+  int64_t              seen; /* when somebody asked for it, or it was looked at */
   struct ayana_sh_port row;
 };
 
 struct keeper_unix_slot {
   int                  in_use;
+  int64_t              seen;
   struct ayana_sh_unix row;
 };
 
@@ -511,6 +519,9 @@ struct keeper_ctx {
   uint64_t container_id;
   uint64_t next_reserve_tok;
   uint32_t next_unix_seq;
+  uint16_t next_port;      /* of a further network, and the phone's one behind it */
+  uint16_t next_real_port;
+  uint32_t ports_look_at;  /* with so many ports, see which are still used */
   uint32_t next_hl_seq;
   uint32_t next_cache_tmp_seq;
   uint32_t overflow_logged;
@@ -1782,6 +1793,7 @@ static void publish_procs_table(struct keeper_ctx *k);
 static void publish_vfds_table(struct keeper_ctx *k);
 static void publish_ports_table(struct keeper_ctx *k);
 static void publish_unix_table(struct keeper_ctx *k);
+static int64_t clock_monotonic_ms(void);
 
 static uint32_t proc_rows(const struct keeper_ctx *k, struct ayana_sh_proc *cells) {
   uint32_t cnt = 0u;
@@ -1866,9 +1878,9 @@ static int grow_vfds_table(struct keeper_ctx *k) {
       struct ayana_sh_vfd *c = &cells[cnt++];
       memset(c, 0, sizeof(*c));
       c->cookie = k->vfds[i].cookie;
-      c->kind = AYANA_VFD_KIND_GENERATED;
+      c->kind = k->vfds[i].kind;
       c->owner_pid = k->vfds[i].owner_vpid;
-      c->flags = k->vfds[i].open_flags;
+      c->flags = k->vfds[i].kind == AYANA_VFD_KIND_ROUTE ? k->vfds[i].net_port : k->vfds[i].open_flags;
       snprintf(c->path, sizeof(c->path), "%s", k->vfds[i].path);
     }
     ayana_shstate_writer_commit_grow(hdr, AYANA_TBL_VFDS, drf, new_cap, cnt, off0, off1);
@@ -1978,9 +1990,9 @@ static void publish_vfds_table(struct keeper_ctx *k) {
     struct ayana_sh_vfd *c = &cells[cnt++];
     memset(c, 0, sizeof(*c));
     c->cookie = k->vfds[i].cookie;
-    c->kind = AYANA_VFD_KIND_GENERATED;
+    c->kind = k->vfds[i].kind;
     c->owner_pid = k->vfds[i].owner_vpid;
-    c->flags = k->vfds[i].open_flags;
+    c->flags = k->vfds[i].kind == AYANA_VFD_KIND_ROUTE ? k->vfds[i].net_port : k->vfds[i].open_flags;
     snprintf(c->path, sizeof(c->path), "%s", k->vfds[i].path);
   }
   ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_VFDS, drf, cnt);
@@ -2028,18 +2040,86 @@ static int upsert_port_row(struct keeper_ctx *k, const struct ayana_sh_port *row
   return 0;
 }
 
+/* A socket can outlive who gave it its port or name: a server whose starter has ended. What nobody uses any
+ * more is let go of; `owner` = 0 looks through all of a further network. */
+#define SEEN_FOR_MS 2000
 static void remove_ports_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
-  if (owner_pid == 0u) return;
-  int removed = 0;
+  const int64_t now = clock_monotonic_ms();
+  int changed = 0;
   for (uint32_t i = 0; i < k->ports_cap; i++) {
-    if (k->ports[i].in_use &&
-        (k->ports[i].row.flags & AYANA_PORT_F_SYSTEM) == 0u &&
-        k->ports[i].row.owner_pid == owner_pid) {
-      k->ports[i].in_use = 0;
-      removed = 1;
+    struct keeper_port_slot *p = &k->ports[i];
+    if (!p->in_use || (p->row.flags & AYANA_PORT_F_SYSTEM) != 0u) continue;
+    const int his = owner_pid != 0u && p->row.owner_pid == owner_pid;
+    const int any = p->row.owner_pid == 0u || (owner_pid == 0u && (p->row.flags & AYANA_PORT_F_OWN) != 0u);
+    if (!his && (!any || now - p->seen < SEEN_FOR_MS)) continue;
+    p->seen = now;
+    if (net_port_used(p->row.proto, p->row.real_port)) { if (his) p->row.owner_pid = 0u; continue; }
+    p->in_use = 0;
+    changed = 1;
+  }
+  if (changed) publish_ports_table(k);
+}
+
+static struct keeper_port_slot *free_port_slot(struct keeper_ctx *k) {
+  for (uint32_t i = 0u; i < k->ports_cap; i++) if (!k->ports[i].in_use) return &k->ports[i];
+  const uint32_t old = k->ports_cap;
+  return grow_ports_table(k) < 0 ? NULL : &k->ports[old];
+}
+
+/* The port of the phone behind `*port` of the network `ns`; it stays the same for as long as somebody uses
+ * it. `*port` = 0: any that is free there. */
+static int own_port(struct keeper_ctx *k, uint32_t ns, uint32_t proto, uint32_t owner, uint16_t *port, uint16_t *real) {
+  enum { ANY_FROM = 32768, ANY_TO = 60999, REAL_FROM = 20000, REAL_TO = 32767 }; /* the kernel gives nobody these on its own */
+  static uint8_t taken[2][8192]; /* there, and of the phone */
+  uint32_t used = 0u;
+  if (ns <= 1u || (proto != AYANA_PORT_PROTO_TCP && proto != AYANA_PORT_PROTO_UDP)) return -EINVAL;
+  for (int look = 0; look < 2; look++) {
+    memset(taken, 0, sizeof(taken));
+    used = 0u;
+    for (uint32_t i = 0u; i < k->ports_cap; i++) {
+      struct keeper_port_slot *p = &k->ports[i];
+      if (!p->in_use || p->row.proto != proto) continue;
+      used++;
+      taken[1][p->row.real_port >> 3] |= (uint8_t)(1u << (p->row.real_port & 7u));
+      if (p->row.ns_net != ns) continue;
+      taken[0][p->row.virt_port >> 3] |= (uint8_t)(1u << (p->row.virt_port & 7u));
+      if (p->row.virt_port != *port) continue;
+      *real = p->row.real_port;
+      p->seen = clock_monotonic_ms();
+      return 0;
+    }
+    if (look == 0) {
+      if (k->ports_look_at < 512u) k->ports_look_at = 512u;
+      if (used < k->ports_look_at) break;
+      remove_ports_for_pid(k, 0u);
+    } else {
+      k->ports_look_at = used * 2u;
     }
   }
-  if (removed) publish_ports_table(k);
+  uint16_t virt = *port, r = 0u;
+  for (uint32_t n = 0u; virt == 0u && n <= ANY_TO - ANY_FROM; n++) {
+    k->next_port = (k->next_port < ANY_FROM || k->next_port >= ANY_TO) ? ANY_FROM : (uint16_t)(k->next_port + 1u);
+    if (!(taken[0][k->next_port >> 3] & (1u << (k->next_port & 7u)))) virt = k->next_port;
+  }
+  for (uint32_t n = 0u; r == 0u && n <= REAL_TO - REAL_FROM; n++) {
+    k->next_real_port = (k->next_real_port < REAL_FROM || k->next_real_port >= REAL_TO) ? REAL_FROM : (uint16_t)(k->next_real_port + 1u);
+    if (!(taken[1][k->next_real_port >> 3] & (1u << (k->next_real_port & 7u))) && !net_port_used(proto, k->next_real_port)) r = k->next_real_port;
+  }
+  struct keeper_port_slot *slot = (virt && r) ? free_port_slot(k) : NULL;
+  if (!slot) return -EADDRINUSE;
+  memset(slot, 0, sizeof(*slot));
+  slot->in_use = 1;
+  slot->seen = clock_monotonic_ms();
+  slot->row.ns_net = ns;
+  slot->row.proto = proto;
+  slot->row.flags = AYANA_PORT_F_OWN;
+  slot->row.owner_pid = owner;
+  slot->row.virt_port = virt;
+  slot->row.real_port = r;
+  publish_ports_table(k);
+  *port = virt;
+  *real = r;
+  return 0;
 }
 
 static void seed_dns_proxy_ports(struct keeper_ctx *k, const struct ayana_keeper_cfg *cfg) {
@@ -2132,14 +2212,25 @@ static int upsert_unix_row(struct keeper_ctx *k, uint32_t ns_net, uint32_t owner
 
 static void remove_unix_for_pid(struct keeper_ctx *k, uint32_t owner_pid) {
   if (owner_pid == 0u) return;
+  const int64_t now = clock_monotonic_ms();
   int removed = 0;
   for (uint32_t i = 0; i < k->unix_cap; i++) {
-    if (k->unix_socks[i].in_use && k->unix_socks[i].row.owner_pid == owner_pid) {
-      k->unix_socks[i].in_use = 0;
-      removed = 1;
-    }
+    struct keeper_unix_slot *u = &k->unix_socks[i];
+    if (!u->in_use || (u->row.owner_pid != owner_pid && (u->row.owner_pid != 0u || now - u->seen < SEEN_FOR_MS))) continue;
+    u->seen = now;
+    if (net_name_used(u->row.real_name, u->row.real_len)) { u->row.owner_pid = 0u; continue; }
+    u->in_use = 0;
+    removed = 1;
   }
   if (removed) publish_unix_table(k);
+}
+
+/* The network `ns` has ended. */
+static void net_ns_end(struct keeper_ctx *k, uint32_t ns) {
+  for (uint32_t i = 0u; i < k->ports_cap; i++) if (k->ports[i].in_use && k->ports[i].row.ns_net == ns) k->ports[i].in_use = 0;
+  for (uint32_t i = 0u; i < k->unix_cap; i++) if (k->unix_socks[i].in_use && k->unix_socks[i].row.ns_net == ns) k->unix_socks[i].in_use = 0;
+  publish_ports_table(k);
+  publish_unix_table(k);
 }
 
 /* -------------------------------------------------------------------------
@@ -4672,6 +4763,7 @@ static uint32_t cold_op_name(void *ud, uint32_t proto, uint8_t *sa, uint32_t len
   struct keeper_ctx *k = (struct keeper_ctx *)ud;
   uint16_t fam;
   memcpy(&fam, sa, 2u);
+  proto = proto == IPPROTO_UDP ? AYANA_PORT_PROTO_UDP : AYANA_PORT_PROTO_TCP;
   if ((fam == AF_INET && len >= 16u) || (fam == AF_INET6 && len >= 24u)) {
     uint16_t port = (uint16_t)((sa[2] << 8) | sa[3]);
     for (uint32_t i = 0u; i < k->ports_cap && port != 0u; i++) {
@@ -5191,8 +5283,16 @@ static char *uts_name(struct keeper_ctx *k, uint32_t id, int domain) {
   return domain ? n->u.uts.domainname : n->u.uts.nodename;
 }
 
+static void sh_flag(struct keeper_ctx *k, uint32_t flag, int on) {
+  uint32_t *at = &((struct ayana_shstate_header *)k->sh_rw)->flags;
+  if (on) (void)__atomic_or_fetch(at, flag, __ATOMIC_RELEASE);
+  else (void)__atomic_and_fetch(at, ~flag, __ATOMIC_RELEASE);
+}
+
 static void publish_ns_table(struct keeper_ctx *k) {
-  if (k->sh_rw) (void)publish_cells(k, AYANA_TBL_NAMESPACES, k->ns, sizeof(k->ns[0]), k->ns_n);
+  if (!k->sh_rw) return;
+  (void)publish_cells(k, AYANA_TBL_NAMESPACES, k->ns, sizeof(k->ns[0]), k->ns_n);
+  for (uint32_t i = 0u; i < k->ns_n; i++) if (k->ns[i].kind == AYANA_NS_NET) sh_flag(k, AYANA_SHSTATE_F_NETS, 1);
 }
 
 static void publish_mounts(struct keeper_ctx *k) {
@@ -5367,6 +5467,7 @@ static void ns_collect(struct keeper_ctx *k) {
     const struct ayana_sh_ns n = k->ns[i];
     if (ns_in_use(k, n.kind, n.ns_id)) { i++; continue; }
     if (n.kind == AYANA_NS_MNT) mnt_drop_ns(&k->mounts, n.ns_id);
+    if (n.kind == AYANA_NS_NET) net_ns_end(k, n.ns_id);
     k->ns[i] = k->ns[--k->ns_n];
     i = 1u; /* the one it was made in may have stayed only for it */
   }
@@ -5910,11 +6011,16 @@ static void release_vfd_slot(struct keeper_ctx *k, uint32_t idx) {
   cg_buf_free(&k->vfds[idx].cg_text);
   publish_vfds_table(k);
   if (strncmp(k->vfds[idx].path, "ns:", 3) == 0) ns_collect(k);
+  if (k->vfds[idx].kind == AYANA_VFD_KIND_ROUTE) {
+    uint32_t i = 0u;
+    while (i < k->vfds_cap && !(k->vfds[i].in_use && k->vfds[i].kind == AYANA_VFD_KIND_ROUTE)) i++;
+    if (i == k->vfds_cap) sh_flag(k, AYANA_SHSTATE_F_ROUTES, 0);
+  }
 }
 
 /* New virtual descriptor for a client. *out_fd is the end to send to it. */
 static int new_vfd_slot(struct keeper_ctx *k, const struct ayana_keeper_req *req,
-                        const char *path, int *out_fd) {
+                        const char *path, int type, int *out_fd) {
   int slot = -1;
   for (uint32_t i = 0; i < k->vfds_cap; i++) {
     if (!k->vfds[i].in_use) { slot = (int)i; break; }
@@ -5926,12 +6032,13 @@ static int new_vfd_slot(struct keeper_ctx *k, const struct ayana_keeper_req *req
     slot = (int)old_v;
   }
   int sv[2] = { -1, -1 };
-  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return -errno;
+  if (socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, sv) != 0) return -errno;
   uint64_t ck = query_sock_cookie_host(sv[1]);
   if (ck == 0ULL) { close(sv[0]); close(sv[1]); return -EIO; }
   struct keeper_vfd_slot *vs = &k->vfds[slot];
   memset(vs, 0, sizeof(*vs));
   vs->in_use = 1;
+  vs->kind = AYANA_VFD_KIND_GENERATED;
   vs->owner_end_fd = sv[0];
   vs->cookie = ck;
   vs->owner_vpid = req->pid_virt ? req->pid_virt : req->pid_real;
@@ -5945,6 +6052,89 @@ static int new_vfd_slot(struct keeper_ctx *k, const struct ayana_keeper_req *req
   epoll_ctl(k->ep_fd, EPOLL_CTL_ADD, sv[0], &ev);
   *out_fd = sv[1];
   return slot;
+}
+
+/* ---- rtnetlink sockets --------------------------------------------------- */
+
+static void route_reply(void *ud, const void *data, size_t n) {
+  (void)send(((struct keeper_vfd_slot *)ud)->owner_end_fd, data, n, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static void route_asked(struct keeper_ctx *k, uint32_t idx) {
+  union { uint64_t align; uint8_t b[32768]; } in;
+  for (;;) {
+    struct keeper_vfd_slot *vs = &k->vfds[idx];
+    struct ayana_sh_ns *ns = vs->net_ns > 1u ? ns_row(k, vs->net_ns) : NULL;
+    ssize_t n = recv(vs->owner_end_fd, &in, sizeof(in), MSG_DONTWAIT);
+    if (n <= 0) return;
+    struct net_asked a = { vs->net_ns > 1u, vs->net_may_change, ns ? ns->flags : 0u, vs->net_port, vs->net_uid, route_reply, vs };
+    net_answer(&a, in.b, (size_t)n);
+    if (ns && a.lo != ns->flags) { ns->flags = a.lo; publish_ns_table(k); }
+  }
+}
+
+/* The number of such a socket: that of its process, unless another one has it. */
+static int route_name(struct keeper_ctx *k, uint32_t idx, uint32_t want, int only) {
+  for (uint32_t i = 0u; i < k->vfds_cap; i++) {
+    if (i == idx || !k->vfds[i].in_use || k->vfds[i].kind != AYANA_VFD_KIND_ROUTE || k->vfds[i].net_ns != k->vfds[idx].net_ns ||
+        k->vfds[i].net_port != want) continue;
+    if (only) return -EADDRINUSE;
+    want = 0xffffe000u - idx;
+    break;
+  }
+  k->vfds[idx].net_port = want;
+  return 0;
+}
+
+static int net_request(struct keeper_ctx *k, const struct ayana_keeper_req *req, struct ayana_keeper_rep *rep, int *fd) {
+  const uint32_t id = (uint32_t)req->arg1;
+  struct ayana_sh_ns *ns = id > 1u ? ns_row(k, id) : NULL;
+  if (req->arg0 == AYANA_NETOP_NAME) {
+    for (uint32_t i = 0u; i < k->vfds_cap; i++) {
+      if (!k->vfds[i].in_use || k->vfds[i].cookie != req->arg1 || k->vfds[i].kind != AYANA_VFD_KIND_ROUTE) continue;
+      int rc = route_name(k, i, (uint32_t)req->arg2, 1);
+      if (rc == 0) publish_vfds_table(k);
+      return rc;
+    }
+    return -EBADF;
+  }
+  if (req->arg0 == AYANA_NETOP_BACK) {
+    rep->val0 = k->saved_now ? ns_back(k, id, 0u) : 1u;
+    publish_ns_table(k);
+    return 0;
+  }
+  if (id > 1u && !ns) return -EINVAL;
+  switch (req->arg0) {
+    case AYANA_NETOP_PORT: {
+      uint16_t virt = (uint16_t)(req->arg2 >> 16), real = 0u;
+      int rc = own_port(k, id, (uint32_t)(req->arg2 & 0xffffULL), req->pid_real, &virt, &real);
+      rep->val0 = virt;
+      rep->val1 = real;
+      return rc;
+    }
+    case AYANA_NETOP_LO:
+      if (!ns) return -EPERM;
+      ns->flags = ayana_net_lo_set(ns->flags, req->arg2 != 0ULL);
+      publish_ns_table(k);
+      return 0;
+    case AYANA_NETOP_ROUTE: {
+      int slot = new_vfd_slot(k, req, "route", SOCK_SEQPACKET, fd);
+      if (slot < 0) return slot;
+      struct keeper_vfd_slot *vs = &k->vfds[slot];
+      vs->kind = AYANA_VFD_KIND_ROUTE;
+      vs->net_ns = id;
+      vs->net_may_change = (req->arg2 & 1ULL) != 0ULL;
+      vs->net_uid = (uint32_t)(req->arg2 >> 32);
+      (void)route_name(k, (uint32_t)slot, (uint32_t)req->arg3, 0);
+      struct epoll_event ev = { .events = EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR, .data.u64 = ep_tag(EP_KIND_VFD, (uint32_t)slot) };
+      epoll_ctl(k->ep_fd, EPOLL_CTL_MOD, vs->owner_end_fd, &ev);
+      sh_flag(k, AYANA_SHSTATE_F_ROUTES, 1);
+      publish_vfds_table(k);
+      return 0;
+    }
+    default:
+      return -EINVAL;
+  }
 }
 
 /* ---- cgroup v2: callbacks of cgroup_srv.c and client requests ----------- */
@@ -6036,7 +6226,7 @@ static void handle_cgroup_msg(struct keeper_ctx *k, int cfd, const struct ayana_
                            (req->arg1 >> 32) != 0ULL, ns_set_of(k, req->pid_virt)->id[AYANA_NS_PID], &h);
     if (rep->status == 0) {
       snprintf(text, sizeof(text), "/sys/fs/cgroup:%s", h.f->name);
-      int slot = new_vfd_slot(k, req, text, &peer);
+      int slot = new_vfd_slot(k, req, text, SOCK_STREAM, &peer);
       if (slot < 0) {
         rep->status = slot;
       } else {
@@ -6439,7 +6629,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         break;
       }
       int peer = -1;
-      int slot = new_vfd_slot(k, &req, pay, &peer);
+      int slot = new_vfd_slot(k, &req, pay, SOCK_STREAM, &peer);
       if (slot < 0) {
         rep.status = slot;
         send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -6710,6 +6900,15 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       rep.val0 = vs->content_len;
       rep.val1 = 0100444u;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
+      break;
+    }
+
+    case AYANA_KOP_NET: {
+      int nfd = -1;
+      rep.status = net_request(k, &req, &rep, &nfd);
+      rep.shstate_seq = hdr->global_seq;
+      send_reply_io(cfd, &rep, NULL, 0u, nfd);
+      if (nfd >= 0) close(nfd);
       break;
     }
 
@@ -7074,6 +7273,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   if (rc < 0) goto out;
   keeper_prepare_mount_points(&k);
   if (k.root_real[0] != '\0' && keeper_cold_is_enabled(k.root_real)) saved_spaces(&k, 1);
+  sh_flag(&k, AYANA_SHSTATE_F_LINKS_HIDDEN, cfg->hide_links || net_links_hidden());
   tmpfs_collect(&k, 1);
 
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
@@ -7158,6 +7358,9 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
         if (val < k.procs_cap && k.procs[val].in_use) {
           mark_proc_dead_and_cleaned(&k, k.procs[val].pid_real, 0);
         }
+      } else if (kind == EP_KIND_VFD && (events[i].events & EPOLLIN) != 0u && k.vfds[val].in_use && k.vfds[val].kind == AYANA_VFD_KIND_ROUTE) {
+        route_asked(&k, val); /* once it is closed nothing more comes in, only that */
+        if (events[i].events & (EPOLLHUP | EPOLLERR)) release_vfd_slot(&k, val);
       } else if (kind == EP_KIND_VFD) {
         release_vfd_slot(&k, val);
       } else if (kind == EP_KIND_TDONE) {

@@ -64,9 +64,17 @@ enum ayana_keeper_op {
   /* Mounts of the namespace arg1, for all who are in it. arg0 = AYANA_MNTOP_* | flags << 32 (as in
    * mount.h), arg2 = kind | mode << 32, or for AYANA_MNTOP_ADD the process namespace a proc shows << 32. Payload: two or three paths, each with its NUL. */
   AYANA_KOP_MOUNT        = 37,
+  AYANA_KOP_NET          = 38, /* arg0 = AYANA_NETOP_*, arg1 = the network namespace */
 };
 
 enum { AYANA_NSOP_NEW = 1, AYANA_NSOP_JOIN = 2 };
+enum {
+  AYANA_NETOP_PORT = 1,  /* arg2 = protocol | its port there << 16, 0: any; answers with that port and with the phone's */
+  AYANA_NETOP_LO = 2,    /* arg2 = 1: put the loopback interface up, 0: down */
+  AYANA_NETOP_ROUTE = 3, /* arg2 = may it change anything | its user << 32, arg3 = its process as it knows itself; answers with an rtnetlink socket */
+  AYANA_NETOP_NAME = 4,  /* arg1 = cookie of such a socket, arg2 = the number it is to have */
+  AYANA_NETOP_BACK = 5,  /* arg1 is of the snapshot; answers with what it is now */
+};
 enum {
   AYANA_MNTOP_ADD = 1,     /* at, what it leads to; then, to have what is mounted below it too, its own path */
   AYANA_MNTOP_TMPFS = 2,   /* at */

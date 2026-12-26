@@ -24,7 +24,7 @@ grep -v '^#' "$HERE/packages.txt" | while read -r part path sum; do
     kernel) dpkg-deb --fsys-tarfile "$D/deb/$sum" | tar -x -C "$D/kernel" --wildcards './boot/vmlinuz*' ;;
     init)   dpkg-deb --fsys-tarfile "$D/deb/$sum" | tar -x -C "$D/tree" --wildcards --transform='s,.*/busybox$,bin/busybox,' './*bin/busybox' ;;
     rootfs) dpkg-deb --fsys-tarfile "$D/deb/$sum" | tar -x -C "$D/tree/rootfs" --keep-directory-symlink \
-              --exclude='*/sitecustomize.py' --exclude='./usr/share/doc*' --exclude='./usr/share/man*' --exclude='./usr/share/locale*' --exclude='./usr/share/info*' ;;
+              --exclude='*/sitecustomize.py' --exclude='./sbin/ip' --exclude='./usr/share/doc*' --exclude='./usr/share/man*' --exclude='./usr/share/locale*' --exclude='./usr/share/info*' ;;
   esac
 done
 chmod -R u-s,g-s "$D/tree/rootfs/usr/bin" # they belong to the app's uid, not to root

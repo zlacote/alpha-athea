@@ -37,6 +37,8 @@
 #define E_MSGSIZE      90
 #define E_NOPROTOOPT   92
 #define E_OPNOTSUPP    95
+#define E_ADDRNOTAVAIL 99
+#define E_NETUNREACH   101
 #define E_TIMEDOUT     110
 #define E_CONNREFUSED  111
 #define E_NOKEY        126

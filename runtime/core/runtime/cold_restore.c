@@ -857,6 +857,7 @@ long name_socks(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp)
     if (!k || (k->role != AYANA_COLD_SR_FREE && k->role != AYANA_COLD_SR_LISTEN)) continue;
     (void)sock_ofd(e, f->ino, &holder);
     if (holder != e->self) continue;
+    if ((k->label >> 48) == AYANA_NET_LABEL_MAGIC) e->hooks->net(e, f->fd, (uint32_t)k->label);
     long r = name_one(e, f->fd, k);
     if (r < 0) return r;
   }

@@ -90,6 +90,7 @@ void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]);
 void ayana_min_cold_note_root_end(struct ayana_thread *t);
 void ayana_min_note_watch(struct ayana_thread *t, int32_t fd, int32_t wd, const char *path);
 long ayana_min_cold_name(struct ayana_thread *t, int bind, long fd, const void *sa, uint32_t len);
+void ayana_min_cold_net(struct ayana_thread *t, long fd, uint32_t saved);
 long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *p,
                           const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,
                           const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,
@@ -124,6 +125,7 @@ long ayana_min_clone_ns(struct ayana_thread *t, uint64_t flags, int apply);
 /* Which number the process has in the process namespace it is in. To be told after it has started, once
  * the keeper knows it. */
 void ayana_min_pid_ns_enter(struct ayana_thread *t);
+void ayana_min_net_ns_enter(struct ayana_thread *t);
 /* A restored process is in the namespaces the keeper has put it in. */
 void ayana_min_cold_enlisted(struct ayana_thread *t, uint32_t vpid);
 int  ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_size);

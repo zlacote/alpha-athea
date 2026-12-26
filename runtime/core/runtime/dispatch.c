@@ -66,7 +66,7 @@ enum ayana_dispatch_kind ayana_dispatch_base_route(
     if ((d->out_trans & AYANA_OUT_PID) && (cond_flags & AYANA_COND_PID_TRANS)) {
       return AYANA_DISP_ENGINE;
     }
-    return AYANA_DISP_DIRECT;
+    return (cond_flags & AYANA_COND_NET) ? AYANA_DISP_ENGINE : AYANA_DISP_DIRECT;
   }
 
   if (f & AYANA_SCF_PURE_IO) {

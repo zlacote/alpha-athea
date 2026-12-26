@@ -17,6 +17,7 @@ mount
 ns_uts_time
 ns_user
 ns_pid
+ns_net
 patch
 snapshot
 cold

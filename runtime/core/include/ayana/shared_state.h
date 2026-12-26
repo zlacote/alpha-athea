@@ -42,6 +42,7 @@ enum ayana_shstate_table_id {
 #define AYANA_SHPROC_F_NEEDS_CLEANUP (1u << 6)
 
 #define AYANA_VFD_KIND_GENERATED     1u
+#define AYANA_VFD_KIND_ROUTE         2u /* an rtnetlink socket: `flags` is its number */
 
 struct ayana_sh_proc {
   uint32_t pid_virt;
@@ -92,6 +93,16 @@ struct ayana_id_range {
 #define AYANA_USERNS_F_NO_SETGROUPS (1u << 0) /* "deny" in /proc/<pid>/setgroups */
 #define AYANA_USERNS_F_SETFCAP      (1u << 1) /* who made it could have given files capabilities */
 #define AYANA_PIDNS_F_ENDED         (1u << 2) /* its first process has ended, and with it the namespace */
+#define AYANA_NETNS_F_LO_UP         (1u << 3) /* the loopback interface, the only one, is up */
+#define AYANA_NETNS_F_LO_V4         (1u << 4) /* and has 127.0.0.1 */
+#define AYANA_NETNS_F_LO_V6         (1u << 5) /* and ::1 */
+
+/* How the loopback interface is once it was put up or down: the addresses come with the first time it is
+ * up, that of IPv6 goes with it. */
+static inline uint32_t ayana_net_lo_set(uint32_t flags, int up) {
+  if (up) return (flags & AYANA_NETNS_F_LO_UP) ? flags : flags | AYANA_NETNS_F_LO_UP | AYANA_NETNS_F_LO_V4 | AYANA_NETNS_F_LO_V6;
+  return flags & ~(AYANA_NETNS_F_LO_UP | AYANA_NETNS_F_LO_V6);
+}
 
 #define AYANA_NS_DEPTH 32u /* so many can be one inside the other */
 
@@ -146,6 +157,9 @@ struct ayana_sh_vfd {
 #define AYANA_PORT_F_IPV6     (1u << 0)
 #define AYANA_PORT_F_WILDCARD (1u << 1)
 #define AYANA_PORT_F_SYSTEM   (1u << 2)
+/* Of a network of the container's own: its ports are other ones of the phone's loopback interface, the same
+ * for every address and for both families, so that the kernel tells which of them is taken. */
+#define AYANA_PORT_F_OWN      (1u << 3)
 
 struct ayana_sh_port {
   uint32_t ns_net;
@@ -195,6 +209,9 @@ struct ayana_shstate_header {
 };
 
 #define AYANA_SHSTATE_F_POINTS_CLOSED (1u << 0) /* see AYANA_ANDROID_MOUNTS in mount.h */
+#define AYANA_SHSTATE_F_NETS          (1u << 1) /* there has been a network besides the first */
+#define AYANA_SHSTATE_F_ROUTES        (1u << 2) /* somebody has an rtnetlink socket the keeper answers */
+#define AYANA_SHSTATE_F_LINKS_HIDDEN  (1u << 3) /* the kernel does not tell of the phone's network interfaces */
 
 struct ayana_shstate_view {
   int      fd;
@@ -260,6 +277,9 @@ uint32_t ayana_shstate_cgroup_flags(const struct ayana_shstate_view *v);
 int ayana_shstate_find_ns(const struct ayana_shstate_view *v, uint32_t ns_id, struct ayana_sh_ns *out);
 
 int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v);
+uint32_t ayana_shstate_flags(const struct ayana_shstate_view *v); /* AYANA_SHSTATE_F_* */
+/* The port of the phone behind one of the further network `ns`, or the other way round; 0: there is none. */
+uint16_t ayana_shstate_net_port(const struct ayana_shstate_view *v, uint32_t ns, uint32_t proto, uint16_t port, int from_real);
 int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port);
 int ayana_shstate_port_has_real(const struct ayana_shstate_view *v, uint16_t real_port);
 int ayana_shstate_port_v2r(const struct ayana_shstate_view *v, uint32_t ns_net,

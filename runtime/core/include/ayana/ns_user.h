@@ -42,6 +42,7 @@
 #define AYANA_CAP_KILL            5u
 #define AYANA_CAP_SETGID          6u
 #define AYANA_CAP_SETUID          7u
+#define AYANA_CAP_NET_ADMIN       12u
 #define AYANA_CAP_SYS_CHROOT      18u
 #define AYANA_CAP_SYS_PTRACE      19u
 #define AYANA_CAP_SYS_ADMIN       21u

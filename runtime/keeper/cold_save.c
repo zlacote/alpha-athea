@@ -1636,6 +1636,10 @@ static uint32_t look_at_sock(struct keeper_cold *cs, int d, struct ayana_cold_so
   (void)getsockopt(d, SOL_SOCKET, SO_SNDTIMEO, k->sndtimeo, &l);
   k->local_len = sock_name(cs, d, 0, k->proto, k->local);
   k->peer_len = sock_name(cs, d, 1, k->proto, k->peer);
+  uint64_t label = 0ULL;
+  l = sizeof(label);
+  if (getsockopt(d, SOL_SOCKET, AYANA_COLD_LABEL_OPT, &label, &l) != 0 || l != sizeof(label)) label = 0ULL;
+  if ((label >> 48) == AYANA_NET_LABEL_MAGIC) k->label = label;
   int listens = 0;
   l = sizeof(listens);
   (void)getsockopt(d, SOL_SOCKET, SO_ACCEPTCONN, &listens, &l);
@@ -1653,10 +1657,7 @@ static uint32_t look_at_sock(struct keeper_cold *cs, int d, struct ayana_cold_so
   (void)poll(&pf, 1, 0);
   k->shut = (pf.revents & POLLHUP) ? 2u : (pf.revents & POLLRDHUP) ? 1u : 0u;
   if (v[0] == AF_UNIX) {
-    uint64_t label = 0ULL;
-    l = sizeof(label);
-    if (getsockopt(d, SOL_SOCKET, AYANA_COLD_LABEL_OPT, &label, &l) == 0 && l == sizeof(label) &&
-        (label >> 48) == AYANA_COLD_LABEL_MAGIC) {
+    if ((label >> 48) == AYANA_COLD_LABEL_MAGIC) {
       k->role = AYANA_COLD_SR_PAIR;
       k->label = label;
       k->local_len = k->peer_len = 0u;

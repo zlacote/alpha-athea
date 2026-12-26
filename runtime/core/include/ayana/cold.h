@@ -352,6 +352,7 @@ struct ayana_cold_timer {
  * The option belongs to nothing that such sockets do. */
 #define AYANA_COLD_LABEL_OPT   47 /* SO_MAX_PACING_RATE */
 #define AYANA_COLD_LABEL_MAGIC 0x5ca1ULL
+#define AYANA_NET_LABEL_MAGIC  0x5ca2ULL /* ns_net.h */
 #define AYANA_COLD_LABEL(rnd)  ((AYANA_COLD_LABEL_MAGIC << 48) | ((rnd) & 0xfffffffffffeULL))
 
 /* Options kept, by bit of `opts`: level, name. */
@@ -362,7 +363,7 @@ struct ayana_cold_timer {
 
 struct ayana_cold_sock {
   uint64_t ino;
-  uint64_t label;         /* pairs */
+  uint64_t label;         /* of a pair, or of a network namespace */
   uint64_t file_off;      /* pairs: what this end has not read yet */
   uint64_t hash64;
   uint32_t data_len;      /* not a stream: messages, each after its length */

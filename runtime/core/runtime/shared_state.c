@@ -311,6 +311,24 @@ static int pick_port(struct row_query *q, const void *row, const void *best) {
   return (q->key2 ? p->real_port : p->virt_port) == q->key ? PICK_DONE : PICK_NO;
 }
 
+uint32_t ayana_shstate_flags(const struct ayana_shstate_view *v) {
+  return (v && v->base) ? __atomic_load_n(&((const struct ayana_shstate_header *)v->base)->flags, __ATOMIC_ACQUIRE) : 0u;
+}
+
+static int pick_net_port(struct row_query *q, const void *row, const void *best) {
+  const struct ayana_sh_port *p = (const struct ayana_sh_port *)row;
+  (void)best;
+  if ((p->flags & AYANA_PORT_F_OWN) == 0u || p->ns_net != q->ns || p->proto != q->key2 >> 1) return PICK_NO;
+  return ((q->key2 & 1ULL) ? p->real_port : p->virt_port) == q->key ? PICK_DONE : PICK_NO;
+}
+
+uint16_t ayana_shstate_net_port(const struct ayana_shstate_view *v, uint32_t ns, uint32_t proto, uint16_t port, int from_real) {
+  struct ayana_sh_port row, found;
+  struct row_query q = { AYANA_TBL_PORTS, (uint32_t)sizeof(row), pick_net_port, port, ((uint64_t)proto << 1) | (from_real ? 1ULL : 0ULL), ns };
+  if (!find_row(v, &q, &row, &found)) return 0u;
+  return from_real ? found.virt_port : found.real_port;
+}
+
 static int has_port(const struct ayana_shstate_view *v, uint16_t port, int match_real) {
   struct ayana_sh_port row, found;
   struct row_query q = { AYANA_TBL_PORTS, (uint32_t)sizeof(row), pick_port, port, (uint64_t)match_real, 0u };
