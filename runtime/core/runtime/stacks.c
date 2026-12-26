@@ -40,6 +40,7 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
   __atomic_store_n(&sp->free_head, (uint64_t)AYANA_SLOT_NONE, __ATOMIC_RELEASE);
   __atomic_store_n(&sp->live, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&sp->only, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->renumbered, 0u, __ATOMIC_RELEASE);
   sp->mprotect_cb = mprotect_cb;
   sp->alloc_pool = alloc_pool;
   return 0;
@@ -64,6 +65,9 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
       ayana_sig_thread_init(&slot->sig);
       ayana_keeper_conn_init(&slot->keeper);
       slot->keeper_rfd = -1;
+      slot->begin = AYANA_BEGIN_NOW;
+      slot->thread.tid_virt = 0u;
+      slot->thread.clear_tid = 0ULL;
       slot->thread.lock_depth = 0u;
       slot->thread.is_vfork_child = 0u;
       slot->thread.robust_list_head = 0ULL;
@@ -149,6 +153,36 @@ struct ayana_thread_slot *ayana_stacks_find_by_tid(const struct ayana_stack_pool
   return NULL;
 }
 
+static const struct ayana_thread_slot *find_virt(const struct ayana_stack_pool *sp, uint32_t tid) {
+  uint32_t carved = __atomic_load_n(&sp->carved, __ATOMIC_ACQUIRE);
+  for (uint32_t i = 0u; i < carved; i++) {
+    const struct ayana_thread_slot *s = slot_at_index(sp, i);
+    if (__atomic_load_n(&s->in_use, __ATOMIC_ACQUIRE) == 0u) continue;
+    if (__atomic_load_n(&s->thread.tid_virt, __ATOMIC_ACQUIRE) == tid) return s;
+  }
+  return NULL;
+}
+
+uint32_t ayana_stacks_tid_v2r(const struct ayana_stack_pool *sp, uint32_t tid_virt) {
+  if (!sp || tid_virt == 0u) return 0u;
+  if (__atomic_load_n(&sp->renumbered, __ATOMIC_ACQUIRE) == 0u) return tid_virt;
+  const struct ayana_thread_slot *s = find_virt(sp, tid_virt);
+  return s ? __atomic_load_n(&s->thread.tid_real, __ATOMIC_ACQUIRE) : 0u;
+}
+
+/* Whoever goes by this number has a real one of its own that nobody goes by, or
+ * the next in the row has. Two threads never end up at the same one: no two rows
+ * have a member in common. */
+uint32_t ayana_stacks_new_tid(const struct ayana_stack_pool *sp, uint32_t tid_real) {
+  uint32_t tid = tid_real;
+  for (uint32_t n = 0u; sp && n < sp->capacity; n++) {
+    const struct ayana_thread_slot *s = find_virt(sp, tid);
+    if (!s) break;
+    tid = __atomic_load_n(&s->thread.tid_real, __ATOMIC_ACQUIRE);
+  }
+  return tid;
+}
+
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
                             struct ayana_thread_slot *keep_slot) {
   if (!sp) return;
@@ -168,4 +202,5 @@ void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
   __atomic_store_n(&sp->free_head, (uint64_t)head_idx, __ATOMIC_RELEASE);
   __atomic_store_n(&sp->live, keep_slot ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&sp->only, keep_slot ? keep_slot->index + 1u : 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&sp->renumbered, 0u, __ATOMIC_RELEASE); /* one thread, and it knows its number */
 }

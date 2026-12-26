@@ -13,6 +13,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -66,6 +68,14 @@ struct ofd_rep {
 
 struct range { uint64_t lo, hi; };
 
+struct cthread {
+  uint32_t tid, vtid;
+  uint32_t settled;      /* AYANA_COLD_T_* */
+  int64_t  restarted;    /* the call restart_syscall stands for, or -1 */
+  uint64_t slot_meta, slot_base;
+  struct keeper_cold_regs regs;
+};
+
 struct cproc {
   struct keeper_cold_row row;
   uint64_t start;
@@ -78,7 +88,7 @@ struct cproc {
   uint32_t nudged;
   uint32_t reason;
   uint32_t detail;       /* descriptor number of an FD reason */
-  uint32_t settled;      /* AYANA_COLD_T_*, 0 = not (yet) */
+  uint32_t settled;      /* all its threads stand where they can be saved */
   uint32_t parent;       /* index or AYANA_COLD_NOBODY */
   uint32_t tree;         /* index of the first process of its tree */
   uint32_t sigchld;
@@ -86,9 +96,13 @@ struct cproc {
   uint32_t tree_tty;     /* device of the terminal a tree root stands on */
   struct ayana_header_page hdr;
   struct ayana_cold_src src;
-  struct keeper_cold_regs regs;
-  uint64_t slot_meta;
-  uint64_t slot_base;
+  struct cthread *th;    /* the process's own thread first, then by number */
+  uint32_t th_n, th_cap;
+};
+
+struct sock_in {
+  struct ayana_cold_sock s;
+  uint8_t *data;
 };
 
 struct keeper_cold {
@@ -104,6 +118,8 @@ struct keeper_cold {
   uint32_t ofds_n, ofds_cap, next_ofd;
   uint64_t *pipes;
   uint32_t pipes_n, pipes_cap;
+  struct sock_in *socks;
+  uint32_t socks_n, socks_cap;
   struct timespec frozen_at;
 };
 
@@ -182,6 +198,22 @@ static void put(struct buf *b, uint32_t type, uint32_t sub,
   b->recs++;
 }
 
+static void put_raw(struct buf *b, const struct buf *more) {
+  if (more->err) b->err = more->err;
+  if (b->err || more->len == 0u) return;
+  if (b->len + more->len > AYANA_COLD_MAX_META) { b->err = -E2BIG; return; }
+  if (b->len + more->len > b->cap) {
+    size_t nc = (b->len + more->len) * 2u;
+    uint8_t *np = (uint8_t *)realloc(b->p, nc);
+    if (!np) { b->err = -ENOMEM; return; }
+    b->p = np;
+    b->cap = nc;
+  }
+  memcpy(b->p + b->len, more->p, more->len);
+  b->len += more->len;
+  b->recs += more->recs;
+}
+
 /* ---- /proc --------------------------------------------------------------- */
 
 static int read_stat(struct cproc *p) {
@@ -217,24 +249,50 @@ static int read_stat(struct cproc *p) {
   return seen ? 0 : -EIO;
 }
 
+/* A text of any length, to be freed. */
+static char *slurp_all(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  size_t n = 0u, cap = 0u;
+  char *b = NULL;
+  ssize_t r = 0;
+  do {
+    n += (size_t)r;
+    if (n + 1u >= cap) {
+      cap = cap ? cap * 2u : 4096u;
+      char *nb = (char *)realloc(b, cap);
+      if (!nb) { r = -1; break; }
+      b = nb;
+    }
+    r = read(fd, b + n, cap - 1u - n);
+  } while (r > 0);
+  close(fd);
+  if (r < 0 || !b) { free(b); return NULL; }
+  b[n] = '\0';
+  return b;
+}
+
 struct status_info {
-  uint32_t threads, umask;
-  uint64_t pending;
+  uint32_t umask;
+  uint64_t pending; /* for this thread alone */
+  uint64_t shared;  /* for whichever takes it */
   int ok;
 };
 
-static void read_status(uint32_t pid, struct status_info *si) {
+/* Of a process, or of one of its threads. */
+static void read_status(uint32_t pid, uint32_t tid, struct status_info *si) {
   char path[64], b[8192];
   memset(si, 0, sizeof(*si));
   si->umask = 0xffffffffu;
-  snprintf(path, sizeof(path), "/proc/%u/status", pid);
+  if (tid == 0u) snprintf(path, sizeof(path), "/proc/%u/status", pid);
+  else snprintf(path, sizeof(path), "/proc/%u/task/%u/status", pid, tid);
   if (slurp(path, b, sizeof(b)) <= 0) return;
   char *save = NULL;
   for (char *l = strtok_r(b, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
-    if (strncmp(l, "Threads:", 8) == 0) { si->threads = (uint32_t)strtoul(l + 8, NULL, 10); si->ok = 1; }
+    if (strncmp(l, "Threads:", 8) == 0) si->ok = 1;
     else if (strncmp(l, "Umask:", 6) == 0) si->umask = (uint32_t)strtoul(l + 6, NULL, 8);
     else if (strncmp(l, "SigPnd:", 7) == 0) si->pending |= strtoull(l + 7, NULL, 16);
-    else if (strncmp(l, "ShdPnd:", 7) == 0) si->pending |= strtoull(l + 7, NULL, 16);
+    else if (strncmp(l, "ShdPnd:", 7) == 0) si->shared |= strtoull(l + 7, NULL, 16);
   }
 }
 
@@ -449,77 +507,141 @@ static uint32_t read_runtime(struct cproc *p) {
   return s->enabled ? AYANA_COLD_OK : AYANA_COLD_X_DISABLED;
 }
 
-static uint32_t find_slot(struct cproc *p, struct ayana_thread_slot *sl) {
-  struct ayana_stack_pool sp;
-  if (rd(p->row.rpid, p->src.stack_pool, &sp, sizeof(sp)) != 0) return AYANA_COLD_X_RUNTIME;
-  for (uint32_t i = 0u; i < sp.carved && i < 65536u; i++) {
-    uint64_t base = sp.base + (uint64_t)i * AYANA_SLOT_STRIDE;
-    if (rd(p->row.rpid, base + AYANA_SLOT_META_OFF, sl, sizeof(*sl)) != 0) continue;
-    if (sl->magic == AYANA_SLOT_MAGIC && sl->in_use != 0u && sl->thread.tid_real == p->row.rpid) {
-      p->slot_meta = base + AYANA_SLOT_META_OFF;
-      p->slot_base = base;
-      return AYANA_COLD_OK;
+/* Its threads as they stand now, each with the slot the runtime gave it. */
+static uint32_t find_threads(struct cproc *p) {
+  uint32_t pid = p->row.rpid, listed = 0u, found = 0u;
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%u/task", pid);
+  DIR *d = opendir(path);
+  if (!d) return AYANA_COLD_X_RUNNING;
+  uint32_t r = AYANA_COLD_OK;
+  for (struct dirent *e; r == AYANA_COLD_OK && (e = readdir(d));) {
+    uint32_t tid = (uint32_t)strtoul(e->d_name, NULL, 10);
+    if (tid == 0u) continue;
+    struct cthread *nt = (listed < AYANA_COLD_MAX_THREADS)
+                             ? (struct cthread *)grow(p->th, &p->th_cap, listed + 1u, sizeof(*nt)) : NULL;
+    if (!nt) { r = AYANA_COLD_X_THREADS; break; }
+    p->th = nt;
+    memset(&nt[listed], 0, sizeof(*nt));
+    nt[listed++].tid = tid;
+  }
+  closedir(d);
+  p->th_n = listed;
+  struct ayana_stack_pool *sp = (struct ayana_stack_pool *)malloc(sizeof(*sp));
+  struct ayana_thread_slot *sl = (struct ayana_thread_slot *)malloc(sizeof(*sl));
+  if (r == AYANA_COLD_OK && (!sp || !sl || listed == 0u || rd(pid, p->src.stack_pool, sp, sizeof(*sp)) != 0)) {
+    r = AYANA_COLD_X_RUNTIME;
+  }
+  for (uint32_t i = 0u; r == AYANA_COLD_OK && i < sp->carved && i < 65536u && found < listed; i++) {
+    uint64_t base = sp->base + (uint64_t)i * AYANA_SLOT_STRIDE;
+    if (rd(pid, base + AYANA_SLOT_META_OFF, sl, sizeof(*sl)) != 0) continue;
+    if (sl->magic != AYANA_SLOT_MAGIC || sl->in_use == 0u) continue;
+    for (uint32_t k = 0u; k < listed; k++) {
+      struct cthread *th = &p->th[k];
+      if (th->tid != sl->thread.tid_real || th->slot_meta != 0ULL) continue;
+      th->slot_base = base;
+      th->slot_meta = base + AYANA_SLOT_META_OFF;
+      th->vtid = (th->tid == pid) ? p->row.vpid : sl->thread.tid_virt;
+      found++;
+      break;
     }
   }
-  return AYANA_COLD_X_RUNTIME;
-}
-
-/* Where does this stopped process stand? Final reasons are returned as such,
- * COLD_WAITING means that a short run can bring it to a better point. */
-static uint32_t examine(struct keeper_cold *cs, struct cproc *p, uint32_t *late) {
-  struct status_info si;
-  p->settled = 0u;
-  *late = AYANA_COLD_X_IN_RUNTIME;
-  read_status(p->row.rpid, &si);
-  if (!si.ok) return AYANA_COLD_X_RUNNING;
-  if (si.threads != 1u) return AYANA_COLD_X_THREADS;
-  uint32_t r = read_runtime(p);
-  if (r != AYANA_COLD_OK) return r;
-  struct ayana_thread_slot *sl = (struct ayana_thread_slot *)malloc(sizeof(*sl));
-  if (!sl) return AYANA_COLD_X_RUNTIME;
-  r = find_slot(p, sl);
-  uint32_t vfork = sl->thread.is_vfork_child, deferred = sl->sig.deferred_count;
-  uint32_t in_rt = sl->sig.in_runtime;
+  free(sp);
   free(sl);
   if (r != AYANA_COLD_OK) return r;
+  for (uint32_t i = 1u; i < listed; i++) {
+    struct cthread key = p->th[i];
+    uint32_t k = i;
+    while (k > 0u && p->th[k - 1u].tid != pid && (key.tid == pid || p->th[k - 1u].vtid > key.vtid)) {
+      p->th[k] = p->th[k - 1u];
+      k--;
+    }
+    p->th[k] = key;
+  }
+  /* One that was born or ends just now has no slot: a moment later it is clear. */
+  if (found != listed) return (listed == 1u) ? AYANA_COLD_X_RUNTIME : COLD_WAITING;
+  return (p->th[0].tid == pid) ? AYANA_COLD_OK : AYANA_COLD_X_THREADS; /* the process's own has ended */
+}
+
+/* Where does this stopped thread stand? Final reasons are returned as such,
+ * COLD_WAITING means that a short run can bring it to a better point. */
+static uint32_t examine_thread(struct keeper_cold *cs, struct cproc *p, struct cthread *th,
+                               const struct ayana_patch_table *pt, uint64_t shared_pending, uint32_t *late) {
+  uint32_t pid = p->row.rpid;
+  struct status_info si;
+  read_status(pid, th->tid, &si);
+  if (!si.ok) return AYANA_COLD_X_RUNNING;
+  struct ayana_thread_slot *sl = (struct ayana_thread_slot *)malloc(sizeof(*sl));
+  if (!sl || rd(pid, th->slot_meta, sl, sizeof(*sl)) != 0) { free(sl); return AYANA_COLD_X_RUNTIME; }
+  uint32_t vfork = sl->thread.is_vfork_child, deferred = sl->sig.deferred_count, in_rt = sl->sig.in_runtime;
+  free(sl);
   if (vfork != 0u) return AYANA_COLD_X_VFORK;
-  int rr = cs->ops.regs(cs->ops.ud, p->row.rpid, &p->regs);
+  int rr = cs->ops.regs(cs->ops.ud, pid, th->tid, &th->regs);
   if (rr != 0) return (rr == -EBUSY) ? AYANA_COLD_X_TRACED : AYANA_COLD_X_REGS;
   struct ayana_cold_live lv;
   memset(&lv, 0, sizeof(lv));
-  lv.sp = p->regs.gpr[31];
-  lv.pc = p->regs.gpr[32];
+  lv.sp = th->regs.gpr[31];
+  lv.pc = th->regs.gpr[32];
 #if defined(__x86_64__)
-  lv.x8 = p->regs.gpr[15]; /* orig_rax */
+  lv.x8 = th->regs.gpr[15]; /* orig_rax */
 #else
-  lv.x8 = p->regs.gpr[8];
+  lv.x8 = th->regs.gpr[8];
 #endif
   lv.in_runtime = in_rt;
   lv.gate_svc = p->src.gate_svc;
   lv.wait_svc = p->src.wait_svc;
   lv.win_base = AYANA_WINDOW_BASE_64;
   lv.win_size = AYANA_WINDOW_SIZE_64;
-  if (rd(p->row.rpid, p->slot_meta + AYANA_COLD_CAPTURE_OFF, &lv.cap, sizeof(lv.cap)) != 0) {
+  if (rd(pid, th->slot_meta + AYANA_COLD_CAPTURE_OFF, &lv.cap, sizeof(lv.cap)) != 0) {
     return AYANA_COLD_X_RUNTIME;
   }
-  struct ayana_patch_table *pt = read_patch_table(p);
-  if (!pt) return AYANA_COLD_X_RUNTIME;
   uint32_t st = ayana_cold_classify(&lv, in_stub_block(pt, lv.pc));
-  free(pt);
+  th->restarted = -1;
   if (st == AYANA_COLD_T_USER && lv.x8 == 128ULL) {
-    uint32_t insn = 0u;
+    uint32_t code[9];
     /* A direct call waiting for restart_syscall, which knows only this kernel. */
-    if (rd(p->row.rpid, lv.pc, &insn, sizeof(insn)) != 0 || insn == 0xd4000001u) return COLD_WAITING;
+    if (rd(pid, lv.pc - 32ULL, code, sizeof(code)) != 0) return COLD_WAITING;
+    if (code[8] == 0xd4000001u) {
+      th->restarted = ayana_cold_restarted_nr(code, 8u, th->regs.gpr);
+      if (th->restarted < 0) return COLD_WAITING;
+    }
   }
   /* A child ended while its parent was held: saved, and sent again then. */
-  p->sigchld = (si.pending >> (SIGCHLD - 1)) & 1u;
-  uint64_t pending = si.pending & ~(1ULL << (SIGCHLD - 1));
-  if (pending != 0ULL || deferred != 0u) {
+  if (((si.pending | shared_pending) & ~(1ULL << (SIGCHLD - 1))) != 0ULL || deferred != 0u) {
     *late = AYANA_COLD_X_SIGNAL;
     return COLD_WAITING;
   }
   if (st == 0u) return COLD_WAITING;
-  p->settled = st;
+  th->settled = st;
+  return AYANA_COLD_OK;
+}
+
+static uint32_t examine(struct keeper_cold *cs, struct cproc *p, uint32_t *late) {
+  struct status_info si;
+  p->settled = 0u;
+  *late = AYANA_COLD_X_IN_RUNTIME;
+  read_status(p->row.rpid, 0u, &si);
+  if (!si.ok) return AYANA_COLD_X_RUNNING;
+  uint32_t r = read_runtime(p);
+  if (r != AYANA_COLD_OK) return r;
+  r = find_threads(p);
+  if (r != AYANA_COLD_OK) {
+    if (r == COLD_WAITING) *late = AYANA_COLD_X_THREADS;
+    return r;
+  }
+  struct ayana_patch_table *pt = read_patch_table(p);
+  if (!pt) return AYANA_COLD_X_RUNTIME;
+  int waiting = 0;
+  for (uint32_t i = 0u; i < p->th_n; i++) {
+    r = examine_thread(cs, p, &p->th[i], pt, si.shared, late);
+    if (r == COLD_WAITING) waiting = 1;
+    else if (r != AYANA_COLD_OK) break;
+  }
+  free(pt);
+  if (r != AYANA_COLD_OK && r != COLD_WAITING) return r;
+  if (waiting) return COLD_WAITING;
+  p->sigchld = ((si.shared | si.pending) >> (SIGCHLD - 1)) & 1u;
+  p->settled = 1u;
   return AYANA_COLD_OK;
 }
 
@@ -634,11 +756,18 @@ int keeper_cold_release(struct keeper_cold *cs, int saved) {
   return parked;
 }
 
+static void drop_socks(struct keeper_cold *cs, uint32_t to) {
+  while (cs->socks_n > to) free(cs->socks[--cs->socks_n].data);
+}
+
 void keeper_cold_end(struct keeper_cold *cs) {
   if (!cs) return;
+  for (uint32_t i = 0u; i < cs->n; i++) free(cs->procs[i].th);
   free(cs->procs);
   free(cs->ofds);
   free(cs->pipes);
+  drop_socks(cs, 0u);
+  free(cs->socks);
   free(cs);
 }
 
@@ -768,6 +897,26 @@ static const struct vma_in *vma_of_file(const struct mem_ctx *m, uint64_t dev, u
   return NULL;
 }
 
+static int hash_file(int fd, uint64_t off, uint64_t len, uint64_t *out) {
+  static uint8_t b[AYANA_COLD_HASH_PIECE];
+  uint64_t h = 0ULL;
+  for (int more = 1; more && len > 0ULL;) {
+    size_t got = 0u, room = len < sizeof(b) ? (size_t)len : sizeof(b);
+    while (room > 0u && room <= sizeof(b) - got) {
+      ssize_t n = pread(fd, b + got, room, (off_t)(off + got));
+      if (n < 0) return -errno;
+      if (n == 0) { more = 0; break; }
+      got += (size_t)n;
+      room -= (size_t)n;
+    }
+    h = ayana_cold_hash_more(h, b, (uint64_t)got);
+    off += (uint64_t)got;
+    len -= (uint64_t)got;
+  }
+  *out = h;
+  return 0;
+}
+
 static uint32_t put_vma(struct keeper_cold *cs, struct mem_ctx *m, struct buf *b,
                         const struct vma_in *v, uint32_t kind, uint64_t lo, uint64_t hi,
                         uint64_t off, const struct vma_in *src) {
@@ -792,6 +941,15 @@ static uint32_t put_vma(struct keeper_cold *cs, struct mem_ctx *m, struct buf *b
     r.size = (uint64_t)st.st_size;
     r.ctime_sec = (uint64_t)st.st_ctim.tv_sec;
     r.ctime_nsec = (uint32_t)st.st_ctim.tv_nsec;
+    if (v->shared && (v->prot & 2u)) {
+      /* What is written there is in the file, but not always in its times. */
+      int fd = open(src->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      int bad = fd < 0 || hash_file(fd, off, hi - lo, &r.ctime_sec) != 0;
+      if (fd >= 0) close(fd);
+      if (bad) return AYANA_COLD_X_VMA_SHARED;
+      r.ctime_nsec = 0u;
+      r.flags |= AYANA_COLD_VF_CONTENT;
+    }
   }
   put(b, AYANA_COLD_R_VMA, 0u, &r, sizeof(r), vp, vl);
   m->vmas++;
@@ -916,8 +1074,10 @@ static uint32_t save_piece(struct keeper_cold *cs, struct mem_ctx *m, struct buf
   uint32_t r;
   if (v->ino != 0ULL) {
     uint64_t off = v->off + (lo - v->lo);
-    if (v->path[0] != '/') return AYANA_COLD_X_VMA_DELETED; /* memfd and the like */
-    if (v->shared && (v->prot & 2u)) return AYANA_COLD_X_VMA_SHARED;
+    if (v->path[0] != '/') return AYANA_COLD_X_VMA_DELETED;
+    size_t pl = strlen(v->path);
+    /* Memory shared between processes has no file, only the name of one. */
+    if (v->shared && pl > 10u && strcmp(v->path + pl - 10u, " (deleted)") == 0) return AYANA_COLD_X_VMA_SHARED;
     r = put_vma(cs, m, b, v, AYANA_COLD_VK_FILE, lo, hi, off, v);
     if (r != AYANA_COLD_OK || v->shared || v->used_kb == 0u) return r;
     /* Changed code would have to be told apart from the runtime's patches. */
@@ -1008,19 +1168,45 @@ static uint32_t save_memory(struct keeper_cold *cs, struct mem_ctx *m, struct bu
 
 struct fdinfo { uint64_t pos; uint32_t flags; int locked, ok; };
 
-static void read_fdinfo(uint32_t pid, int fd, struct fdinfo *fi) {
-  char path[64], b[4096];
+/* *text, if asked for, gets everything the kernel says, to be freed. */
+static void read_fdinfo(uint32_t pid, int fd, struct fdinfo *fi, char **text) {
+  char path[64];
   memset(fi, 0, sizeof(*fi));
+  if (text) *text = NULL;
   snprintf(path, sizeof(path), "/proc/%u/fdinfo/%d", pid, fd);
-  if (slurp(path, b, sizeof(b)) <= 0) return;
-  char *save = NULL;
+  char *b = slurp_all(path);
+  if (!b) return;
   int have = 0;
-  for (char *l = strtok_r(b, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+  for (const char *l = b; l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
     if (strncmp(l, "pos:", 4) == 0) { fi->pos = strtoull(l + 4, NULL, 10); have |= 1; }
     else if (strncmp(l, "flags:", 6) == 0) { fi->flags = (uint32_t)strtoul(l + 6, NULL, 8); have |= 2; }
     else if (strncmp(l, "lock:", 5) == 0) fi->locked = 1;
+    else if (have == 3) break;
   }
+  if (!fi->locked && strstr(b, "\nlock:")) fi->locked = 1;
   fi->ok = (have == 3);
+  if (text) *text = b;
+  else free(b);
+}
+
+/* The number after "name" at the start of a line. */
+static int info_num(const char *text, const char *name, int base, uint64_t *out) {
+  size_t n = strlen(name);
+  for (const char *l = text; l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+    if (strncmp(l, name, n) != 0) continue;
+    *out = strtoull(l + n, NULL, base);
+    return 1;
+  }
+  return 0;
+}
+
+static int get_fd(uint32_t pid, int fd) {
+  if (!g_can_getfd) return -1;
+  int pf = (int)syscall(__NR_pidfd_open, (int)pid, 0);
+  if (pf < 0) return -1;
+  int d = (int)syscall(__NR_pidfd_getfd, pf, fd, 0);
+  close(pf);
+  return d;
 }
 
 /* Do two descriptors share one open file? 1, 0, or -1 when it cannot be told.
@@ -1028,17 +1214,13 @@ static void read_fdinfo(uint32_t pid, int fd, struct fdinfo *fi) {
  * looked at through the other cannot be anybody else's doing. */
 static int same_ofd(const struct ofd_rep *a, uint32_t pid, int fd) {
   if (a->rpid == pid && a->fd == fd) return 1;
-  if (!g_can_getfd) return -1;
-  int pf = (int)syscall(__NR_pidfd_open, (int)pid, 0);
-  if (pf < 0) return -1;
-  int d = (int)syscall(__NR_pidfd_getfd, pf, fd, 0);
-  close(pf);
+  int d = get_fd(pid, fd);
   if (d < 0) return -1;
   int res = -1;
   int fl = fcntl(d, F_GETFL);
   if (fl >= 0 && fcntl(d, F_SETFL, fl ^ O_NONBLOCK) == 0) {
     struct fdinfo fi;
-    read_fdinfo(a->rpid, a->fd, &fi);
+    read_fdinfo(a->rpid, a->fd, &fi, NULL);
     if (fi.ok) res = (((fi.flags ^ (uint32_t)fl) & O_NONBLOCK) != 0u) ? 1 : 0;
     if (fcntl(d, F_SETFL, fl) != 0) res = -1;
   }
@@ -1054,8 +1236,11 @@ static uint32_t assign_ofd(struct keeper_cold *cs, struct ayana_cold_fd *f, uint
       continue;
     }
     int s = same_ofd(o, pid, f->fd);
-    /* Files have positions that matter; the others are the same either way. */
-    if (s < 0 && f->kind == AYANA_COLD_FK_FILE) return AYANA_COLD_X_FD_SHARING;
+    /* Files have positions that matter, and counters a count; the others are the same either way. */
+    if (s < 0 && (f->kind == AYANA_COLD_FK_FILE || f->kind == AYANA_COLD_FK_EPOLL ||
+                  f->kind == AYANA_COLD_FK_TIMERFD)) {
+      return AYANA_COLD_X_FD_SHARING;
+    }
     if (s != 0) { f->ofd = o->id; return AYANA_COLD_OK; }
   }
   struct ofd_rep *no = (struct ofd_rep *)grow(cs->ofds, &cs->ofds_cap, cs->ofds_n + 1u, sizeof(*no));
@@ -1110,7 +1295,7 @@ static uint32_t check_pipe(struct keeper_cold *cs, uint32_t pid, const struct ay
       targ[n] = '\0';
       if (strcmp(targ, other_link) != 0) continue;
       struct fdinfo fi;
-      read_fdinfo(cs->procs[i].row.rpid, atoi(de->d_name), &fi);
+      read_fdinfo(cs->procs[i].row.rpid, atoi(de->d_name), &fi, NULL);
       uint32_t acc = fi.flags & O_ACCMODE;
       hit = fi.ok && (acc == O_RDWR || acc == (uint32_t)(want_w ? O_WRONLY : O_RDONLY));
     }
@@ -1150,7 +1335,301 @@ static int *list_fds(uint32_t pid, uint64_t floor_fd, uint32_t *out_n, int *err)
   return v;
 }
 
-static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, struct buf *b) {
+/* What an epoll set watches. The kernel names the descriptor each file had when
+ * it was added; that number must still stand for the same file, because this is
+ * how it is added again. */
+static uint32_t read_watches(uint32_t pid, uint64_t floor_fd, const char *text, void **out, size_t *len) {
+  struct ayana_cold_watch *v = NULL;
+  uint32_t n = 0u, cap = 0u, r = AYANA_COLD_OK;
+  for (const char *l = strstr(text, "tfd:"); l && r == AYANA_COLD_OK; l = strstr(l + 1, "\ntfd:")) {
+    int tfd = -1;
+    unsigned events = 0u;
+    unsigned long long data = 0ULL, ino = 0ULL;
+    char lp[64];
+    struct stat st;
+    if (*l == '\n') l++;
+    if (sscanf(l, "tfd: %d events: %x data: %llx pos:%*d ino:%llx", &tfd, &events, &data, &ino) != 4 ||
+        tfd < 0) {
+      r = AYANA_COLD_X_FD_READ;
+      break;
+    }
+    snprintf(lp, sizeof(lp), "/proc/%u/fd/%d", pid, tfd);
+    if ((uint64_t)tfd >= floor_fd || stat(lp, &st) != 0 || (uint64_t)st.st_ino != ino) {
+      r = AYANA_COLD_X_FD_WATCH;
+      break;
+    }
+    struct ayana_cold_watch *nv = (struct ayana_cold_watch *)grow(v, &cap, n + 1u, sizeof(*nv));
+    if (!nv) { r = AYANA_COLD_X_TOO_BIG; break; }
+    v = nv;
+    v[n].fd = tfd;
+    v[n].events = events;
+    v[n++].data = data;
+  }
+  if (r != AYANA_COLD_OK) { free(v); v = NULL; n = 0u; }
+  *out = v;
+  *len = (size_t)n * sizeof(*v);
+  return r;
+}
+
+static uint64_t pair_ns(const char *text, const char *name) {
+  unsigned long long s = 0ULL, ns = 0ULL;
+  const char *l = strstr(text, name);
+  if (!l || sscanf(l + strlen(name), " (%llu, %llu)", &s, &ns) != 2) return 0ULL;
+  return s * 1000000000ULL + ns;
+}
+
+/* Does it count down by one? Older kernels do not say, but show it: a read gives
+ * 1 however much there is. Everybody stands still, and the count is put back. */
+static int is_semaphore(uint32_t pid, int fd, const char *text, uint64_t count) {
+  uint64_t v = 0ULL;
+  if (info_num(text, "eventfd-semaphore:", 10, &v)) return v != 0ULL;
+  int d = get_fd(pid, fd), res = 0;
+  if (d < 0) return 0; /* hardly anybody asks for one */
+  int fl = fcntl(d, F_GETFL);
+  uint64_t add = 2ULL, got = 0ULL, left = 0ULL;
+  if (fl >= 0 && (fl & O_NONBLOCK) == 0) (void)fcntl(d, F_SETFL, fl | O_NONBLOCK);
+  if (count >= 2ULL || write(d, &add, sizeof(add)) == (ssize_t)sizeof(add)) {
+    uint64_t have = (count >= 2ULL) ? count : count + 2ULL;
+    if (read(d, &got, sizeof(got)) == (ssize_t)sizeof(got)) {
+      res = (got == 1ULL);
+      left = have - got;
+    }
+    while (left < count && write(d, &(uint64_t){ count - left }, 8u) == 8) left = count;
+    while (left > count && read(d, &got, sizeof(got)) == (ssize_t)sizeof(got)) left -= got;
+  }
+  if (fl >= 0 && (fl & O_NONBLOCK) == 0) (void)fcntl(d, F_SETFL, fl);
+  close(d);
+  return res;
+}
+
+/* Descriptors that are no file: what they are is in the text of the kernel. */
+static uint32_t save_special(struct keeper_cold *cs, uint32_t pid, uint64_t floor_fd, const char *targ,
+                             const char *text, struct ayana_cold_fd *f, void **extra, size_t *len) {
+  uint64_t v = 0ULL;
+  if (strcmp(targ, "anon_inode:[eventpoll]") == 0) {
+    f->kind = AYANA_COLD_FK_EPOLL;
+    return read_watches(pid, floor_fd, text, extra, len);
+  }
+  if (strcmp(targ, "anon_inode:[eventfd]") == 0) {
+    f->kind = AYANA_COLD_FK_EVENTFD;
+    if (!info_num(text, "eventfd-count:", 16, &f->pos)) return AYANA_COLD_X_FD_READ;
+    if (info_num(text, "eventfd-id:", 10, &v)) f->ino = v | (1ULL << 32);
+    f->size = (uint64_t)is_semaphore(pid, f->fd, text, f->pos);
+    return AYANA_COLD_OK;
+  }
+  if (strcmp(targ, "anon_inode:[timerfd]") == 0) {
+    struct ayana_cold_timer *t = (struct ayana_cold_timer *)calloc(1, sizeof(*t));
+    if (!t) return AYANA_COLD_X_TOO_BIG;
+    f->kind = AYANA_COLD_FK_TIMERFD;
+    *extra = t;
+    *len = sizeof(*t);
+    if (!info_num(text, "clockid:", 10, &v)) return AYANA_COLD_X_FD_READ;
+    t->clockid = (uint32_t)v;
+    if (info_num(text, "ticks:", 10, &v)) t->expired = (v != 0ULL);
+    t->left_ns = pair_ns(text, "it_value:");
+    t->interval_ns = pair_ns(text, "it_interval:");
+    return AYANA_COLD_OK;
+  }
+  if (strcmp(targ, "anon_inode:[signalfd]") == 0) {
+    f->kind = AYANA_COLD_FK_SIGNALFD;
+    return info_num(text, "sigmask:", 16, &f->pos) ? AYANA_COLD_OK : AYANA_COLD_X_FD_READ;
+  }
+  if (strcmp(targ, "anon_inode:[pidfd]") == 0 || strncmp(targ, "pidfd:[", 7) == 0) {
+    f->kind = AYANA_COLD_FK_PIDFD;
+    if (!info_num(text, "Pid:", 10, &v)) return AYANA_COLD_X_FD_READ;
+    for (uint32_t i = 0u; i < cs->n; i++) {
+      if ((uint64_t)cs->procs[i].row.rpid == v) f->pos = cs->procs[i].row.vpid;
+    }
+    /* Not one of the container's, and not gone either. */
+    if (f->pos == 0ULL && (int32_t)v > 0) return AYANA_COLD_X_FD_FOREIGN;
+    return AYANA_COLD_OK;
+  }
+  return AYANA_COLD_X_FD_ANON;
+}
+
+/* What a socket got from the other end of its pair and nobody has read yet. 0, or
+ * -1 when it is more than bytes: descriptors on their way. */
+static int unread_data(int d, struct ayana_cold_sock *k, uint8_t **out) {
+  size_t cap = 65536u, n = 0u, head = (k->type == SOCK_STREAM) ? 0u : 4u;
+  uint8_t *b = NULL;
+  int old_off = -1, off = 0, left = 0, rc = 0;
+  socklen_t ol = sizeof(old_off);
+  if (head == 0u && (ioctl(d, FIONREAD, &left) != 0 || left < 0)) return -1;
+  if (head == 0u && left == 0) return 0;
+  if (head == 0u) cap = (size_t)left;
+  if (head != 0u && (getsockopt(d, SOL_SOCKET, SO_PEEK_OFF, &old_off, &ol) != 0 ||
+                     setsockopt(d, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof(off)) != 0)) {
+    return -1;
+  }
+  for (;;) {
+    char ctl[512];
+    if (cap > AYANA_COLD_MAX_PIPE || !(b = (uint8_t *)realloc(b, cap))) { rc = -1; break; }
+    struct iovec io = { b + n + head, cap - n - head };
+    struct msghdr mh = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl) };
+    ssize_t r = recvmsg(d, &mh, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC | MSG_CMSG_CLOEXEC);
+    if (r < 0) { if (errno != EAGAIN) rc = -1; break; }
+    if (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) rc = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      for (size_t i = 0u; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
+        int fd;
+        memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+        close(fd);
+      }
+      rc = -1;
+    }
+    if (head == 0u) { if (r != (ssize_t)left) rc = -1; n = (size_t)r; break; }
+    if (rc != 0 || (r == 0 && k->shut != 0u)) break; /* the end, not an empty message */
+    memcpy(b + n, &(uint32_t){ (uint32_t)r }, 4u);
+    n += 4u + (size_t)r;
+    if (cap - n < 262144u + head) cap += 524288u;
+  }
+  if (head != 0u) (void)setsockopt(d, SOL_SOCKET, SO_PEEK_OFF, &old_off, sizeof(old_off));
+  if (rc != 0) { free(b); return rc; }
+  k->data_len = (uint32_t)n;
+  *out = b;
+  return 0;
+}
+
+static uint32_t sock_name(struct keeper_cold *cs, int d, int peer, uint32_t proto, uint8_t *out) {
+  uint8_t sa[AYANA_COLD_SOCK_NAME + 8u];
+  socklen_t l = sizeof(sa);
+  memset(sa, 0, sizeof(sa));
+  if ((peer ? getpeername(d, (struct sockaddr *)(void *)sa, &l) : getsockname(d, (struct sockaddr *)(void *)sa, &l)) != 0 ||
+      l <= 2u || l > AYANA_COLD_SOCK_NAME) {
+    return 0u;
+  }
+  uint16_t fam;
+  memcpy(&fam, sa, 2u);
+  uint32_t n = (uint32_t)l;
+  if (fam == AF_UNIX && sa[2] != 0u) {
+    char vp[AYANA_COLD_MAX_PATH];
+    size_t vl = to_virtual(cs, (const char *)sa + 2, vp, sizeof(vp));
+    if (vl == 0u || vl + 3u > AYANA_COLD_SOCK_NAME) return ~0u;
+    memset(sa + 2, 0, sizeof(sa) - 2u);
+    memcpy(sa + 2, vp, vl);
+    n = (uint32_t)vl + 3u;
+  } else if (cs->ops.name) {
+    n = cs->ops.name(cs->ops.ud, proto, sa, n, AYANA_COLD_SOCK_NAME);
+  }
+  memcpy(out, sa, AYANA_COLD_SOCK_NAME);
+  return n;
+}
+
+static uint32_t look_at_sock(struct keeper_cold *cs, int d, struct ayana_cold_sock *k, uint8_t **data) {
+  static const int opts[][2] = AYANA_COLD_SOCK_OPTS;
+  int v[3] = { 0, 0, 0 };
+  static const int names[3] = { SO_DOMAIN, SO_TYPE, SO_PROTOCOL };
+  for (int i = 0; i < 3; i++) {
+    socklen_t l = sizeof(int);
+    if (getsockopt(d, SOL_SOCKET, names[i], &v[i], &l) != 0) return AYANA_COLD_X_FD_SOCKET;
+  }
+  k->family = (uint32_t)v[0]; k->type = (uint32_t)v[1]; k->proto = (uint32_t)v[2];
+  if (v[0] != AF_UNIX && v[0] != AF_INET && v[0] != AF_INET6 && v[0] != AF_NETLINK) return AYANA_COLD_X_FD_SOCKET;
+  for (uint32_t i = 0u; i < sizeof(opts) / sizeof(opts[0]); i++) {
+    int o = 0;
+    socklen_t l = sizeof(o);
+    int inet = opts[i][0] != SOL_SOCKET;
+    if (inet && v[0] != AF_INET && v[0] != AF_INET6) continue;
+    if (getsockopt(d, opts[i][0], opts[i][1], &o, &l) == 0 && o != 0) k->opts |= 1u << i;
+  }
+  socklen_t l = sizeof(int);
+  (void)getsockopt(d, SOL_SOCKET, SO_SNDBUF, &k->sndbuf, &l);
+  l = sizeof(int);
+  (void)getsockopt(d, SOL_SOCKET, SO_RCVBUF, &k->rcvbuf, &l);
+  l = sizeof(k->rcvtimeo);
+  (void)getsockopt(d, SOL_SOCKET, SO_RCVTIMEO, k->rcvtimeo, &l);
+  l = sizeof(k->sndtimeo);
+  (void)getsockopt(d, SOL_SOCKET, SO_SNDTIMEO, k->sndtimeo, &l);
+  k->local_len = sock_name(cs, d, 0, k->proto, k->local);
+  k->peer_len = sock_name(cs, d, 1, k->proto, k->peer);
+  int listens = 0;
+  l = sizeof(listens);
+  (void)getsockopt(d, SOL_SOCKET, SO_ACCEPTCONN, &listens, &l);
+  if (listens) {
+    k->role = AYANA_COLD_SR_LISTEN;
+    k->peer_len = 0u;
+    k->backlog = 128u;
+    uint32_t ti[26];
+    l = sizeof(ti);
+    /* Of a listening socket this field is the length of its queue. */
+    if (v[0] != AF_UNIX && getsockopt(d, 6 /* TCP */, 11 /* TCP_INFO */, ti, &l) == 0 && l >= 32u) k->backlog = ti[7];
+    return (k->local_len == 0u || k->local_len == ~0u) ? AYANA_COLD_X_FD_SOCKET : AYANA_COLD_OK;
+  }
+  struct pollfd pf = { d, POLLIN | POLLRDHUP, 0 };
+  (void)poll(&pf, 1, 0);
+  k->shut = (pf.revents & POLLHUP) ? 2u : (pf.revents & POLLRDHUP) ? 1u : 0u;
+  if (v[0] == AF_UNIX) {
+    uint64_t label = 0ULL;
+    l = sizeof(label);
+    if (getsockopt(d, SOL_SOCKET, AYANA_COLD_LABEL_OPT, &label, &l) == 0 && l == sizeof(label) &&
+        (label >> 48) == AYANA_COLD_LABEL_MAGIC) {
+      k->role = AYANA_COLD_SR_PAIR;
+      k->label = label;
+      k->local_len = k->peer_len = 0u;
+      return (unread_data(d, k, data) == 0) ? AYANA_COLD_OK : AYANA_COLD_X_FD_SOCKET;
+    }
+    struct ucred uc;
+    l = sizeof(uc);
+    /* Connected ones have a peer even if that has no name. */
+    int joined = k->peer_len != 0u || (v[1] != SOCK_DGRAM && getsockopt(d, SOL_SOCKET, SO_PEERCRED, &uc, &l) == 0 && uc.pid > 0);
+    k->role = (v[1] != SOCK_DGRAM && joined) ? AYANA_COLD_SR_LOST : AYANA_COLD_SR_FREE;
+  } else if (v[1] == SOCK_STREAM) {
+    uint8_t ti[104];
+    l = sizeof(ti);
+    if (getsockopt(d, 6, 11, ti, &l) != 0) return AYANA_COLD_X_FD_SOCKET;
+    k->role = (ti[0] == 7u /* CLOSE */) ? AYANA_COLD_SR_FREE : AYANA_COLD_SR_LOST;
+  } else {
+    k->role = AYANA_COLD_SR_FREE;
+  }
+  if (k->role == AYANA_COLD_SR_LOST) k->local_len = k->peer_len = 0u;
+  return (k->local_len == ~0u || k->peer_len == ~0u) ? AYANA_COLD_X_FD_SOCKET : AYANA_COLD_OK;
+}
+
+static uint32_t save_sock(struct keeper_cold *cs, uint32_t pid, int fd, uint64_t ino) {
+  for (uint32_t i = 0u; i < cs->socks_n; i++) if (cs->socks[i].s.ino == ino) return AYANA_COLD_OK;
+  struct sock_in *ns = (struct sock_in *)grow(cs->socks, &cs->socks_cap, cs->socks_n + 1u, sizeof(*ns));
+  if (!ns) return AYANA_COLD_X_TOO_BIG;
+  cs->socks = ns;
+  ns += cs->socks_n;
+  memset(ns, 0, sizeof(*ns));
+  ns->s.ino = ino;
+  int d = get_fd(pid, fd);
+  if (d < 0) return AYANA_COLD_X_FD_SOCKET;
+  uint32_t r = look_at_sock(cs, d, &ns->s, &ns->data);
+  close(d);
+  if (r == AYANA_COLD_OK) cs->socks_n++;
+  return r;
+}
+
+/* "lock:  1: POSIX  ADVISORY  READ 1234 08:02:77 100 109" (or EOF at the end). */
+static uint32_t save_locks(uint32_t pid, int fd, const char *text, struct buf *b) {
+  for (const char *l = strstr(text, "\nlock:"); l; l = strstr(l + 1, "\nlock:")) {
+    struct ayana_cold_lock k;
+    char kind[16], how[16], what[16], to[32];
+    int owner = 0;
+    unsigned long long from = 0ULL;
+    memset(&k, 0, sizeof(k));
+    if (sscanf(l, "\nlock: %*d: %15s %15s %15s %d %*s %llu %31s", kind, how, what, &owner, &from, to) != 6 ||
+        strcmp(how, "ADVISORY") != 0) {
+      return AYANA_COLD_X_FD_LOCK;
+    }
+    if (strcmp(kind, "POSIX") == 0) k.kind = AYANA_COLD_LK_POSIX;
+    else if (strcmp(kind, "OFDLCK") == 0) k.kind = AYANA_COLD_LK_OFD;
+    else if (strcmp(kind, "FLOCK") == 0) k.kind = AYANA_COLD_LK_FLOCK;
+    else return AYANA_COLD_X_FD_LOCK;
+    if (k.kind == AYANA_COLD_LK_POSIX && (uint32_t)owner != pid) continue; /* of the one it was forked from */
+    k.fd = fd;
+    k.write = (strcmp(what, "WRITE") == 0) ? 1u : 0u;
+    k.start = from;
+    k.len = (strcmp(to, "EOF") == 0) ? 0ULL : strtoull(to, NULL, 10) - from + 1ULL;
+    put(b, AYANA_COLD_R_LOCK, 0u, &k, sizeof(k), NULL, 0u);
+  }
+  return AYANA_COLD_OK;
+}
+
+static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, uint64_t floor_fd, struct buf *b,
+                            struct buf *locks) {
   char lp[64], targ[AYANA_COLD_MAX_PATH], vp[AYANA_COLD_MAX_PATH];
   struct stat st, st2;
   struct fdinfo fi;
@@ -1159,11 +1638,16 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, str
   memset(&f, 0, sizeof(f));
   snprintf(lp, sizeof(lp), "/proc/%u/fd/%d", p->row.rpid, fd);
   ssize_t n = readlink(lp, targ, sizeof(targ) - 1u);
-  read_fdinfo(p->row.rpid, fd, &fi);
+  read_fdinfo(p->row.rpid, fd, &fi, NULL);
   if (n <= 0 || stat(lp, &st) != 0 || !fi.ok) return AYANA_COLD_X_FD_READ;
   targ[n] = '\0';
-  if (fi.locked) return AYANA_COLD_X_FD_LOCK;
-  if (S_ISSOCK(st.st_mode)) return AYANA_COLD_X_FD_SOCKET;
+  if (fi.locked) {
+    char *text = NULL;
+    read_fdinfo(p->row.rpid, fd, &fi, &text);
+    uint32_t lr = text ? save_locks(p->row.rpid, fd, text, locks) : AYANA_COLD_X_FD_READ;
+    free(text);
+    if (lr != AYANA_COLD_OK) return lr;
+  }
   if (fi.flags & O_ASYNC) return AYANA_COLD_X_FD_ANON;
   f.fd = fd;
   f.cloexec = (fi.flags & O_CLOEXEC) ? 1u : 0u;
@@ -1171,7 +1655,8 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, str
   f.dev = (uint64_t)st.st_dev;
   f.ino = (uint64_t)st.st_ino;
   f.mode = st.st_mode;
-  if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+  int special = strncmp(targ, "anon_inode:", 11) == 0 || strncmp(targ, "pidfd:[", 7) == 0;
+  if (!special && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
     f.kind = AYANA_COLD_FK_FILE;
     f.pos = fi.pos;
     f.size = (uint64_t)st.st_size;
@@ -1195,6 +1680,10 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, str
     } else {
       return (st.st_rdev == makedev(5, 2)) ? AYANA_COLD_X_FD_TTY : AYANA_COLD_X_FD_DEVICE;
     }
+  } else if (S_ISSOCK(st.st_mode)) {
+    f.kind = AYANA_COLD_FK_SOCKET;
+    uint32_t r = save_sock(cs, p->row.rpid, fd, f.ino);
+    if (r != AYANA_COLD_OK) return r;
   } else if (S_ISFIFO(st.st_mode)) {
     if (strncmp(targ, "pipe:[", 6) != 0) return AYANA_COLD_X_FD_DEVICE;
     if (fi.flags & O_DIRECT) return AYANA_COLD_X_FD_PIPE;
@@ -1214,7 +1703,16 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, str
       np[cs->pipes_n++] = f.ino;
     }
   } else {
-    return AYANA_COLD_X_FD_ANON;
+    char *text = NULL;
+    void *extra = NULL;
+    read_fdinfo(p->row.rpid, fd, &fi, &text);
+    uint32_t r = text ? save_special(cs, p->row.rpid, floor_fd, targ, text, &f, &extra, &vl) : AYANA_COLD_X_FD_READ;
+    if (r == AYANA_COLD_OK) r = assign_ofd(cs, &f, p->row.rpid);
+    f.path_len = (uint32_t)vl;
+    if (r == AYANA_COLD_OK) put(b, AYANA_COLD_R_FD, 0u, &f, sizeof(f), extra, vl);
+    free(text);
+    free(extra);
+    return r;
   }
   uint32_t r = assign_ofd(cs, &f, p->row.rpid);
   if (r != AYANA_COLD_OK) return r;
@@ -1225,18 +1723,32 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, str
 
 /* ---- One process ---------------------------------------------------------- */
 
-static uint32_t save_thread(struct cproc *p, const struct ayana_patch_table *pt,
+/* The name and the nice value a thread has for itself. */
+static void read_thread_stat(uint32_t pid, uint32_t tid, char comm[16], int32_t *nice) {
+  char path[64], b[1024];
+  snprintf(path, sizeof(path), "/proc/%u/task/%u/stat", pid, tid);
+  if (slurp(path, b, sizeof(b)) <= 0) return;
+  char *l = strchr(b, '('), *r = strrchr(b, ')');
+  if (!l || !r || r < l) return;
+  size_t n = (size_t)(r - l - 1);
+  memcpy(comm, l + 1, n < 15u ? n : 15u);
+  char *q = r + 1;
+  for (int i = 0; q && i < 16; i++) q = strchr(q + 1, ' '); /* field 19 */
+  if (q) *nice = (int32_t)strtol(q, NULL, 10);
+}
+
+static uint32_t save_thread(struct cproc *p, const struct cthread *t, const struct ayana_patch_table *pt,
                             const struct ayana_thread_slot *sl, struct buf *b) {
   struct ayana_cold_thread th;
   struct ayana_cold_capture cap;
   uint64_t g[AYANA_COLD_GPR_COUNT];
   memset(&th, 0, sizeof(th));
-  memcpy(g, p->regs.gpr, sizeof(g));
+  memcpy(g, t->regs.gpr, sizeof(g));
   th.nr = -1;
   uint32_t pid = p->row.rpid;
-  if (rd(pid, p->slot_meta + AYANA_COLD_CAPTURE_OFF, &cap, sizeof(cap)) != 0) return AYANA_COLD_X_RUNTIME;
-  if (p->settled != AYANA_COLD_T_USER) {
-    uint64_t lo = p->slot_base + AYANA_SLOT_ALT_OFF, hi = lo + AYANA_SLOT_ALT_SIZE;
+  if (rd(pid, t->slot_meta + AYANA_COLD_CAPTURE_OFF, &cap, sizeof(cap)) != 0) return AYANA_COLD_X_RUNTIME;
+  if (t->settled != AYANA_COLD_T_USER) {
+    uint64_t lo = t->slot_base + AYANA_SLOT_ALT_OFF, hi = lo + AYANA_SLOT_ALT_SIZE;
     th.nr = (int32_t)cap.nr;
     if (cap.from == AYANA_COLD_FROM_TRAP) {
       /* The kernel's frame lies on the runtime stack and nowhere else. */
@@ -1254,19 +1766,21 @@ static uint32_t save_thread(struct cproc *p, const struct ayana_patch_table *pt,
       }
       ayana_cold_regs_from_stub(fr, sf[0], sf[1], sf[2], cap.frame, site, g);
     }
-    ayana_cold_regs_finish(g, p->settled, cap.ret);
+    ayana_cold_regs_finish(g, t->settled, cap.ret);
+  } else if (t->restarted >= 0) {
+    g[8] = (uint64_t)t->restarted;
   }
   g[33] &= 0xf0000c00ULL; /* flags and BTYPE; everything else is the kernel's */
 #if defined(__aarch64__)
   g[33] &= ~0xc00ULL;
 #endif
-  th.state = p->settled;
-  th.tid_virt = p->row.vpid;
-  th.tid_real = pid;
+  th.state = t->settled;
+  th.tid_virt = t->vtid;
+  th.tid_real = t->tid;
   th.sig_mask = sl->sig.virt_mask;
   if (sl->sig.has_saved_mask) {
     /* Inside rt_sigsuspend: calling it again needs the mask from before. */
-    if (p->settled != AYANA_COLD_T_RESTART) return AYANA_COLD_X_IN_RUNTIME;
+    if (t->settled != AYANA_COLD_T_RESTART) return AYANA_COLD_X_IN_RUNTIME;
     th.sig_mask = sl->sig.saved_virt_mask;
   }
   th.alt_sp = sl->sig.virt_altstack.ss_sp;
@@ -1274,10 +1788,12 @@ static uint32_t save_thread(struct cproc *p, const struct ayana_patch_table *pt,
   th.alt_flags = (uint32_t)sl->sig.virt_altstack.ss_flags;
   th.robust_head = sl->thread.robust_list_head;
   th.robust_len = sl->thread.robust_list_len;
+  th.clear_tid = sl->thread.clear_tid;
+  read_thread_stat(pid, t->tid, th.comm, &th.nice);
   put(b, AYANA_COLD_R_THREAD, 0u, &th, sizeof(th), NULL, 0u);
   put(b, AYANA_COLD_R_REGSET, AYANA_COLD_NT_PRSTATUS, g, sizeof(g), NULL, 0u);
-  put(b, AYANA_COLD_R_REGSET, AYANA_COLD_NT_PRFPREG, p->regs.fp, sizeof(p->regs.fp), NULL, 0u);
-  put(b, AYANA_COLD_R_REGSET, AYANA_COLD_NT_ARM_TLS, &p->regs.tls, 8u, NULL, 0u);
+  put(b, AYANA_COLD_R_REGSET, AYANA_COLD_NT_PRFPREG, t->regs.fp, sizeof(t->regs.fp), NULL, 0u);
+  put(b, AYANA_COLD_R_REGSET, AYANA_COLD_NT_ARM_TLS, &t->regs.tls, 8u, NULL, 0u);
   return AYANA_COLD_OK;
 }
 
@@ -1291,7 +1807,7 @@ struct engine_copy {
   struct ayana_pid_state pid;
   struct ayana_mount_table mt;
   struct ayana_fd_policy fdp;
-  struct ayana_thread_slot slot;
+  struct ayana_thread_slot slot; /* of each thread in turn */
 };
 
 static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana_cold_proc *r,
@@ -1305,7 +1821,6 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
       rd(pid, s->brk, &e->brk, sizeof(e->brk)) || rd(pid, s->uts, &e->uts, sizeof(e->uts)) ||
       rd(pid, s->time_ns, &e->tm, sizeof(e->tm)) || rd(pid, s->pid_ns, &e->pid, sizeof(e->pid)) ||
       rd(pid, s->mount, &e->mt, sizeof(e->mt)) || rd(pid, s->fd_policy, &e->fdp, sizeof(e->fdp)) ||
-      rd(pid, p->slot_meta, &e->slot, sizeof(e->slot)) ||
       rd(pid, s->vexec_path, exe, sizeof(exe)) || rd(pid, s->nnp_addr, &r->no_new_privs, 4u) ||
       rd(pid, s->dumpable_addr, &r->dumpable, 4u) || rd(pid, s->generation_addr, &r->generation, 4u) ||
       rd(pid, s->keyrings_addr, &keyr, 8u) || rd(pid, s->fanotify_addr, &fan, 8u)) {
@@ -1319,9 +1834,12 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
     r->arg_end = pub.arg_end;
     if (pub.seccomp_mode != 0u || pub.seccomp_filters != 0u) return AYANA_COLD_X_SECCOMP;
   }
-  if (!s->keys_off || p->regs.keys_on) return AYANA_COLD_X_PAC;
-  if (p->regs.sve_active) return AYANA_COLD_X_SVE;
-  if (p->hdr.cold_block != 0ULL || fan != 0ULL || keyr != 0ULL) return AYANA_COLD_X_FEATURE;
+  for (uint32_t i = 0u; i < p->th_n; i++) {
+    if (!s->keys_off || p->th[i].regs.keys_on) return AYANA_COLD_X_PAC;
+    if (p->th[i].regs.sve_active) return AYANA_COLD_X_SVE;
+  }
+  r->notes = p->hdr.cold_block & AYANA_COLD_NOTES;
+  if ((p->hdr.cold_block & ~AYANA_COLD_NOTES) != 0ULL || fan != 0ULL || keyr != 0ULL) return AYANA_COLD_X_FEATURE;
   if (e->mt.has_runtime_mounts) return AYANA_COLD_X_MOUNTS;
 
   struct ayana_cold_cred cr;
@@ -1364,11 +1882,17 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
   put(b, AYANA_COLD_R_STR, AYANA_COLD_S_CWD, vp, vl, NULL, 0u);
 
   struct status_info si;
-  read_status(pid, &si);
+  read_status(pid, 0u, &si);
   if (!si.ok || si.umask > 0777u) return AYANA_COLD_X_FS;
   r->umask = si.umask;
   if (read_limits(pid, r) != 0) return AYANA_COLD_X_FS;
-  return save_thread(p, pt, &e->slot, b);
+  r->thread_count = p->th_n;
+  for (uint32_t i = 0u; i < p->th_n; i++) {
+    if (rd(pid, p->th[i].slot_meta, &e->slot, sizeof(e->slot)) != 0) return AYANA_COLD_X_RUNTIME;
+    uint32_t rc = save_thread(p, &p->th[i], pt, &e->slot, b);
+    if (rc != AYANA_COLD_OK) return rc;
+  }
+  return AYANA_COLD_OK;
 }
 
 static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_cold_proc *r,
@@ -1391,6 +1915,8 @@ static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_
   if (rc == AYANA_COLD_OK) {
     uint32_t n = 0u;
     int err = 0;
+    struct buf locks;
+    memset(&locks, 0, sizeof(locks));
     /* Everything from the floor on is left out, so the floor must make sense. */
     uint64_t floor_fd = e->fdp.reserved_floor;
     if (floor_fd == 0ULL || e->fdp.virt_max > floor_fd) { rc = AYANA_COLD_X_RUNTIME; floor_fd = 0ULL; }
@@ -1398,12 +1924,13 @@ static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_
     if (err) rc = AYANA_COLD_X_FD_READ;
     for (uint32_t i = 0u; i < n && rc == AYANA_COLD_OK; i++) {
       p->detail = (uint32_t)fds[i];
-      rc = save_one_fd(cs, p, fds[i], b);
+      rc = save_one_fd(cs, p, fds[i], floor_fd, b, &locks);
     }
     free(fds);
+    if (rc == AYANA_COLD_OK) put_raw(b, &locks);
+    free(locks.p);
     r->fd_count = n;
     r->vma_count = m.vmas;
-    r->thread_count = 1u;
     r->page_count = m.pages;
   }
   if (rc == AYANA_COLD_OK) {
@@ -1435,7 +1962,7 @@ static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, in
   if (p->was_stopped) r.flags |= AYANA_COLD_PF_STOPPED;
   if (p->sigchld) r.flags |= AYANA_COLD_PF_SIGCHLD;
   if (p->tty_nr != 0u && p->tty_nr == cs->procs[p->tree].tree_tty) r.flags |= AYANA_COLD_PF_CTTY;
-  uint32_t ofd_mark = cs->ofds_n, pipe_mark = cs->pipes_n;
+  uint32_t ofd_mark = cs->ofds_n, pipe_mark = cs->pipes_n, sock_mark = cs->socks_n;
   size_t at = b->len;
   uint64_t recs = b->recs;
   put(b, AYANA_COLD_R_PROC, 0u, &r, sizeof(r), NULL, 0u);
@@ -1447,6 +1974,7 @@ static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, in
       b->recs = recs;
       cs->ofds_n = ofd_mark;
       cs->pipes_n = pipe_mark;
+      drop_socks(cs, sock_mark);
       put(b, AYANA_COLD_R_PROC, 0u, &r, sizeof(r), NULL, 0u);
     }
   }
@@ -1621,6 +2149,16 @@ int keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *
   if (rc == 0 && written != cs->n) rc = -EIO;
   uint64_t off = (uint64_t)lseek(fd, 0, SEEK_CUR);
   for (uint32_t i = 0u; i < cs->pipes_n && rc == 0; i++) rc = put_pipe(cs, cs->pipes[i], &b, fd, &off);
+  for (uint32_t i = 0u; i < cs->socks_n && rc == 0; i++) {
+    struct sock_in *k = &cs->socks[i];
+    k->s.file_off = off;
+    if (k->s.data_len != 0u) {
+      k->s.hash64 = ayana_cold_hash(k->data, k->s.data_len);
+      rc = write_all(fd, k->data, k->s.data_len);
+      off += k->s.data_len;
+    }
+    put(&b, AYANA_COLD_R_SOCK, 0u, &k->s, sizeof(k->s), NULL, 0u);
+  }
   for (uint32_t i = 0u; i < cs->n && rc == 0; i++) {
     if (cs->procs[i].tree == i && cs->procs[i].tree_tty != 0u) put_tty(&cs->procs[i], &b);
   }
@@ -1745,9 +2283,15 @@ int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, u
         }
         (*pages)++;
       }
-    } else if (r.type == AYANA_COLD_R_PIPE) {
+    } else if (r.type == AYANA_COLD_R_PIPE || r.type == AYANA_COLD_R_SOCK) {
       struct ayana_cold_pipe pp;
       memcpy(&pp, p, sizeof(pp));
+      if (r.type == AYANA_COLD_R_SOCK) {
+        const struct ayana_cold_sock *k = (const struct ayana_cold_sock *)(const void *)p;
+        pp.file_off = k->file_off;
+        pp.data_len = k->data_len;
+        pp.hash64 = k->hash64;
+      }
       uint8_t *d = (uint8_t *)malloc((size_t)pp.data_len + 1u);
       if (!d) rc = -ENOMEM;
       else if (pread(fd, d, pp.data_len, (off_t)pp.file_off) != (ssize_t)pp.data_len ||
@@ -1770,7 +2314,7 @@ int keeper_cold_format_plan(const uint8_t *meta, uint64_t meta_len, char *out, s
     const struct ayana_cold_proc *c = (const struct ayana_cold_proc *)(const void *)p;
     const char *v = (c->flags & AYANA_COLD_PF_ZOMBIE) ? "exited" : c->reason ? "restart" : "resume";
     char fdno[24] = "";
-    if (c->reason >= AYANA_COLD_X_FD_SOCKET && c->reason <= AYANA_COLD_X_FD_TTY) {
+    if ((c->reason >= AYANA_COLD_X_FD_SOCKET && c->reason <= AYANA_COLD_X_FD_TTY) || c->reason == AYANA_COLD_X_FD_WATCH) {
       snprintf(fdno, sizeof(fdno), " (fd %u)", c->reason_detail);
     }
     char name[256];

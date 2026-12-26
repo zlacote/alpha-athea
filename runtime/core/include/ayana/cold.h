@@ -57,6 +57,8 @@ enum ayana_cold_rec_type {
   AYANA_COLD_R_PIPE      = 11,
   AYANA_COLD_R_TTY       = 12,
   AYANA_COLD_R_END       = 13,
+  AYANA_COLD_R_LOCK      = 14, /* after the descriptors of its process */
+  AYANA_COLD_R_SOCK      = 15, /* with the pipes, one for each socket */
 };
 
 struct ayana_cold_rec {
@@ -72,7 +74,7 @@ enum ayana_cold_reason {
   AYANA_COLD_X_CALLER      = 2,  /* the process that asked for the snapshot */
   AYANA_COLD_X_RUNNING     = 3,  /* could not be stopped */
   AYANA_COLD_X_RUNTIME     = 4,  /* no or foreign runtime state */
-  AYANA_COLD_X_THREADS     = 5,  /* more than one thread */
+  AYANA_COLD_X_THREADS     = 5,  /* too many threads, or they come and go */
   AYANA_COLD_X_IN_RUNTIME  = 6,  /* thread caught in the middle of a call */
   AYANA_COLD_X_REGS        = 7,  /* registers could not be read */
   AYANA_COLD_X_PAC         = 8,  /* pointer-authentication keys are on */
@@ -90,7 +92,7 @@ enum ayana_cold_reason {
   AYANA_COLD_X_MAPS        = 20, /* mappings or page map unreadable */
   AYANA_COLD_X_PAGES       = 21, /* a page could not be read */
   AYANA_COLD_X_FD_SOCKET   = 22,
-  AYANA_COLD_X_FD_ANON     = 23, /* epoll, eventfd, timerfd, pidfd, ... */
+  AYANA_COLD_X_FD_ANON     = 23, /* inotify, io_uring, ... */
   AYANA_COLD_X_FD_DELETED  = 24,
   AYANA_COLD_X_FD_FOREIGN  = 25,
   AYANA_COLD_X_FD_PIPE     = 26, /* the other end is outside the container */
@@ -103,6 +105,7 @@ enum ayana_cold_reason {
   AYANA_COLD_X_SESSION     = 33, /* session or group cannot be rebuilt */
   AYANA_COLD_X_TOO_BIG     = 34,
   AYANA_COLD_X_FS          = 35, /* fsuid/fsgid/umask/limits unreadable */
+  AYANA_COLD_X_FD_WATCH    = 36, /* an epoll set watches what it no longer has */
   /* Found only when restoring. */
   AYANA_COLD_X_DISK        = 40, /* it changed the disk after the snapshot */
   AYANA_COLD_X_FILE        = 41, /* a file it holds is not the saved one */
@@ -190,6 +193,7 @@ struct ayana_cold_proc {
   int64_t  time_real_off_ns;
   uint64_t rlim_cur[AYANA_COLD_NLIMITS];
   uint64_t rlim_max[AYANA_COLD_NLIMITS];
+  uint64_t notes;     /* AYANA_COLD_NOTE_*: asked of the kernel, asked again */
   uint64_t arg_start; /* where its arguments are in its memory */
   uint64_t arg_end;
   char     comm[16];
@@ -235,10 +239,17 @@ struct ayana_cold_thread {
   uint64_t alt_sp;
   uint64_t alt_size;
   uint32_t alt_flags;
-  uint32_t pad0;
+  int32_t  nice;
   uint64_t robust_head;
   uint64_t robust_len;
+  uint64_t clear_tid;     /* where the kernel writes 0 when it ends, or 0 */
+  char     comm[16];
 };
+
+/* A process has one THREAD record after another, each followed by its three
+ * REGSET records: first the thread that is the process, then the others by
+ * ascending number. */
+#define AYANA_COLD_MAX_THREADS 3000u
 
 /* REGSET payloads (record field `sub` = note type). */
 #define AYANA_COLD_NT_PRSTATUS 1u      /* x0..x30, sp, pc, pstate */
@@ -258,7 +269,8 @@ struct ayana_cold_thread {
 #define AYANA_COLD_VF_DONTDUMP   (1u << 4)
 #define AYANA_COLD_VF_HUGEPAGE   (1u << 5)
 #define AYANA_COLD_VF_NOHUGEPAGE (1u << 6)
-#define AYANA_COLD_VF_SHARED     (1u << 7) /* read-only MAP_SHARED of a file */
+#define AYANA_COLD_VF_SHARED     (1u << 7) /* MAP_SHARED of a file */
+#define AYANA_COLD_VF_CONTENT    (1u << 8) /* writable: ctime_sec is a hash of the part mapped */
 
 #define AYANA_COLD_PROT_BTI      0x10u
 
@@ -285,9 +297,79 @@ struct ayana_cold_vma {
 #define AYANA_COLD_FK_PIPE_R 4u
 #define AYANA_COLD_FK_PIPE_W 5u
 #define AYANA_COLD_FK_PIPE_RW 6u
+#define AYANA_COLD_FK_EPOLL   7u  /* followed by struct ayana_cold_watch[] */
+#define AYANA_COLD_FK_EVENTFD 8u  /* pos: its count; size: 1 if it counts down by one */
+#define AYANA_COLD_FK_TIMERFD 9u  /* followed by struct ayana_cold_timer */
+#define AYANA_COLD_FK_SIGNALFD 10u /* pos: its signals */
+#define AYANA_COLD_FK_PIDFD   11u /* pos: the process, 0 if it is gone */
+#define AYANA_COLD_FK_SOCKET  12u /* ino: key of its SOCK record */
+#define AYANA_COLD_FK_LAST    12u
 
-/* Followed by path_len bytes of the virtual path. Descriptors with the same
- * ofd number share one open file (position and status flags). */
+struct ayana_cold_watch {
+  int32_t  fd;            /* number under which it was added */
+  uint32_t events;
+  uint64_t data;
+};
+
+struct ayana_cold_timer {
+  uint32_t clockid;
+  uint32_t expired;       /* it ran out and nobody has read that yet */
+  uint64_t left_ns;       /* until the next time, at the snapshot; 0: not set */
+  uint64_t interval_ns;
+};
+
+/* What a socket is made of again. */
+#define AYANA_COLD_SR_PAIR   1u /* one of two ends inside the container, with its unread data */
+#define AYANA_COLD_SR_FREE   2u /* for itself: bound and connected as it was */
+#define AYANA_COLD_SR_LISTEN 3u
+#define AYANA_COLD_SR_LOST   4u /* the other end is out of reach: a broken connection */
+
+/* Both ends of a socketpair carry a random label that differs in the lowest bit.
+ * The option belongs to nothing that such sockets do. */
+#define AYANA_COLD_LABEL_OPT   47 /* SO_MAX_PACING_RATE */
+#define AYANA_COLD_LABEL_MAGIC 0x5ca1ULL
+#define AYANA_COLD_LABEL(rnd)  ((AYANA_COLD_LABEL_MAGIC << 48) | ((rnd) & 0xfffffffffffeULL))
+
+/* Options kept, by bit of `opts`: level, name. */
+#define AYANA_COLD_SOCK_OPTS { { 1, 2 }, { 1, 6 }, { 1, 9 }, { 1, 15 }, { 1, 16 }, { 41, 26 }, { 6, 1 }, \
+                               { 0, 11 }, { 41, 25 }, { 0, 8 }, { 41, 49 } }
+#define AYANA_COLD_SO_REUSEADDR 1u
+#define AYANA_COLD_SOCK_NAME 112u
+
+struct ayana_cold_sock {
+  uint64_t ino;
+  uint64_t label;         /* pairs */
+  uint64_t file_off;      /* pairs: what this end has not read yet */
+  uint64_t hash64;
+  uint32_t data_len;      /* not a stream: messages, each after its length */
+  uint32_t role;
+  uint32_t family, type, proto;
+  uint32_t opts;
+  uint32_t shut;          /* 1: nothing more comes, 2: nor can anything be sent */
+  uint32_t backlog;
+  uint32_t sndbuf, rcvbuf;
+  uint32_t local_len, peer_len; /* as the program sees them; 0: none */
+  int64_t  rcvtimeo[2], sndtimeo[2];
+  uint8_t  local[AYANA_COLD_SOCK_NAME];
+  uint8_t  peer[AYANA_COLD_SOCK_NAME];
+};
+
+#define AYANA_COLD_LK_POSIX 1u
+#define AYANA_COLD_LK_OFD   2u
+#define AYANA_COLD_LK_FLOCK 3u
+
+struct ayana_cold_lock {
+  int32_t  fd;
+  uint32_t kind;
+  uint32_t write;
+  uint32_t pad0;
+  uint64_t start;
+  uint64_t len;           /* 0: up to the end, however far it moves */
+};
+
+/* Followed by path_len bytes: the virtual path, or what the kind says.
+ * Descriptors with the same ofd number share one open file (position and status
+ * flags). */
 struct ayana_cold_fd {
   int32_t  fd;
   uint32_t kind;
@@ -340,12 +422,16 @@ struct ayana_cold_end {
 _Static_assert(sizeof(struct ayana_cold_trailer) == 40, "cold trailer size");
 _Static_assert(sizeof(struct ayana_cold_rec) == 16, "cold record header size");
 _Static_assert(sizeof(struct ayana_cold_container) == 80, "cold container size");
-_Static_assert(sizeof(struct ayana_cold_proc) == 608, "cold proc size");
+_Static_assert(sizeof(struct ayana_cold_proc) == 616, "cold proc size");
 _Static_assert(sizeof(struct ayana_cold_cred) == 208, "cold cred size");
 _Static_assert(sizeof(struct ayana_cold_sig) == 2048, "cold sig size");
-_Static_assert(sizeof(struct ayana_cold_thread) == 64, "cold thread size");
+_Static_assert(sizeof(struct ayana_cold_thread) == 88, "cold thread size");
 _Static_assert(sizeof(struct ayana_cold_vma) == 80, "cold vma size");
 _Static_assert(sizeof(struct ayana_cold_fd) == 72, "cold fd size");
+_Static_assert(sizeof(struct ayana_cold_watch) == 16, "cold watch size");
+_Static_assert(sizeof(struct ayana_cold_timer) == 24, "cold timer size");
+_Static_assert(sizeof(struct ayana_cold_lock) == 32, "cold lock size");
+_Static_assert(sizeof(struct ayana_cold_sock) == 336, "cold sock size");
 _Static_assert(sizeof(struct ayana_cold_page) == 32, "cold page size");
 _Static_assert(sizeof(struct ayana_cold_pipe) == 32, "cold pipe size");
 _Static_assert(sizeof(struct ayana_cold_tty) == 72, "cold tty size");
@@ -368,6 +454,13 @@ int ayana_cold_next(const uint8_t *meta, uint64_t len, uint64_t *off,
                     struct ayana_cold_rec *rec, const uint8_t **payload);
 
 uint64_t ayana_cold_hash(const void *data, uint64_t len);
+
+/* The hash of a long text, piece by piece, all but the last of one length.
+ * Starts with h = 0. */
+#define AYANA_COLD_HASH_PIECE 65536u
+static inline uint64_t ayana_cold_hash_more(uint64_t h, const void *data, uint64_t len) {
+  return (h * 0x9e3779b97f4a7c15ULL + 1ULL) ^ ayana_cold_hash(data, len);
+}
 
 /* Full structural check of the metadata; nothing else may be read before it
  * passed. data_end is the first byte after the payload area of the file. */
@@ -465,11 +558,20 @@ struct ayana_cold_capture {
 #define AYANA_COLD_BLK_ITIMERS (7ULL << 0)
 #define AYANA_COLD_BLK_TIMER   (1ULL << 3)
 #define AYANA_COLD_BLK_AIO     (1ULL << 4)
-#define AYANA_COLD_BLK_MEMBAR  (1ULL << 5)
 #define AYANA_COLD_BLK_PRCTL   (1ULL << 6)
 #define AYANA_COLD_BLK_PERSONA (1ULL << 7)
-#define AYANA_COLD_BLK_OVER_FORK (AYANA_COLD_BLK_PRCTL | AYANA_COLD_BLK_PERSONA)
-#define AYANA_COLD_BLK_OVER_EXEC (AYANA_COLD_BLK_OVER_FORK | AYANA_COLD_BLK_ITIMERS)
+/* The upper half does not stand in the way of a snapshot: a restore asks the
+ * kernel for the same again. */
+#define AYANA_COLD_NOTES              (~0ULL << 32)
+#define AYANA_COLD_NOTE_MEMBAR_SHIFT  32
+#define AYANA_COLD_MEMBAR_REGS        0x154ULL /* the MEMBARRIER_CMD_REGISTER_* bits */
+#define AYANA_COLD_NOTE_MEMBAR        (AYANA_COLD_MEMBAR_REGS << AYANA_COLD_NOTE_MEMBAR_SHIFT)
+#define AYANA_COLD_NOTE_PDEATH_SHIFT  48
+#define AYANA_COLD_NOTE_PDEATH_MASK   (0x7fULL << AYANA_COLD_NOTE_PDEATH_SHIFT)
+#define AYANA_COLD_NOTE_REAPER        (1ULL << 56)
+#define AYANA_COLD_BLK_OVER_FORK (AYANA_COLD_BLK_PRCTL | AYANA_COLD_BLK_PERSONA | AYANA_COLD_NOTE_MEMBAR)
+#define AYANA_COLD_BLK_OVER_EXEC (AYANA_COLD_BLK_PRCTL | AYANA_COLD_BLK_PERSONA | AYANA_COLD_BLK_ITIMERS | \
+                                  AYANA_COLD_NOTE_PDEATH_MASK | AYANA_COLD_NOTE_REAPER)
 
 /* Names inside /.ayana/snapshots. */
 #define AYANA_COLD_OFF_NAME      "off"
@@ -532,6 +634,12 @@ struct ayana_cold_live {
 
 /* Decide what may be saved for a stopped thread: AYANA_COLD_T_USER / _RESTART /
  * _DONE, or 0 when it is in the middle of runtime work and must go on first. */
+/* The call behind restart_syscall, whose number the kernel puts in place of
+ * the one that was cut short: read from the instructions before pc (code holds
+ * the n words that end just before the svc), or told by its arguments. -1: not
+ * known. */
+int64_t ayana_cold_restarted_nr(const uint32_t *code, uint32_t n, const uint64_t *gpr);
+
 uint32_t ayana_cold_classify(const struct ayana_cold_live *l, int in_stub_block);
 
 /* 1 if the runtime does nothing with an effect before the first gate call of

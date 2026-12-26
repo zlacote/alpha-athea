@@ -19,3 +19,15 @@ for d in ([], [signal.SIGUSR1], [signal.SIGPIPE, signal.SIGXFSZ]):
     os.waitpid(os.posix_spawn("/bin/grep", ["grep", "SigIgn", "/proc/self/status"], os.environ, setsigdef=d), 0)'
 trap - USR1 SEGV
 grep SigIgn /proc/self/status) | ignored
+echo "== a blocked signal is there at once when let in"
+python3 -S -c '
+import os, signal
+got = []
+signal.signal(signal.SIGUSR1, lambda *a: got.append(1))
+for i in range(3000):
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    os.kill(os.getpid(), signal.SIGUSR1)
+    before = len(got)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGUSR1])
+    if (before, len(got)) != (i, i + 1): print("late", i, before, len(got)); break
+print(len(got))'

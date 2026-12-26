@@ -18,7 +18,7 @@ const char *ayana_cold_reason_str(uint32_t reason) {
     case AYANA_COLD_X_CALLER:      return "it asked for the snapshot";
     case AYANA_COLD_X_RUNNING:     return "it could not be stopped";
     case AYANA_COLD_X_RUNTIME:     return "its runtime state is not readable";
-    case AYANA_COLD_X_THREADS:     return "it has several threads";
+    case AYANA_COLD_X_THREADS:     return "it has too many threads, or they come and go too fast";
     case AYANA_COLD_X_IN_RUNTIME:  return "it was in the middle of a system call";
     case AYANA_COLD_X_REGS:        return "its registers are not readable";
     case AYANA_COLD_X_PAC:         return "pointer authentication is on";
@@ -35,8 +35,8 @@ const char *ayana_cold_reason_str(uint32_t reason) {
     case AYANA_COLD_X_VMA_FLAGS:   return "it has locked or special memory";
     case AYANA_COLD_X_MAPS:        return "its memory map is not readable";
     case AYANA_COLD_X_PAGES:       return "its memory is not readable";
-    case AYANA_COLD_X_FD_SOCKET:   return "it holds a socket";
-    case AYANA_COLD_X_FD_ANON:     return "it holds an epoll, event or similar descriptor";
+    case AYANA_COLD_X_FD_SOCKET:   return "it holds a socket that cannot be made again";
+    case AYANA_COLD_X_FD_ANON:     return "it holds a file watcher or another special descriptor";
     case AYANA_COLD_X_FD_DELETED:  return "it holds a deleted file";
     case AYANA_COLD_X_FD_FOREIGN:  return "it holds a file outside the container";
     case AYANA_COLD_X_FD_PIPE:     return "it holds a pipe to the outside";
@@ -48,6 +48,7 @@ const char *ayana_cold_reason_str(uint32_t reason) {
     case AYANA_COLD_X_CWD:         return "its directory is gone or outside the container";
     case AYANA_COLD_X_SESSION:     return "its session or process group cannot be rebuilt";
     case AYANA_COLD_X_TOO_BIG:     return "it is too large";
+    case AYANA_COLD_X_FD_WATCH:    return "it waits for events of a file it has closed";
     case AYANA_COLD_X_FS:          return "its limits or umask are not readable";
     case AYANA_COLD_X_DISK:        return "it changed files after the snapshot";
     case AYANA_COLD_X_FILE:        return "a file it uses has changed";
@@ -185,7 +186,8 @@ struct proc_check {
   int32_t  last_fd;
   uint32_t threads;
   uint32_t seen;        /* bit per single record type */
-  uint32_t regsets;
+  uint32_t regsets;     /* of the last thread */
+  uint32_t last_tid;
   uint32_t arch;
   uint64_t pages;
 };
@@ -205,7 +207,7 @@ static int proc_head_ok(const struct ayana_cold_proc *p, uint32_t ps) {
     return 0;
   }
   if (p->reason != AYANA_COLD_OK || (p->flags & AYANA_COLD_PF_ZOMBIE) != 0u) return 1;
-  if (p->thread_count != 1u) return 0;
+  if (p->thread_count == 0u || p->thread_count > AYANA_COLD_MAX_THREADS) return 0;
   if (p->brk_cur < p->brk_base || p->brk_mapped_end < p->brk_base ||
       (p->brk_base & (ps - 1u)) != 0u || (p->brk_mapped_end & (ps - 1u)) != 0u) {
     return 0;
@@ -250,15 +252,25 @@ static int take_fd(struct proc_check *c, const struct ayana_cold_rec *r, const u
   ayana_memcpy(&f, pl, sizeof(f));
   if (r->len != sizeof(f) + (uint64_t)f.path_len) return -E_IO;
   if (f.fd <= c->last_fd || f.ofd == 0u) return -E_IO; /* ascending, so unique */
-  if (f.kind == 0u || f.kind > AYANA_COLD_FK_PIPE_RW) return -E_IO;
+  if (f.kind == 0u || f.kind > AYANA_COLD_FK_LAST) return -E_IO;
   if (f.kind == AYANA_COLD_FK_FILE || f.kind == AYANA_COLD_FK_DEVICE) {
     if (!path_ok(pl + sizeof(f), f.path_len)) return -E_IO;
-  } else if (f.path_len != 0u) {
+  } else if (f.kind == AYANA_COLD_FK_EPOLL) {
+    if ((f.path_len % sizeof(struct ayana_cold_watch)) != 0u) return -E_IO;
+  } else if (f.path_len != ((f.kind == AYANA_COLD_FK_TIMERFD) ? sizeof(struct ayana_cold_timer) : 0u)) {
     return -E_IO;
   }
   c->last_fd = f.fd;
   c->fds++;
   return 0;
+}
+
+static int take_lock(const struct proc_check *c, const struct ayana_cold_rec *r, const uint8_t *pl) {
+  struct ayana_cold_lock l;
+  if (r->len != sizeof(l)) return -E_IO;
+  ayana_memcpy(&l, pl, sizeof(l));
+  if (l.fd < 0 || l.fd > c->last_fd || l.kind == 0u || l.kind > AYANA_COLD_LK_FLOCK) return -E_IO;
+  return ((l.start | l.len) >> 63) ? -E_IO : 0;
 }
 
 /* Pages ascend like the VMA records do, so one walk over both is enough. */
@@ -339,6 +351,17 @@ static int take_thread(struct proc_check *c, const struct ayana_cold_rec *r, con
       (th.alt_sp + th.alt_size < th.alt_sp || !range_ok(th.alt_sp, th.alt_sp + th.alt_size))) {
     return -E_IO;
   }
+  if (th.clear_tid != 0ULL && ((th.clear_tid & 3ULL) != 0ULL || !range_ok(th.clear_tid, th.clear_tid + 4ULL))) {
+    return -E_IO;
+  }
+  if (!str_terminated(th.comm, sizeof(th.comm))) return -E_IO;
+  if (c->threads == 0u) {
+    if (th.tid_virt != c->p->vpid) return -E_IO;
+  } else {
+    if (c->regsets != 7u || th.tid_virt == c->p->vpid || th.tid_virt <= c->last_tid) return -E_IO;
+    c->last_tid = th.tid_virt;
+  }
+  c->regsets = 0u;
   c->threads++;
   return 0;
 }
@@ -369,6 +392,7 @@ int take_proc_record(struct proc_check *c, const struct ayana_cold_rec *r, const
     case AYANA_COLD_R_REGSET: return take_regset(c, r, pl);
     case AYANA_COLD_R_VMA:    return take_vma(c, r, pl, ps, rec_off);
     case AYANA_COLD_R_FD:     return take_fd(c, r, pl);
+    case AYANA_COLD_R_LOCK:   return take_lock(c, r, pl);
     case AYANA_COLD_R_STR:    return take_string(c, r, pl);
     case AYANA_COLD_R_PAGES:
       if (take_single(c, SEEN_PAGES, 0ULL, 0ULL) != 0) return -E_IO;
@@ -393,6 +417,23 @@ int proc_order_ok(const uint8_t *meta, uint64_t len, const struct ayana_cold_pro
     if (!before && o->vpid == cur->ppid_virt) return 0;
   }
   return cur->ppid_virt != cur->vpid;
+}
+
+static __attribute__((noinline))
+int check_sock(const struct ayana_cold_rec *r, const uint8_t *pl, uint64_t data_end) {
+  struct ayana_cold_sock k;
+  if (r->len != sizeof(k)) return -E_IO;
+  ayana_memcpy(&k, pl, sizeof(k));
+  if (k.role == 0u || k.role > AYANA_COLD_SR_LOST || k.local_len > sizeof(k.local) ||
+      k.peer_len > sizeof(k.peer) || (k.local_len != 0u && k.local_len < 2u) ||
+      (k.peer_len != 0u && k.peer_len < 2u)) {
+    return -E_IO;
+  }
+  if (k.data_len > AYANA_COLD_MAX_PIPE || (k.data_len != 0u && k.role != AYANA_COLD_SR_PAIR) ||
+      k.file_off > data_end || (uint64_t)k.data_len > data_end - k.file_off) {
+    return -E_IO;
+  }
+  return 0;
 }
 
 int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
@@ -432,6 +473,9 @@ int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
       c.arch = arch;
       c.last_fd = -1;
       procs++;
+    } else if (r.type == AYANA_COLD_R_SOCK) {
+      in_procs = 0;
+      if (check_sock(&r, pl, data_end) != 0) return -E_IO;
     } else if (r.type == AYANA_COLD_R_PIPE || r.type == AYANA_COLD_R_TTY) {
       in_procs = 0;
       if (r.type == AYANA_COLD_R_TTY) {
@@ -500,7 +544,7 @@ int ayana_cold_plan_init(struct ayana_cold_plan *pl, struct ayana_cold_plan_proc
       }
       pl->count++;
     } else if (r.type == AYANA_COLD_R_PIPE || r.type == AYANA_COLD_R_TTY ||
-               r.type == AYANA_COLD_R_END) {
+               r.type == AYANA_COLD_R_SOCK || r.type == AYANA_COLD_R_END) {
       if (pl->count > 0u && arr[pl->count - 1u].rec_end == 0ULL) arr[pl->count - 1u].rec_end = at;
     }
   }
@@ -672,6 +716,25 @@ int ayana_cold_restartable(int64_t nr) {
 
 static int in_window(const struct ayana_cold_live *l, uint64_t a) {
   return a >= l->win_base && a - l->win_base < l->win_size;
+}
+
+int64_t ayana_cold_restarted_nr(const uint32_t *code, uint32_t n, const uint64_t *gpr) {
+  for (uint32_t i = n; i-- > 0u;) {
+    uint32_t in = code[i];
+    if ((in & 0x7fe0001fu) == 0x52800008u) { /* movz x8 or w8, #nr */
+      int64_t nr = (int64_t)((in >> 5) & 0xffffu);
+      return (nr == 98 || nr == 101 || nr == 115) ? nr : -1;
+    }
+    if ((in & 0x1fu) == 8u || (in & 0x7c000000u) == 0x14000000u || (in & 0xfe000000u) == 0xd6000000u) break;
+  }
+  /* The three calls that go on by restart_syscall, told apart by what they get:
+   * a clock and a flag, a word and an operation with a time, two addresses. */
+  if (gpr[0] < 16ULL && gpr[1] <= 1ULL && gpr[2] >= 4096ULL) return 115;
+  if (gpr[0] < 4096ULL || (gpr[0] & 3ULL) != 0ULL) return -1;
+  uint64_t op = gpr[1] & ~0x180ULL;
+  if (gpr[1] != 0ULL && gpr[1] < 4096ULL && (op == 0ULL || op == 9ULL) && gpr[3] >= 4096ULL) return 98;
+  if (gpr[1] >= 4096ULL) return 101;
+  return -1;
 }
 
 uint32_t ayana_cold_classify(const struct ayana_cold_live *l, int in_stub_block) {

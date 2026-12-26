@@ -101,6 +101,9 @@ extern void __attribute__((noreturn)) ayana_thread_exit(long code, struct ayana_
 #define CLONE_THREAD_BIT  0x00010000ULL
 #define CLONE_PARENT_SETTID_BIT 0x00100000ULL
 #define CLONE_CHILD_SETTID_BIT  0x01000000ULL
+#define CLONE_CHILD_CLEARTID_BIT 0x00200000ULL
+/* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS: what every thread library asks for */
+#define CLONE_THREAD_FLAGS      0x000d0f00ULL
 #define AYANA_FD_CEILING_CAP 65536ULL
 
 #define AT_FDCWD_VAL       -100L
@@ -491,8 +494,14 @@ static struct {
   uint8_t  is_stub[RT_EDIT_PAGES];
 } g_edit;
 
+/* Gives back copies `from`..`to`: only those that have not been moved away, for what is there
+ * now may be another thread's. */
+static void rt_edit_drop(uint32_t from, uint32_t to) {
+  if (from < to) ayana_gate(NR_MUNMAP, (long)(g_edit.tmp + from * g_edit.ps), (long)((to - from) * g_edit.ps), 0, 0, 0, 0);
+}
+
 static void rt_edit_forget(void) {
-  if (g_edit.tmp != 0ULL) ayana_gate(NR_MUNMAP, (long)g_edit.tmp, (long)(RT_EDIT_PAGES * g_edit.ps), 0, 0, 0, 0);
+  if (g_edit.tmp != 0ULL) rt_edit_drop(0u, RT_EDIT_PAGES);
   g_edit.tmp = 0ULL;
 }
 
@@ -532,22 +541,26 @@ int rt_edit_commit(void) {
   const uint64_t ps = g_edit.ps;
   const uint32_t n = g_edit.n;
   int rc = 0;
+  rt_edit_drop(n, RT_EDIT_PAGES);
   if (n != 0u) {
     ayana_dcache_clean_pou((const void *)(uintptr_t)g_edit.tmp, n * ps);
     if (ayana_gate(NR_MPROTECT, (long)g_edit.tmp, (long)(n * ps), PROT_READ_V | PROT_EXEC_V, 0, 0, 0) != 0) rc = -13;
   }
-  for (int stubs = 1; stubs >= 0 && rc == 0; stubs--) {
-    for (uint32_t i = 0u, k; i < n && rc == 0; i = k) {
+  for (int stubs = 1; stubs >= 0; stubs--) {
+    for (uint32_t i = 0u, k; i < n; i = k) {
       k = i + 1u;
       if (g_edit.is_stub[i] != (uint8_t)stubs) continue;
       while (k < n && g_edit.is_stub[k] == (uint8_t)stubs && g_edit.dst[k] == g_edit.dst[k - 1u] + ps) k++;
       const uint64_t to = g_edit.dst[i], len = (uint64_t)(k - i) * ps;
-      if ((uint64_t)ayana_gate(NR_MREMAP, (long)(g_edit.tmp + (uint64_t)i * ps), (long)len, (long)len,
-                               MREMAP_MAYMOVE_V | MREMAP_FIXED_V, (long)to, 0L) != to) rc = -12;
-      else ayana_icache_inv_pou((const void *)(uintptr_t)to, len);
+      if (rc != 0) rt_edit_drop(i, k);
+      else if ((uint64_t)ayana_gate(NR_MREMAP, (long)(g_edit.tmp + (uint64_t)i * ps), (long)len, (long)len,
+                               MREMAP_MAYMOVE_V | MREMAP_FIXED_V, (long)to, 0L) != to) {
+        rc = -12;
+        rt_edit_drop(i, k);
+      } else ayana_icache_inv_pou((const void *)(uintptr_t)to, len);
     }
   }
-  rt_edit_forget(); /* what has been moved is no longer there */
+  g_edit.tmp = 0ULL;
   return rc;
 }
 
@@ -748,6 +761,10 @@ void rt_report_learned_site(struct ayana_thread_slot *slot, uint64_t dev,
                             uint64_t ino, uint64_t file_size, uint64_t ctime_sec,
                             uint64_t file_off) {
   if (!slot || slot->keeper.fd < 0) return;
+  /* The program's call is over. The keeper may be busy with a snapshot, which
+   * waits for this thread: it can be saved from here on. */
+  struct ayana_cold_capture *cap = ayana_cold_capture_of(slot);
+  if (cap->ret != -(long)AYANA_E_RESTART) rt_capture_done(cap, (long)cap->ret);
   struct ayana_keeper_req req;
   struct ayana_keeper_rep rep;
   ayana_memset(&req, 0, sizeof(req));
@@ -1018,6 +1035,17 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
   __atomic_store_n(&cap->in_signal, 0u, __ATOMIC_RELEASE);
 }
 
+static void rt_set_begin(struct ayana_thread_slot *slot, uint32_t v) {
+  __atomic_store_n(&slot->begin, v, __ATOMIC_RELEASE);
+  ayana_gate(NR_FUTEX, (long)(uintptr_t)&slot->begin, 129 /* WAKE|PRIVATE */, 0x7fffffff, 0, 0, 0);
+}
+
+static void rt_await_begin(struct ayana_thread_slot *slot, uint32_t not_this) {
+  while (__atomic_load_n(&slot->begin, __ATOMIC_ACQUIRE) == not_this) {
+    ayana_gate(NR_FUTEX, (long)(uintptr_t)&slot->begin, 128 /* WAIT|PRIVATE */, (long)not_this, 0, 0, 0);
+  }
+}
+
 /*
  * First C code executed by a newly cloned thread or vfork child on its own
  * 128 KB runtime stack (4.3, 4.8, B6, B21). Returns child_entry_frame so
@@ -1027,7 +1055,8 @@ __attribute__((used))
 uint64_t ayana_thread_child_start(struct ayana_thread_slot *slot) {
   struct ayana_thread *t = &slot->thread;
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
-  t->tid_virt = t->tid_real;
+  if (slot->begin == AYANA_BEGIN_NOW) t->tid_virt = t->tid_real;
+  rt_await_begin(slot, AYANA_BEGIN_NUMBERED);
   t->keeper_conn = NULL;
   if (!t->is_vfork_child && g_init_keeper_sock_len > 0u) {
     (void)rt_connect_and_register_keeper(slot, 0u, 0ULL);
@@ -1050,6 +1079,11 @@ uint64_t ayana_thread_child_start(struct ayana_thread_slot *slot) {
    * switches sp/pc to program space and restores uc_sigmask (closes race window). */
   uint64_t block_async = ~AYANA_SIG_PROTECTED_MASK;
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&block_async, 0, 8, 0, 0);
+  if (slot->begin == AYANA_BEGIN_RESTORED) {
+    if (t->clear_tid != 0ULL) ayana_gate(NR_SET_TID_ADDRESS, (long)t->clear_tid, 0, 0, 0, 0, 0);
+    rt_set_begin(slot, AYANA_BEGIN_READY);
+    rt_await_begin(slot, AYANA_BEGIN_READY);
+  }
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   return slot->child_entry_frame;
 }
@@ -1108,6 +1142,7 @@ void rt_fork_child_begin(struct ayana_thread_slot *slot) {
   ayana_min_post_fork(t, t->tid_real);
   ayana_patch_table_post_fork(&g_patch_table);
   ayana_patch_spin_post_fork(&g_patch_page_lock);
+  g_edit.tmp = 0ULL; /* another thread's half-made changes: its copies may be moved away already */
   ayana_patch_spin_post_fork(&g_cache_io_lock);
   if (t->dispatch_table) {
     uint64_t ps = t->page_size ? (uint64_t)t->page_size : 4096ULL;
@@ -1189,6 +1224,10 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     /* Nobody's until the new thread writes its own number: with the creator's, the creator's next
      * syscall could find this slot and run on the stack of the new thread. */
     cslot->thread.tid_real = 0u;
+    cslot->thread.tid_virt = 0u;
+    cslot->thread.clear_tid = ((flags & CLONE_CHILD_CLEARTID_BIT) != 0ULL) ? (uint64_t)args[4] : 0ULL;
+    int renumber = !is_vfork && __atomic_load_n(&ayana_g_stack_pool.renumbered, __ATOMIC_ACQUIRE) != 0u;
+    cslot->begin = renumber ? AYANA_BEGIN_NUMBERED : AYANA_BEGIN_NOW;
     cslot->thread.sig_state = &cslot->sig;
     cslot->thread.arena = &cslot->arena;
     cslot->thread.lock_depth = 0u;
@@ -1228,6 +1267,16 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
                                      (void *)(uintptr_t)args[3],
                                      (void *)(uintptr_t)args[4],
                                      cslot);
+    if (r > 0 && renumber) {
+      uint32_t rtid = (uint32_t)r;
+      __atomic_store_n(&cslot->thread.tid_real, rtid, __ATOMIC_RELEASE);
+      uint32_t vtid = ayana_stacks_new_tid(&ayana_g_stack_pool, rtid);
+      __atomic_store_n(&cslot->thread.tid_virt, vtid, __ATOMIC_RELEASE);
+      rt_fix_settid(flags, CLONE_PARENT_SETTID_BIT, args[2], vtid, rtid);
+      rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], vtid, rtid);
+      rt_set_begin(cslot, AYANA_BEGIN_NOW);
+      r = (long)vtid;
+    }
     if (r > 0 && is_vfork) {
       ayana_min_record_child(t, (uint32_t)r);
       if ((flags & CLONE_THREAD_BIT) == 0ULL) {
@@ -1269,6 +1318,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
       if (krc < 0) rt_die("keeper fork registration failed");
     }
     rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], t->pid_virt, t->pid_real);
+    t->clear_tid = ((flags & CLONE_CHILD_CLEARTID_BIT) != 0ULL) ? (uint64_t)args[4] : 0ULL;
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
     }
@@ -1693,6 +1743,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
     }
   }
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
+  cap->ret = ret;
 
   /* Step 11b: while a virtual debugger is attached (header->debug_active != 0),
    * restore patched code sites to original `svc #0` and pause site learning. */
@@ -1927,6 +1978,10 @@ static long rt_cold_apply(struct ayana_cold_env *e, const struct ayana_cold_proc
   return ayana_min_cold_apply(&slot->thread, p, cr, sg, th, exe, exe_len, chr, chr_len);
 }
 
+static long rt_cold_name(struct ayana_cold_env *e, int bind, long fd, const void *sa, uint32_t len) {
+  return ayana_min_cold_name(&((struct ayana_thread_slot *)e->ctx)->thread, bind, fd, sa, len);
+}
+
 static long rt_cold_attach_state(struct ayana_cold_env *e) {
   struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
   int fd = (int)(e->reserved_floor + AYANA_RFD_STATE);
@@ -1937,6 +1992,69 @@ static long rt_cold_attach_state(struct ayana_cold_env *e) {
 static void rt_cold_sync_code(uint64_t addr, uint64_t len) {
   ayana_dcache_clean_pou((const void *)(uintptr_t)addr, len);
   ayana_icache_inv_pou((const void *)(uintptr_t)addr, len);
+}
+
+/* One of the other threads, as at rt_handle_clone(). It keeps its number, so
+ * from here on the numbers of threads are looked up. */
+static __attribute__((noinline))
+long rt_cold_thread(struct ayana_cold_env *e, const struct ayana_cold_thread *th,
+                    const uint64_t *gpr, const uint8_t *fp, uint64_t tls) {
+  struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
+  struct ayana_thread_slot *cslot = ayana_stacks_alloc(&ayana_g_stack_pool);
+  if (!cslot) return -E_AGAIN;
+  if (g_init_keeper_sock_len > 0u) {
+    cslot->keeper_rfd = ayana_rfd_pool_alloc(&g_rfd_pool);
+    if (cslot->keeper_rfd < 0) return -E_AGAIN;
+  }
+  cslot->thread = slot->thread;
+  cslot->thread.tid_real = 0u;
+  cslot->thread.tid_virt = th->tid_virt;
+  cslot->thread.clear_tid = th->clear_tid;
+  cslot->thread.robust_list_head = th->robust_head;
+  cslot->thread.robust_list_len = th->robust_len;
+  cslot->thread.sig_state = &cslot->sig;
+  cslot->thread.arena = &cslot->arena;
+  cslot->thread.lock_depth = 0u;
+  cslot->thread.trap_regs = 0ULL;
+  cslot->sig.virt_mask = th->sig_mask & ~AYANA_SIG_UNCATCHABLE_MASK;
+  cslot->sig.virt_altstack.ss_sp = th->alt_sp;
+  cslot->sig.virt_altstack.ss_size = th->alt_size;
+  cslot->sig.virt_altstack.ss_flags = (int32_t)th->alt_flags;
+  __atomic_store_n(&cslot->sig.in_runtime, 1u, __ATOMIC_RELEASE);
+  uint64_t at = (cslot->rt_stack_top - AYANA_AARCH64_PROG_FRAME_SIZE) & ~15ULL;
+  ayana_sig_frame_from_regs((void *)(uintptr_t)at, gpr, fp, cslot->alt_stack_base,
+                            cslot->alt_stack_size, th->sig_mask);
+  cslot->child_entry_frame = at;
+  cslot->begin = AYANA_BEGIN_RESTORED;
+  __atomic_store_n(&ayana_g_stack_pool.renumbered, 1u, __ATOMIC_RELEASE);
+  long tid = ayana_clone_thread_gate(CLONE_THREAD_FLAGS, (void *)(uintptr_t)((at - 64ULL) & ~15ULL),
+                                     NULL, (void *)(uintptr_t)tls, NULL, cslot);
+  if (tid < 0) return tid;
+  rt_await_begin(cslot, AYANA_BEGIN_RESTORED);
+  char path[64];
+  size_t n = 0u, k = 0u;
+  char dig[12];
+  ayana_memcpy(path, "/proc/self/task/", 16u);
+  n = 16u;
+  for (long v = tid; v > 0; v /= 10) dig[k++] = (char)('0' + v % 10);
+  while (k > 0u) path[n++] = dig[--k];
+  ayana_memcpy(path + n, "/comm", 6u);
+  long fd = ayana_gate(NR_OPENAT, AT_FDCWD_VAL, (long)(uintptr_t)path, 1L | O_CLOEXEC_VAL, 0, 0, 0);
+  if (fd >= 0) {
+    ayana_gate(NR_WRITE, fd, (long)(uintptr_t)th->comm, (long)ayana_strnlen(th->comm, sizeof(th->comm)), 0, 0, 0);
+    ayana_gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+  }
+  if (th->nice > 0) ayana_gate(140 /* setpriority */, 0, tid, th->nice, 0, 0, 0);
+  return 0;
+}
+
+static __attribute__((noinline)) void rt_cold_release_threads(void) {
+  uint32_t carved = __atomic_load_n(&ayana_g_stack_pool.carved, __ATOMIC_ACQUIRE);
+  for (uint32_t i = 0u; i < carved; i++) {
+    struct ayana_thread_slot *s = (struct ayana_thread_slot *)(uintptr_t)(
+        ayana_g_stack_pool.base + ((uint64_t)i << AYANA_SLOT_SHIFT) + AYANA_SLOT_META_OFF);
+    if (s->in_use != 0u && s->begin == AYANA_BEGIN_READY) rt_set_begin(s, AYANA_BEGIN_NOW);
+  }
 }
 
 /* The last step: the frame lies above the stack we run on, then everything
@@ -1954,12 +2072,14 @@ static void rt_cold_go(struct ayana_cold_env *e, const uint64_t *gpr, const uint
   long r = ayana_gate(NR_MMAP, (long)base, (long)len, PROT_READ_V | PROT_WRITE_V,
                       MAP_PRIVATE_V | MAP_ANONYMOUS_V | MAP_FIXED_V | 0x4000L /* NORESERVE */, -1, 0);
   if (r != (long)base) rt_die("cold restore: window not restored");
+  rt_cold_release_threads();
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   ayana_cold_enter(at, tls);
 }
 
 static const struct ayana_cold_hooks g_cold_hooks = {
-    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_go,
+    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_name, rt_cold_thread,
+    rt_cold_go,
 };
 
 /* Copy what a plain start needs, because its original goes with the old stack. */
@@ -2451,6 +2571,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_rt_page_size = page_size;
   g_init_scfg.patch_table = &g_patch_table;
   g_init_scfg.patch_restore_range = rt_patch_restore_range;
+  g_init_scfg.stacks = &ayana_g_stack_pool;
 
   ayana_engine_init(t, -1);
   ayana_min_engine_setup(t, &g_init_scfg);

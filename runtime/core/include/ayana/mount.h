@@ -68,6 +68,9 @@ struct ayana_mount_table {
   uint32_t active_ns;
   uint32_t has_runtime_mounts;
   int32_t  root_fd;
+  /* Processes have other numbers in the container than for the kernel: the other one of `pid`,
+   * or 0 when it has none. NULL: all are the same. */
+  uint32_t (*pid_map)(const struct ayana_mount_table *mt, uint32_t pid, int to_real);
   uint32_t points_closed; /* the mount points in the root are closed: only a missing file is ENOENT */
   char     root_real[AYANA_MOUNT_RPATH_MAX];
   char     root_kreal[AYANA_MOUNT_RPATH_MAX];
@@ -127,6 +130,9 @@ int  ayana_mount_resolve_abs(const struct ayana_mount_table *mt,
                              char *out_real,
                              uint32_t out_cap,
                              struct ayana_mount_match *out_match);
+
+/* The decimal number `name` consists of; 0 for any other name. */
+uint32_t ayana_mount_pid_name(const char *name, uint32_t len);
 
 long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
                             const char *real_path,

@@ -1,17 +1,5 @@
 # outside: two terminals are saved on the app's order, the app dies, and both go on, each in its place.
 . /tmp/w/env.sh
-check() { [ "$2" = "$3" ] && echo "ok $1" || echo "FAIL $1: got '$2', want '$3'"; }
-has() { grep -q -- "$3" "$2" && echo "ok $1" || { echo "FAIL $1: no '$3' in"; cat -v "$2"; }; }
-kill_all() {
-  for d in /proc/[0-9]*; do
-    case "$(readlink $d/exe 2>/dev/null)" in */ov/rt|*/ov/keeper) kill -9 ${d#/proc/};; esac
-  done
-  sleep 0.3; rm -f $W/state
-}
-term() { # <script> <output> <rt options ...> -- <program ...>
-  s=$1; o=$2; shift 2
-  (cd $R/root && exec /ov/files/ptyrun $s /ov/files/asapp /ov/rt --root $R --census "$(cat $W/census)" --pid1 --hostname box --state $W/state --keeper @ak "$@") > $o 2>&1 8>&-
-}
 shells() { # real numbers of the first processes of all terminals
   for d in /proc/[0-9]*; do
     [ "$(readlink $d/exe 2>/dev/null)" = /ov/rt ] || continue

@@ -34,7 +34,12 @@ struct ayana_cold_hooks {
   /* the shared process table lay outside the window */
   long (*attach_state)(struct ayana_cold_env *e);
   void (*sync_code)(uint64_t addr, uint64_t len);
-  /* load everything and go; does not return */
+  /* start one of the other threads; it waits until enter() lets it go on */
+  /* Bind a socket to an address as the program sees it, or connect it. */
+  long (*name)(struct ayana_cold_env *e, int bind, long fd, const void *sa, uint32_t len);
+  long (*thread)(struct ayana_cold_env *e, const struct ayana_cold_thread *th,
+                 const uint64_t *gpr, const uint8_t *fp, uint64_t tls);
+  /* load everything and go, with all threads; does not return */
   void (*enter)(struct ayana_cold_env *e, const uint64_t *gpr, const uint8_t *fp,
                 uint64_t tls, uint64_t sig_mask);
 };

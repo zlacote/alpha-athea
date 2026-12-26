@@ -46,6 +46,7 @@
 #include "ayana/prog_seccomp.h"
 #include "ayana/shared_state.h"
 #include "ayana/signals.h"
+#include "ayana/stacks.h"
 #include "ayana/token.h"
 #include "ayana/vfd.h"
 #include "ayana/util.h"
@@ -263,11 +264,13 @@ struct ayana_min_ctx {
   struct ayana_keyring_state  *keyrings;
   struct ayana_ofd_table      *ofds;
   struct ayana_fanotify_state *fanotify;
+  const struct ayana_stack_pool *stacks;
   uint64_t                     syslog_read_off;
   uint32_t                     syslog_cleared;
 };
 
 static void fmt_fd_proc_path(long fd, char out[32]);
+static uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t pid, int to_real);
 static void ofd_record_new(struct ayana_min_ctx *ctx, long fd);
 static void ofd_record_scm_rights(struct ayana_thread *t, struct ayana_min_ctx *ctx, long umsg_ptr);
 
@@ -410,6 +413,7 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ctx->disp_table_rw = scfg->disp_table_rw;
   ctx->patch_table = scfg->patch_table;
   ctx->patch_restore_range = scfg->patch_restore_range;
+  ctx->stacks = scfg->stacks;
   if (scfg->self_rt_path && scfg->self_rt_path[0]) {
     size_t n = ayana_strnlen(scfg->self_rt_path, AYANA_TOKEN_PATH_MAX - 1u);
     ayana_memcpy(ctx->self_rt_path, scfg->self_rt_path, n);
@@ -479,6 +483,7 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
     t->cond_flags |= AYANA_COND_PID_TRANS;
   }
 
+  ctx->mount.pid_map = map_pid;
   t->engine_ctx = ctx;
   if (ayana_time_is_nonzero(&ctx->time_ns)) {
     t->cond_flags |= AYANA_COND_TIME_OFFSET;
@@ -820,9 +825,16 @@ static int cold_prctl(struct ayana_thread *t, int opt, long arg) {
     case 54: case 60: case 61: /* PR_PAC_RESET_KEYS, PR_PAC_{SET,GET}_ENABLED_KEYS */
       return 1;
     case 1:                     /* PR_SET_PDEATHSIG */
+      if (t->tid_real != t->pid_real) break; /* it follows this one thread */
+      __atomic_fetch_and(&t->header->cold_block, ~AYANA_COLD_NOTE_PDEATH_MASK, __ATOMIC_RELEASE);
+      __atomic_fetch_or(&t->header->cold_block,
+                        ((uint64_t)arg << AYANA_COLD_NOTE_PDEATH_SHIFT) & AYANA_COLD_NOTE_PDEATH_MASK,
+                        __ATOMIC_RELEASE);
+      return 0;
     case 36:                    /* PR_SET_CHILD_SUBREAPER */
-      if (arg == 0L) return 0;
-      break;
+      if (arg != 0L) __atomic_fetch_or(&t->header->cold_block, AYANA_COLD_NOTE_REAPER, __ATOMIC_RELEASE);
+      else __atomic_fetch_and(&t->header->cold_block, ~AYANA_COLD_NOTE_REAPER, __ATOMIC_RELEASE);
+      return 0;
     case 2: case 3: case 4: case 5: case 7: case 8: case 9: case 11: case 13:
     case 15: case 16: case 19: case 21: case 23: case 25: case 27: case 30:
     case 34: case 37: case 38: case 39: case 40: case 42: case 46: case 51:
@@ -843,7 +855,8 @@ void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]) {
   if (nr == 0L) {
     set = AYANA_COLD_BLK_AIO;
   } else if (nr == 283L) {
-    if (args[0] != 0L) set = AYANA_COLD_BLK_MEMBAR; /* anything but QUERY */
+    /* Whoever registered must stay registered: its fences fail otherwise. */
+    set = ((uint64_t)args[0] & AYANA_COLD_MEMBAR_REGS) << AYANA_COLD_NOTE_MEMBAR_SHIFT;
   } else if (nr == 92L) {
     if ((uint32_t)args[0] != 0xffffffffu) set = AYANA_COLD_BLK_PERSONA;
   } else if (nr == 107L) {
@@ -1047,6 +1060,18 @@ long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *
   ts->has_saved_mask = 0u;
   t->robust_list_head = th->robust_head;
   t->robust_list_len = th->robust_len;
+  t->clear_tid = th->clear_tid;
+  (void)t->ops->gate(NR_SET_TID_ADDRESS, (long)th->clear_tid, 0, 0, 0, 0, 0);
+  uint64_t notes = p->notes & AYANA_COLD_NOTES;
+  for (uint32_t b = 0u; b < 9u; b++) {
+    if ((((notes >> AYANA_COLD_NOTE_MEMBAR_SHIFT) & AYANA_COLD_MEMBAR_REGS) >> b) & 1u) {
+      (void)t->ops->gate(283L /* membarrier */, 1L << b, 0, 0, 0, 0, 0);
+    }
+  }
+  long death = (long)((notes & AYANA_COLD_NOTE_PDEATH_MASK) >> AYANA_COLD_NOTE_PDEATH_SHIFT);
+  if (death != 0L) (void)t->ops->gate(NR_PRCTL, 1L, death, 0, 0, 0, 0);
+  if ((notes & AYANA_COLD_NOTE_REAPER) != 0ULL) (void)t->ops->gate(NR_PRCTL, 36L, 1L, 0, 0, 0, 0);
+  t->header->cold_block = notes;
   if (t->pub_state) {
     t->pub_state->arg_start = p->arg_start;
     t->pub_state->arg_end = p->arg_end;
@@ -1318,6 +1343,12 @@ long handle_setpgid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const lon
   return r;
 }
 
+/* The real number of a thread of this process; 0: no thread goes by this one. */
+static uint32_t own_tid_v2r(const struct ayana_thread *t, const struct ayana_min_ctx *ctx, uint32_t tid) {
+  if (tid == t->tid_virt) return t->tid_real;
+  return ctx->stacks ? ayana_stacks_tid_v2r(ctx->stacks, tid) : tid;
+}
+
 static __attribute__((noinline))
 long handle_setsid(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
   long r = ayana_pid_setsid(cur_pid(t, ctx), t->ops->gate, NR_SETSID);
@@ -1336,6 +1367,10 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       if (cur_pid(t, ctx)->is_init) return 0;
       return t->ops->gate(NR_GETPPID, 0, 0, 0, 0, 0, 0);
     case NR_GETTID:
+      return (long)t->tid_virt;
+    case NR_SET_TID_ADDRESS:
+      t->clear_tid = (uint64_t)args[0];
+      (void)t->ops->gate(NR_SET_TID_ADDRESS, args[0], 0, 0, 0, 0, 0);
       return (long)t->tid_virt;
     case NR_GETPGID:
       return ayana_pid_getpgid(cur_pid(t, ctx), &ctx->shstate, (uint32_t)args[0],
@@ -1356,12 +1391,12 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       int32_t tid32 = (int32_t)args[0];
       if (tid32 <= 0) return -E_INVAL;
       uint32_t vtid = (uint32_t)tid32;
-      if (vtid == t->tid_virt) {
-        return t->ops->gate(NR_TGKILL, (long)cur_pid(t, ctx)->pid_real, (long)t->tid_real, args[1], 0, 0, 0);
-      }
       /* Try own process thread group first (kernel rejects non-member tids safely). */
-      long r = t->ops->gate(NR_TGKILL, (long)cur_pid(t, ctx)->pid_real, (long)vtid, args[1], 0, 0, 0);
-      if (r != -3 /* -ESRCH */) return r;
+      uint32_t own = own_tid_v2r(t, ctx, vtid);
+      if (own != 0u) {
+        long r = t->ops->gate(NR_TGKILL, (long)cur_pid(t, ctx)->pid_real, (long)own, args[1], 0, 0, 0);
+        if (r != -3 /* -ESRCH */) return r;
+      }
       uint32_t rtid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, vtid);
       if (rtid == 0u) return -3;
       return t->ops->gate(NR_TGKILL, (long)rtid, (long)rtid, args[1], 0, 0, 0);
@@ -1374,11 +1409,11 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       if (rtgid == 0u) return -3 /* -ESRCH */;
       uint32_t rtid;
       if (rtgid == cur_pid(t, ctx)->pid_real) {
-        rtid = ((uint32_t)args[1] == t->tid_virt) ? t->tid_real : (uint32_t)args[1];
+        rtid = own_tid_v2r(t, ctx, (uint32_t)args[1]);
       } else {
         rtid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, (uint32_t)args[1]);
-        if (rtid == 0u) return -3 /* -ESRCH */;
       }
+      if (rtid == 0u) return -3 /* -ESRCH */;
       return t->ops->gate(NR_TGKILL, (long)rtgid, (long)rtid, args[2], 0, 0, 0);
     }
     default:
@@ -1420,6 +1455,13 @@ static int translate_vpid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (u == cur_pid(t, ctx)->pid_virt || u == t->pid_virt) {
     *out_rpid = (long)cur_pid(t, ctx)->pid_real;
     return 0;
+  }
+  if (ctx->stacks && ctx->stacks->renumbered != 0u) {
+    uint32_t own = ayana_stacks_tid_v2r(ctx->stacks, u);
+    if (own != 0u) {
+      *out_rpid = (long)own;
+      return 0;
+    }
   }
   sync_shstate_if_grown(t, ctx);
   uint32_t r = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, u);
@@ -1518,7 +1560,8 @@ long handle_pid_arg_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     }
     if (tid32 > 0) {
       if (x[0] == (long)cur_pid(t, ctx)->pid_real) {
-        x[1] = ((uint32_t)tid32 == t->tid_virt) ? (long)t->tid_real : (long)(uint32_t)tid32;
+        x[1] = (long)own_tid_v2r(t, ctx, (uint32_t)tid32);
+        if (x[1] == 0L) return -E_SRCH;
       } else {
         int tr1 = translate_vpid_arg(t, ctx, tid32, &x[1]);
         if (tr1 < 0) return tr1;
@@ -2112,21 +2155,25 @@ static int drop_last_slash(char *path) {
   return 1;
 }
 
+#define SYMLINK_TARGET_MAX 4096u
+
+/* 0 when a new symlink may lead to `user_tgt`, or the error it gets: Ayana's own folder is not
+ * to be named. */
 static __attribute__((noinline))
-int symlink_target_mentions_ayana(struct ayana_thread *t, const char *user_tgt) {
-  char sym_tgt[256];
-  long tr = t->ops->copy_str_from_user(sym_tgt, user_tgt, sizeof(sym_tgt));
-  /* Deny by default: a target that does not fit the 256-byte copy (-ENAMETOOLONG)
-   * or cannot be read (-EFAULT) could still name /.ayana, so it is refused. */
-  if (tr < 0) return 1;
-  for (size_t i = 0; sym_tgt[i] != '\0'; i++) {
-    if ((i == 0u || sym_tgt[i - 1u] == '/') &&
-        ayana_strncmp(sym_tgt + i, ".ayana", 6u) == 0 &&
-        (sym_tgt[i + 6u] == '\0' || sym_tgt[i + 6u] == '/')) {
-      return 1;
+long symlink_target_check(struct ayana_thread *t, struct ayana_arena *ar, const char *user_tgt) {
+  char *tgt = (char *)ayana_arena_alloc(ar, SYMLINK_TARGET_MAX);
+  if (!tgt) return -E_NOMEM;
+  long rc = t->ops->copy_str_from_user(tgt, user_tgt, SYMLINK_TARGET_MAX);
+  if (rc > 0) rc = 0;
+  for (size_t i = 0; rc == 0 && tgt[i] != '\0'; i++) {
+    if ((i == 0u || tgt[i - 1u] == '/') &&
+        ayana_strncmp(tgt + i, ".ayana", 6u) == 0 &&
+        (tgt[i + 6u] == '\0' || tgt[i + 6u] == '/')) {
+      rc = -E_PERM;
     }
   }
-  return 0;
+  ayana_arena_free(ar, tgt, SYMLINK_TARGET_MAX);
+  return rc;
 }
 
 /* What a listing of / leaves out: Ayana's own folder, and the mount points of Android's own
@@ -2253,7 +2300,38 @@ static int parse_nonneg_fd_name(const char *s, uint64_t *out) {
   return 1;
 }
 
-enum { DIR_IS_ROOT = 1, DIR_IS_PROC_FD = 2 };
+enum { DIR_IS_ROOT = 1, DIR_IS_PROC_FD = 2, DIR_IS_PIDS = 3, DIR_IS_THREADS = 4 };
+
+/* See ayana_mount_table. The first process of a container is always there on Linux. Here every
+ * terminal has a first one of its own, and that of the oldest stands for it when number 1 has ended. */
+static __attribute__((noinline))
+uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t pid, int to_real) {
+  const struct ayana_min_ctx *ctx =
+      (const struct ayana_min_ctx *)(const void *)((const char *)mt - offsetof(struct ayana_min_ctx, mount));
+  struct ayana_sh_proc p;
+  if (!ctx->shstate.base) return 0u;
+  if (!to_real) return ayana_shstate_find_proc_by_rpid(&ctx->shstate, pid, &p) > 0 ? p.pid_virt : 0u;
+  if (ayana_shstate_find_proc_by_vpid(&ctx->shstate, pid, &p) > 0 &&
+      (pid != 1u || (p.flags & AYANA_SHPROC_F_ALIVE) != 0u)) {
+    return p.pid_real;
+  }
+  return (pid == 1u && ayana_shstate_next_proc(&ctx->shstate, ctx->pid_ns.ns_id, 0u, 0u, &p) > 0) ? p.pid_real : 0u;
+}
+
+/* Gives the entry of a process the number it has in the container; 0 if it is not one of its processes. */
+static __attribute__((noinline))
+int own_pid_entry(const struct ayana_min_ctx *ctx, char *name, uint32_t room, int *modified) {
+  uint32_t pid = ayana_mount_pid_name(name, (uint32_t)ayana_strnlen(name, room));
+  uint32_t v = map_pid(&ctx->mount, pid, 0), n = 0u;
+  if (v == 0u) return 0;
+  char d[12];
+  for (uint32_t u = v; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
+  if (v == pid || n + 1u > room) return 1;
+  for (uint32_t i = 0u; i < n; i++) name[i] = d[n - 1u - i];
+  name[n] = '\0';
+  *modified = 1;
+  return 1;
+}
 
 static __attribute__((noinline))
 int dir_kind(struct ayana_thread *t, const struct ayana_min_ctx *ctx, long fd) {
@@ -2263,6 +2341,10 @@ int dir_kind(struct ayana_thread *t, const struct ayana_min_ctx *ctx, long fd) {
   if (n <= 0) return 0;
   at[n] = '\0';
   if (is_proc_fd_dir_path(at)) return DIR_IS_PROC_FD;
+  if (ctx->shstate.base && ayana_strcmp(at, "/proc") == 0) return DIR_IS_PIDS;
+  if (ctx->shstate.base && ayana_strncmp(at, "/proc/", 6u) == 0 && n > 5 && ayana_strcmp(at + n - 5, "/task") == 0) {
+    return DIR_IS_THREADS;
+  }
   return (ctx->mount.active_ns && (ayana_strcmp(at, ctx->mount.root_real) == 0 ||
                                    ayana_strcmp(at, ctx->mount.root_kreal) == 0)) ? DIR_IS_ROOT : 0;
 }
@@ -2302,6 +2384,12 @@ long handle_getdents64(struct ayana_thread *t, struct ayana_min_ctx *ctx, const 
       if (own_fd || hidden_in_root(d_name)) {
         if (kind < 0) kind = dir_kind(t, ctx, fd);
         hide = (kind == (own_fd ? DIR_IS_PROC_FD : DIR_IS_ROOT));
+      }
+      if (!hide && kind != DIR_IS_PROC_FD && d_name[0] >= '1' && d_name[0] <= '9' && d_type == 4u /* DT_DIR */) {
+        if (kind < 0) kind = dir_kind(t, ctx, fd);
+        if (kind == DIR_IS_PIDS || kind == DIR_IS_THREADS) {
+          hide = !own_pid_entry(ctx, (char *)buf + in_pos + 19u, reclen - 19u, &modified) && kind == DIR_IS_PIDS;
+        }
       }
       if (!hide) {
         if (ctx->mount.active_ns && (d_type == 10u /* DT_LNK */ || d_type == 0u /* DT_UNKNOWN */) &&
@@ -2402,16 +2490,31 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 
   long dirfd = (long)(int32_t)args[0];
   const char *rpath = sc->tmp;
+  int own_number = 0;
   if (ctx->mount.active_ns) {
     struct ayana_mount_match m;
     int rc = ayana_mount_locate(&ctx->mount, dirfd, sc->tmp, AYANA_PATH_NOFOLLOW, sc, &m, t->ops->gate, &g_mnt_nrs);
     if (rc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rc; }
     dirfd = AT_FDCWD_VAL;
     rpath = sc->real;
+    own_number = ayana_strcmp(rpath, "/proc/self") == 0;
   }
 
-  long rn = t->ops->gate(NR_READLINKAT, dirfd, (long)(uintptr_t)rpath,
-                         (long)(uintptr_t)sc->tmp, (long)(sizeof(sc->tmp) - 1u), 0, 0);
+  long rn = 0;
+  if (own_number) {
+    char d[12];
+    uint32_t n = 0u;
+    for (uint32_t u = cur_pid(t, ctx)->pid_virt; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
+    while (n > 0u) sc->tmp[rn++] = d[--n];
+  } else {
+    rn = t->ops->gate(NR_READLINKAT, dirfd, (long)(uintptr_t)rpath,
+                      (long)(uintptr_t)sc->tmp, (long)(sizeof(sc->tmp) - 1u), 0, 0);
+    if (rn == (long)(sizeof(sc->tmp) - 1u)) { /* maybe longer: no path outside, only a text that somebody put into a link */
+      rn = t->ops->gate(NR_READLINKAT, dirfd, ctx->mount.active_ns ? (long)(uintptr_t)rpath : args[1], args[2], args[3], 0, 0);
+      ayana_arena_free(ar, sc, sizeof(*sc));
+      return rn;
+    }
+  }
   if (rn <= 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rn; }
   sc->tmp[rn] = '\0';
   if ((size_t)rn > HL_VPREFIX_E_LEN && ayana_strncmp(sc->tmp, HL_VPREFIX_E, HL_VPREFIX_E_LEN) == 0) {
@@ -3616,12 +3719,13 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         if ((nr == NR_UNLINKAT || nr == NR_RENAMEAT || nr == NR_RENAMEAT2) &&
             ayana_mount_is_mountpoint(&ctx->mount, cur->virt)) {
           rc = -E_BUSY;
-        } else if (nr == NR_SYMLINKAT &&
-                   ((m[i].flags & AYANA_MNT_F_SHARED_STORAGE) != 0u ||
-                    symlink_target_mentions_ayana(t, (const char *)(uintptr_t)args[0]))) {
+        } else if (nr == NR_SYMLINKAT && (m[i].flags & AYANA_MNT_F_SHARED_STORAGE) != 0u) {
           rc = -E_PERM;
         } else if ((m[i].flags & AYANA_MNT_F_RDONLY) != 0u && (d->flags & AYANA_SCF_DISK_MOD) != 0u) {
           rc = -E_ROFS;
+        } else if (nr == NR_SYMLINKAT) {
+          long tr = symlink_target_check(t, ar, (const char *)(uintptr_t)args[0]);
+          if (tr != 0) rc = tr;
         }
       }
       if (rc < 0) {
@@ -4588,6 +4692,18 @@ void reverse_unix_sockaddr_with_cap(struct ayana_thread *t, struct ayana_min_ctx
   }
 }
 
+/* Nobody but the kernel knows which two sockets belong together; a snapshot has
+ * to. */
+static __attribute__((noinline)) void label_pair(struct ayana_thread *t, const int fds[2]) {
+  uint64_t v = 0ULL;
+  if (t->ops->gate(278 /* getrandom */, (long)(uintptr_t)&v, sizeof(v), 0, 0, 0, 0) != (long)sizeof(v)) return;
+  v = AYANA_COLD_LABEL(v);
+  for (int i = 0; i < 2; i++, v |= 1ULL) {
+    t->ops->gate(208 /* setsockopt */, fds[i], 1 /* SOL_SOCKET */, AYANA_COLD_LABEL_OPT,
+                 (long)(uintptr_t)&v, sizeof(v), 0);
+  }
+}
+
 /* Rewrite outbound AF_UNIX sockaddr (abstract namespace & long path via
  * /proc/self/fd/<dir>/<base>, execution-model section 3.5). */
 static __attribute__((noinline))
@@ -4825,6 +4941,10 @@ static __attribute__((noinline))
 long handle_socket_port_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                             long nr, const long args[6], int *handled) {
   *handled = 0;
+  /* Android kills a process for the older call, which every libc uses; the newer
+   * one does the same. */
+  long accept_flags = (nr == NR_ACCEPT4) ? args[3] : 0;
+  if (nr == NR_ACCEPT) nr = NR_ACCEPT4;
   if (is_platform_blocked(t, nr)) {
     *handled = 1;
     return -E_NOSYS;
@@ -4969,13 +5089,13 @@ long handle_socket_port_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     return r;
   }
 
-  if (nr == NR_ACCEPT || nr == NR_ACCEPT4) {
+  if (nr == NR_ACCEPT4) {
     *handled = 1;
     uint32_t orig_cap = 0u;
     if (args[2] != 0L) {
       t->ops->copy_from_user(&orig_cap, (const void *)(uintptr_t)args[2], sizeof(orig_cap));
     }
-    long nfd = ayana_sig_program_gate(t, nr, fd, args[1], args[2], (nr == NR_ACCEPT4) ? args[3] : 0, 0, 0);
+    long nfd = ayana_sig_program_gate(t, nr, fd, args[1], args[2], accept_flags, 0, 0);
     if (nfd >= 0) {
       if (ayana_fd_check_new(&ctx->fd_policy, nfd) < 0) {
         t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
@@ -6767,10 +6887,38 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
         }
         ofd_record_new(ctx, (long)fds[0]);
         ofd_record_new(ctx, (long)fds[1]);
+        if (pair_arg == 3) label_pair(t, fds);
       }
     } else if (d->fd_out_kind == AYANA_FDOUT_RECVMSG && nr == NR_RECVMSG && args[1] != 0L) {
       ofd_record_scm_rights(t, ctx, args[1]);
     }
+  }
+  return r;
+}
+
+/* A socket gets a name again after a restore: `sa` is as the program sees it. Its
+ * file is still there, and only a new one can stand for the new socket. */
+long ayana_min_cold_name(struct ayana_thread *t, int bind, long fd, const void *sa, uint32_t len) {
+  long args[6] = { fd, (long)(uintptr_t)sa, (long)len, 0, 0, 0 };
+  struct ayana_sockaddr_un_u un;
+  uint32_t st[32], mode = 0u; /* struct stat */
+  ayana_memset(&un, 0, sizeof(un));
+  ayana_memcpy(&un, sa, (len < sizeof(un)) ? len : sizeof(un) - 1u);
+  int file = bind && un.sun_family == 1u && len > 2u && un.sun_path[0] != '\0';
+  if (file) {
+    long sargs[6] = { AT_FDCWD_VAL, (long)(uintptr_t)un.sun_path, (long)(uintptr_t)st, 0x100 /* NOFOLLOW */, 0, 0 };
+    if (ayana_engine_syscall(t, NR_NEWFSTATAT, sargs, 0ul) == 0) {
+      mode = st[4];
+      if ((mode & 0xf000u) != 0xc000u) return -98; /* EADDRINUSE */
+      long uargs[6] = { AT_FDCWD_VAL, (long)(uintptr_t)un.sun_path, 0, 0, 0, 0 };
+      long r = ayana_engine_syscall(t, NR_UNLINKAT, uargs, 0ul);
+      if (r < 0) return r;
+    }
+  }
+  long r = ayana_engine_syscall(t, bind ? NR_BIND : NR_CONNECT, args, 0ul);
+  if (r == 0 && mode != 0u) {
+    long cargs[6] = { AT_FDCWD_VAL, (long)(uintptr_t)un.sun_path, (long)(mode & 07777u), 0, 0, 0 };
+    (void)ayana_engine_syscall(t, 53 /* fchmodat */, cargs, 0ul);
   }
   return r;
 }

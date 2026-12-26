@@ -38,8 +38,11 @@ struct keeper_cold_ops {
   int  (*hold)(void *ud, uint32_t rpid, uint64_t starttime);
   void (*unhold)(void *ud, uint32_t rpid);
   int  (*held)(void *ud, uint32_t rpid);                /* as hold_state() */
-  /* Registers of a held process; -EBUSY when it has a tracer of its own. */
-  int  (*regs)(void *ud, uint32_t rpid, struct keeper_cold_regs *out);
+  /* Registers of one thread of a held process; -EBUSY when it has a tracer of its own. */
+  int  (*regs)(void *ud, uint32_t rpid, uint32_t tid, struct keeper_cold_regs *out);
+  /* Replace the address of a socket by the one the program gave it: ports and names
+   * that the container has for itself. Returns the length. NULL: there are none. */
+  uint32_t (*name)(void *ud, uint32_t proto, uint8_t *sa, uint32_t len, uint32_t cap);
 };
 
 struct keeper_cold;

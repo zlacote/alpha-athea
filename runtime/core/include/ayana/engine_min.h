@@ -21,6 +21,8 @@ struct ayana_vfork_ident {
   struct ayana_pid_state pid_ns;
 };
 
+struct ayana_stack_pool;
+
 struct ayana_min_setup_cfg {
   struct ayana_alloc_pool *pool;
   struct ayana_arena *arena;
@@ -65,6 +67,7 @@ struct ayana_min_setup_cfg {
   uint64_t *disp_table_rw;
   struct ayana_patch_table *patch_table;
   int (*patch_restore_range)(uint64_t addr, uint64_t len);
+  const struct ayana_stack_pool *stacks; /* of the process's threads; may be NULL */
 };
 
 struct ayana_cold_src;
@@ -78,6 +81,7 @@ struct ayana_cold_thread;
 void ayana_min_cold_publish(struct ayana_thread *t, struct ayana_cold_src *src);
 void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]);
 void ayana_min_cold_note_root_end(struct ayana_thread *t);
+long ayana_min_cold_name(struct ayana_thread *t, int bind, long fd, const void *sa, uint32_t len);
 long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *p,
                           const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,
                           const struct ayana_cold_thread *th, const char *exe, uint32_t exe_len,

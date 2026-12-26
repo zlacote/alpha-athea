@@ -78,6 +78,7 @@ struct ayana_thread {
   uint32_t wait_word; /* AYANA_WAIT_*: this thread's state for the keeper */
   uint32_t wait_word_pad;
   uint64_t trap_regs; /* the program's registers while the runtime serves its syscall (keeper reads it) */
+  uint64_t clear_tid; /* where the kernel writes 0 when this thread ends */
 };
 
 struct ayana_mem {

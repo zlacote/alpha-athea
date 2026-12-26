@@ -176,6 +176,43 @@ static int fd_strict(const struct ayana_cold_fd *f) {
   return (f->oflags & O_ACCMODE_V) != 0u && (f->oflags & O_PATH_V) == 0u;
 }
 
+/* The mapped part of a file that a program writes to through its memory: its
+ * times may be behind, so what is in it decides. */
+static int same_content(struct ayana_cold_env *e, long fd, const struct ayana_cold_vma *v) {
+  uint64_t mark = e->scratch_used, len = v->end - v->start, off = v->offset, h = 0ULL;
+  uint8_t *b = (uint8_t *)scratch(e, AYANA_COLD_HASH_PIECE);
+  int ok = b != NULL;
+  for (int more = 1; ok && more && len > 0ULL;) {
+    uint64_t want = len < AYANA_COLD_HASH_PIECE ? len : AYANA_COLD_HASH_PIECE, got = 0ULL;
+    while (got < want) {
+      long n = G(e, NR_PREAD64, fd, P(b + got), want - got, off + got, 0, 0);
+      if (n == -E_INTR) continue;
+      if (n < 0) ok = 0;
+      if (n <= 0) { more = 0; break; }
+      got += (uint64_t)n;
+    }
+    h = ayana_cold_hash_more(h, b, got);
+    off += got;
+    len -= got;
+  }
+  e->scratch_used = mark;
+  return ok && h == v->ctime_sec;
+}
+
+static long open_vma_file(struct ayana_cold_env *e, const struct ayana_cold_vma *v, const uint8_t *path) {
+  struct file_id id, is;
+  vma_id(v, &id);
+  int content = (v->flags & AYANA_COLD_VF_CONTENT) != 0u;
+  long fd = open_saved(e, path, v->path_len, content ? 2u /* O_RDWR */ : 0u, &id, !content);
+  if (fd < 0 || !content) return fd;
+  long r = file_id(e, fd, &is);
+  if (r < 0 || is.size != id.size || !same_content(e, fd, v)) {
+    G(e, NR_CLOSE, fd, 0, 0, 0, 0, 0);
+    return (r < 0) ? r : -E_IO;
+  }
+  return fd;
+}
+
 /* ---- Checks before anything is touched ------------------------------------ */
 
 static uint32_t files_unchanged(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp) {
@@ -190,7 +227,8 @@ static uint32_t files_unchanged(struct ayana_cold_env *e, const struct ayana_col
       ayana_memcpy(&v, pl, sizeof(v));
       if (v.kind != AYANA_COLD_VK_FILE) continue;
       vma_id(&v, &id);
-      fd = open_saved(e, pl + sizeof(v), v.path_len, O_PATH_V, &id, 1);
+      fd = (v.flags & AYANA_COLD_VF_CONTENT) ? open_vma_file(e, &v, pl + sizeof(v))
+                                             : open_saved(e, pl + sizeof(v), v.path_len, O_PATH_V, &id, 1);
     } else if (r.type == AYANA_COLD_R_FD) {
       struct ayana_cold_fd f;
       ayana_memcpy(&f, pl, sizeof(f));
@@ -583,10 +621,259 @@ static long reopen(struct ayana_cold_env *e, uint32_t from, uint32_t flags, uint
   return place(e, G(e, NR_OPENAT, AT_FDCWD_V, P(self), flags | O_CLOEXEC_V | O_NOCTTY_V, 0, 0, 0), to);
 }
 
+/* What the timer still had to go, less the time since the snapshot. */
+static long make_timer(struct ayana_cold_env *e, uint32_t at, uint32_t oflags, const uint8_t *more) {
+  struct ayana_cold_timer t;
+  ayana_memcpy(&t, more, sizeof(t));
+  long r = place(e, G(e, 85 /* timerfd_create */, t.clockid, (oflags & O_NONBLOCK_V) | O_CLOEXEC_V, 0, 0, 0, 0), at);
+  if (r < 0 || (t.left_ns == 0ULL && t.expired == 0u)) return r;
+  int64_t now[2] = { 0, 0 };
+  G(e, NR_CLOCK_GETTIME, 7 /* BOOTTIME */, P(now), 0, 0, 0, 0);
+  uint64_t gone = (uint64_t)now[0] * 1000000000ULL + (uint64_t)now[1] - e->plan.cont->boottime_ns;
+  uint64_t left = (t.expired == 0u && t.left_ns > gone) ? t.left_ns - gone : 1ULL;
+  uint64_t its[4] = { t.interval_ns / 1000000000ULL, t.interval_ns % 1000000000ULL,
+                      left / 1000000000ULL, left % 1000000000ULL };
+  r = G(e, 86 /* timerfd_settime */, at, 0, P(its), 0, 0, 0);
+  return (r < 0) ? r : 0;
+}
+
+/* ---- Sockets --------------------------------------------------------------- */
+
+#define SYS_SOCKET 198
+#define SYS_SOCKETPAIR 199
+#define SYS_BIND 200
+#define SYS_LISTEN 201
+#define SYS_CONNECT 203
+#define SYS_GETSOCKNAME 204
+#define SYS_SENDTO 206
+#define SYS_SETSOCKOPT 208
+#define SYS_GETSOCKOPT 209
+#define SYS_SHUTDOWN 210
+#define SYS_ACCEPT4 242
+#define SOCK_CLOEXEC_V 0x80000
+
+static const struct ayana_cold_sock *find_sock(struct ayana_cold_env *e, uint64_t ino, uint64_t label) {
+  uint64_t off = 0ULL;
+  struct ayana_cold_rec r;
+  const uint8_t *pl;
+  while (ayana_cold_next(e->meta, e->meta_len, &off, &r, &pl) == 1) {
+    if (r.type != AYANA_COLD_R_SOCK) continue;
+    const struct ayana_cold_sock *k = (const struct ayana_cold_sock *)(const void *)pl;
+    if (label != 0ULL ? (k->role == AYANA_COLD_SR_PAIR && k->label == label) : k->ino == ino) return k;
+  }
+  return NULL;
+}
+
+/* The open file a socket belongs to, if a process that comes back holds it, and
+ * the first such process. */
+static uint32_t sock_ofd(struct ayana_cold_env *e, uint64_t ino, uint32_t *holder) {
+  for (uint32_t i = 0u; i < e->plan.count; i++) {
+    const struct ayana_cold_plan_proc *pp = &e->plan.procs[i];
+    if (pp->action != AYANA_COLD_A_RESUME) continue;
+    uint64_t off = pp->rec_off;
+    struct ayana_cold_rec rec;
+    const uint8_t *pl;
+    while (off < pp->rec_end && ayana_cold_next(e->meta, pp->rec_end, &off, &rec, &pl) == 1) {
+      const struct ayana_cold_fd *f = (const struct ayana_cold_fd *)(const void *)pl;
+      if (rec.type != AYANA_COLD_R_FD || f->kind != AYANA_COLD_FK_SOCKET || f->ino != ino) continue;
+      if (holder) *holder = i;
+      return f->ofd;
+    }
+  }
+  return 0u;
+}
+
+static long set_opt(struct ayana_cold_env *e, long fd, int level, int name, const void *v, uint32_t len) {
+  return G(e, SYS_SETSOCKOPT, fd, level, name, P(v), len, 0);
+}
+
+static __attribute__((noinline))
+void sock_options(struct ayana_cold_env *e, long fd, const struct ayana_cold_sock *k) {
+  static const int8_t opts[][2] = AYANA_COLD_SOCK_OPTS;
+  for (uint32_t i = 0u; i < sizeof(opts) / sizeof(opts[0]); i++) {
+    int32_t on = (int32_t)((k->opts >> i) & 1u);
+    int inet = k->family == 2u || k->family == 10u;
+    if ((on || (opts[i][0] == 41 && opts[i][1] == 26)) && (opts[i][0] == 1 || inet)) {
+      (void)set_opt(e, fd, opts[i][0], opts[i][1], &on, sizeof(on));
+    }
+  }
+  for (int i = 0; i < 2; i++) { /* SO_SNDBUF, SO_RCVBUF: the kernel doubles what it is told */
+    uint32_t want = i ? k->rcvbuf : k->sndbuf, now = 0u, l = sizeof(now);
+    if (G(e, SYS_GETSOCKOPT, fd, 1, 7 + i, P(&now), P(&l), 0) != 0 || now == want || want == 0u) continue;
+    now = want / 2u;
+    (void)set_opt(e, fd, 1, 7 + i, &now, sizeof(now));
+  }
+  if ((k->rcvtimeo[0] | k->rcvtimeo[1]) != 0) (void)set_opt(e, fd, 1, 20, k->rcvtimeo, sizeof(k->rcvtimeo));
+  if ((k->sndtimeo[0] | k->sndtimeo[1]) != 0) (void)set_opt(e, fd, 1, 21, k->sndtimeo, sizeof(k->sndtimeo));
+}
+
+/* Hand one end what it had not read yet, by way of the other. */
+static __attribute__((noinline))
+long sock_unread(struct ayana_cold_env *e, const struct ayana_cold_sock *k, long other) {
+  if (k->data_len == 0u) return 0;
+  uint64_t mark = e->scratch_used;
+  uint8_t *d = (uint8_t *)scratch(e, k->data_len);
+  if (!d) return -E_NOMEM;
+  long r = pread_full(e, e->snap_fd, d, k->data_len, k->file_off);
+  if (r == 0 && ayana_cold_hash(d, k->data_len) != k->hash64) r = -E_IO;
+  uint32_t done = 0u, stream = (k->type == 1u);
+  while (r == 0 && done < k->data_len) {
+    uint32_t n = k->data_len - done;
+    if (!stream) {
+      uint32_t len = 0u;
+      if (n < 4u) { r = -E_IO; break; }
+      ayana_memcpy(&len, d + done, 4u);
+      done += 4u;
+      if (len > n - 4u) { r = -E_IO; break; }
+      n = len;
+    }
+    long w = G(e, SYS_SENDTO, other, P(d + done), n, 0x4040 /* DONTWAIT|NOSIGNAL */, 0, 0);
+    if (w < 0 || (stream && w == 0)) r = (w < 0) ? w : -E_IO;
+    else done += (uint32_t)w;
+  }
+  e->scratch_used = mark;
+  return r;
+}
+
+static __attribute__((noinline))
+long make_pair(struct ayana_cold_env *e, const struct ayana_cold_sock *a, uint32_t at) {
+  int32_t two[2] = { -1, -1 };
+  const struct ayana_cold_sock *b = find_sock(e, 0ULL, a->label ^ 1ULL);
+  uint32_t ofd = b ? sock_ofd(e, b->ino, NULL) : 0u;
+  long r = G(e, SYS_SOCKETPAIR, 1, a->type | SOCK_CLOEXEC_V, 0, P(two), 0, 0);
+  if (r < 0) return r;
+  r = sock_unread(e, a, two[1]);
+  if (r == 0 && ofd != 0u) r = sock_unread(e, b, two[0]);
+  sock_options(e, two[0], a);
+  (void)set_opt(e, two[0], 1, AYANA_COLD_LABEL_OPT, &a->label, sizeof(a->label));
+  if (a->shut != 0u) G(e, SYS_SHUTDOWN, two[0], (a->shut == 2u) ? 2 : 0, 0, 0, 0, 0);
+  if (ofd != 0u) {
+    sock_options(e, two[1], b);
+    (void)set_opt(e, two[1], 1, AYANA_COLD_LABEL_OPT, &b->label, sizeof(b->label));
+    if (b->shut != 0u) G(e, SYS_SHUTDOWN, two[1], (b->shut == 2u) ? 2 : 0, 0, 0, 0, 0);
+  }
+  long r1 = place(e, two[0], at);
+  long r2 = 0;
+  if (ofd != 0u) r2 = place(e, two[1], e->fd_base + ofd);
+  else G(e, NR_CLOSE, two[1], 0, 0, 0, 0, 0); /* whoever had it is gone */
+  return (r < 0) ? r : (r1 < 0) ? r1 : r2;
+}
+
+/* The network does not wait for anybody. What remains of a connection behaves as
+ * if the other side had reset it. */
+static __attribute__((noinline))
+long make_lost(struct ayana_cold_env *e, const struct ayana_cold_sock *k, uint32_t at) {
+  int32_t two[2] = { -1, -1 };
+  if (k->family == 2u || k->family == 10u) {
+    int32_t linger[2] = { 1, 0 };
+    uint8_t sa[28];
+    uint32_t len = (k->family == 2u) ? 16u : 28u;
+    ayana_memset(sa, 0, sizeof(sa));
+    sa[0] = (uint8_t)k->family;
+    if (k->family == 2u) { sa[4] = 127u; sa[7] = 1u; }
+    else sa[23] = 1u;
+    long l = G(e, SYS_SOCKET, k->family, 1 | SOCK_CLOEXEC_V, 0, 0, 0, 0);
+    long c = G(e, SYS_SOCKET, k->family, 1 | SOCK_CLOEXEC_V, 0, 0, 0, 0), s = -1;
+    if (l >= 0 && c >= 0 && G(e, SYS_BIND, l, P(sa), len, 0, 0, 0) == 0 && G(e, SYS_LISTEN, l, 1, 0, 0, 0, 0) == 0 &&
+        G(e, SYS_GETSOCKNAME, l, P(sa), P(&len), 0, 0, 0) == 0 && G(e, SYS_CONNECT, c, P(sa), len, 0, 0, 0) == 0) {
+      s = G(e, SYS_ACCEPT4, l, 0, 0, SOCK_CLOEXEC_V, 0, 0);
+    }
+    if (l >= 0) G(e, NR_CLOSE, l, 0, 0, 0, 0, 0);
+    if (s >= 0) {
+      (void)set_opt(e, s, 1, 13 /* SO_LINGER */, linger, sizeof(linger));
+      G(e, NR_CLOSE, s, 0, 0, 0, 0, 0);
+      return place(e, c, at);
+    }
+    if (c >= 0) G(e, NR_CLOSE, c, 0, 0, 0, 0, 0);
+  }
+  long r = G(e, SYS_SOCKETPAIR, 1, ((k->family == 1u) ? k->type : 1u) | SOCK_CLOEXEC_V, 0, P(two), 0, 0);
+  if (r < 0) return r;
+  G(e, NR_CLOSE, two[1], 0, 0, 0, 0, 0);
+  return place(e, two[0], at);
+}
+
+static __attribute__((noinline))
+long make_sock(struct ayana_cold_env *e, const struct ayana_cold_fd *f, uint32_t at) {
+  const struct ayana_cold_sock *k = find_sock(e, f->ino, 0ULL);
+  if (!k) return -E_IO;
+  long r = (k->role == AYANA_COLD_SR_PAIR) ? make_pair(e, k, at)
+           : (k->role == AYANA_COLD_SR_LOST)
+               ? make_lost(e, k, at)
+               : place(e, G(e, SYS_SOCKET, k->family, k->type | SOCK_CLOEXEC_V, k->proto, 0, 0, 0), at);
+  if (r == 0 && k->role != AYANA_COLD_SR_PAIR) sock_options(e, at, k);
+  return r;
+}
+
+/* Status flags of both ends of a pair, which are made at once. */
+static long sock_flags(struct ayana_cold_env *e, const struct ayana_cold_fd *f, uint32_t at) {
+  return ((f->oflags & O_NONBLOCK_V) == 0u) ? 0 : G(e, NR_FCNTL, at, 4 /* F_SETFL */, 2u | O_NONBLOCK_V, 0, 0, 0);
+}
+
+static __attribute__((noinline))
+long name_one(struct ayana_cold_env *e, long fd, const struct ayana_cold_sock *k) {
+  uint8_t sa[AYANA_COLD_SOCK_NAME + 16u];
+  uint32_t len = sizeof(sa), on = 1u, off = 0u;
+  int listens = (k->role == AYANA_COLD_SR_LISTEN), inet = (k->family == 2u || k->family == 10u);
+  /* Twice in one process: it has a name by now. */
+  if (k->family != 16u && G(e, SYS_GETSOCKNAME, fd, P(sa), P(&len), 0, 0, 0) == 0 && len > 2u &&
+      (!inet || sa[2] != 0u || sa[3] != 0u)) {
+    return 0;
+  }
+  ayana_memcpy(sa, k->local, k->local_len);
+  if (k->family == 16u) ayana_memset(sa + 4, 0, 4u); /* netlink: any number */
+  if (k->local_len > 2u && (!inet || sa[2] != 0u || sa[3] != 0u)) {
+    if (listens && inet) (void)set_opt(e, fd, 1, 2 /* SO_REUSEADDR */, &on, sizeof(on));
+    long r = e->hooks->name(e, 1, fd, sa, k->local_len);
+    /* A port that the kernel had chosen for something outgoing may be another. */
+    if (r < 0 && listens) return r;
+    if (listens && inet && (k->opts & AYANA_COLD_SO_REUSEADDR) == 0u) (void)set_opt(e, fd, 1, 2, &off, sizeof(off));
+  }
+  if (listens) return G(e, SYS_LISTEN, fd, k->backlog, 0, 0, 0, 0);
+  if (k->peer_len > 2u) (void)e->hooks->name(e, 0, fd, k->peer, k->peer_len); /* there may be no network now */
+  return 0;
+}
+
+/* Names belong to a process, so the first one that has the socket asks for them. */
+static __attribute__((noinline))
+long name_socks(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp) {
+  uint64_t off = pp->rec_off;
+  struct ayana_cold_rec rec;
+  const uint8_t *pl;
+  while (off < pp->rec_end && ayana_cold_next(e->meta, pp->rec_end, &off, &rec, &pl) == 1) {
+    const struct ayana_cold_fd *f = (const struct ayana_cold_fd *)(const void *)pl;
+    uint32_t holder = 0u;
+    if (rec.type != AYANA_COLD_R_FD || f->kind != AYANA_COLD_FK_SOCKET) continue;
+    const struct ayana_cold_sock *k = find_sock(e, f->ino, 0ULL);
+    if (!k || (k->role != AYANA_COLD_SR_FREE && k->role != AYANA_COLD_SR_LISTEN)) continue;
+    (void)sock_ofd(e, f->ino, &holder);
+    if (holder != e->self) continue;
+    long r = name_one(e, f->fd, k);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
 static long open_one(struct ayana_cold_env *e, const struct ayana_cold_fd *f, const uint8_t *path) {
   uint32_t at = e->fd_base + f->ofd;
+  uint32_t nb = (f->oflags & O_NONBLOCK_V) | O_CLOEXEC_V;
   long r;
-  if (fd_open(e, at)) return 0; /* shared with a descriptor seen before */
+  if (fd_open(e, at)) { /* shared with a descriptor seen before, or the other end of one */
+    return (f->kind == AYANA_COLD_FK_SOCKET) ? sock_flags(e, f, at) : 0;
+  }
+  switch (f->kind) {
+    case AYANA_COLD_FK_EPOLL: return place(e, G(e, 20 /* epoll_create1 */, O_CLOEXEC_V, 0, 0, 0, 0, 0), at);
+    case AYANA_COLD_FK_EVENTFD:
+      r = place(e, G(e, 19 /* eventfd2 */, 0, nb | (f->size ? 1u : 0u), 0, 0, 0, 0), at);
+      if (r == 0 && f->pos != 0ULL) r = G(e, NR_WRITE, at, P(&f->pos), 8, 0, 0, 0);
+      return (r < 0) ? r : 0;
+    case AYANA_COLD_FK_TIMERFD: return make_timer(e, at, f->oflags, path);
+    case AYANA_COLD_FK_SIGNALFD: return place(e, G(e, 74 /* signalfd4 */, -1, P(&f->pos), 8, nb, 0, 0), at);
+    case AYANA_COLD_FK_SOCKET:
+      r = make_sock(e, f, at);
+      return (r < 0) ? r : sock_flags(e, f, at);
+    case AYANA_COLD_FK_PIDFD: return 0; /* nobody is there yet: take_fds() */
+    default: break;
+  }
   if (f->kind == AYANA_COLD_FK_FILE) {
     struct file_id id;
     fd_id(f, &id);
@@ -655,6 +942,84 @@ static long open_all(struct ayana_cold_env *e) {
   return 0;
 }
 
+/* A handle on a process: on one that is back, or, for one that was gone already,
+ * on somebody who is gone as well. */
+static long make_pidfd(struct ayana_cold_env *e, const struct ayana_cold_fd *f, uint32_t to) {
+  uint32_t pid = 0u;
+  for (uint32_t i = 0u; i < e->plan.count; i++) {
+    if (e->plan.procs[i].p->vpid == (uint32_t)f->pos && f->pos != 0ULL) pid = e->share->p[i].pid;
+  }
+  long mine = 0;
+  if (pid == 0u) {
+    mine = G(e, 220 /* clone */, 0, 0, 0, 0, 0, 0);
+    if (mine == 0) for (;;) G(e, NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+    if (mine < 0) return mine;
+    pid = (uint32_t)mine;
+  }
+  long r = G(e, 434 /* pidfd_open */, pid, f->oflags & O_NONBLOCK_V, 0, 0, 0, 0);
+  int32_t st = 0;
+  while (mine > 0 && G(e, NR_WAIT4, mine, P(&st), 0x40000000 /* __WALL */, 0, 0, 0) == -E_INTR) {}
+  if (r < 0) return r;
+  if ((uint32_t)r == to) return f->cloexec ? 0 : G(e, NR_FCNTL, to, 2 /* F_SETFD */, 0, 0, 0, 0);
+  long d = G(e, NR_DUP3, r, to, f->cloexec ? O_CLOEXEC_V : 0u, 0, 0, 0);
+  G(e, NR_CLOSE, r, 0, 0, 0, 0, 0);
+  return (d < 0) ? d : 0;
+}
+
+static __attribute__((noinline))
+long watch_again(struct ayana_cold_env *e, const struct ayana_cold_fd *f, const uint8_t *more) {
+#if defined(__x86_64__)
+  struct __attribute__((packed)) { uint32_t events; uint64_t data; } ev; /* host tests */
+#else
+  struct { uint32_t events; uint64_t data; } ev;
+#endif
+  for (uint32_t i = 0u; i < f->path_len / sizeof(struct ayana_cold_watch); i++) {
+    struct ayana_cold_watch w;
+    ayana_memcpy(&w, more + i * sizeof(w), sizeof(w));
+    ayana_memset(&ev, 0, sizeof(ev));
+    ev.events = w.events;
+    ev.data = w.data;
+    long r = G(e, 21 /* epoll_ctl */, f->fd, 1 /* ADD */, w.fd, P(&ev), 0, 0);
+    if (r < 0 && r != -17L /* EEXIST: the set is shared, and another did it */) return r;
+  }
+  return 0;
+}
+
+static __attribute__((noinline))
+long lock_again(struct ayana_cold_env *e, const uint8_t *pl) {
+  struct ayana_cold_lock l;
+  ayana_memcpy(&l, pl, sizeof(l));
+  if (l.kind == AYANA_COLD_LK_FLOCK) {
+    return G(e, 32 /* flock */, l.fd, (l.write ? 2 : 1) | 4 /* LOCK_NB */, 0, 0, 0, 0);
+  }
+  struct { int16_t type, whence; int32_t pad0; int64_t start, len; int32_t pid, pad1; } fl;
+  ayana_memset(&fl, 0, sizeof(fl));
+  fl.type = l.write ? 1 : 0; /* F_WRLCK, F_RDLCK */
+  fl.start = (int64_t)l.start;
+  fl.len = (int64_t)l.len;
+  return G(e, NR_FCNTL, l.fd, (l.kind == AYANA_COLD_LK_OFD) ? 37 /* F_OFD_SETLK */ : 6 /* F_SETLK */, P(&fl), 0, 0, 0);
+}
+
+/* Locks, and with locks_only == 0 all that can be done only when every descriptor
+ * has its number again. */
+static __attribute__((noinline))
+long join_fds(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp, int locks_only) {
+  uint64_t off = pp->rec_off;
+  struct ayana_cold_rec rec;
+  const uint8_t *pl;
+  long r = 0;
+  while (r >= 0 && off < pp->rec_end && ayana_cold_next(e->meta, pp->rec_end, &off, &rec, &pl) == 1) {
+    if (rec.type == AYANA_COLD_R_LOCK) {
+      r = lock_again(e, pl);
+    } else if (rec.type == AYANA_COLD_R_FD && !locks_only) {
+      struct ayana_cold_fd f;
+      ayana_memcpy(&f, pl, sizeof(f));
+      if (f.kind == AYANA_COLD_FK_EPOLL) r = watch_again(e, &f, pl + sizeof(f));
+    }
+  }
+  return (r < 0) ? r : 0;
+}
+
 /* Give this process its own numbers and drop everything else below the
  * runtime's reserved range. */
 static long take_fds(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp) {
@@ -668,11 +1033,13 @@ static long take_fds(struct ayana_cold_env *e, const struct ayana_cold_plan_proc
     ayana_memcpy(&f, pl, sizeof(f));
     for (; next < (uint32_t)f.fd; next++) G(e, NR_CLOSE, next, 0, 0, 0, 0, 0);
     next = (uint32_t)f.fd + 1u;
-    long r = G(e, NR_DUP3, e->fd_base + f.ofd, f.fd, f.cloexec ? O_CLOEXEC_V : 0u, 0, 0, 0);
+    long r = (f.kind == AYANA_COLD_FK_PIDFD)
+                 ? make_pidfd(e, &f, (uint32_t)f.fd)
+                 : G(e, NR_DUP3, e->fd_base + f.ofd, f.fd, f.cloexec ? O_CLOEXEC_V : 0u, 0, 0, 0);
     if (r < 0) return r;
   }
   for (; next < e->fd_base; next++) G(e, NR_CLOSE, next, 0, 0, 0, 0, 0);
-  return 0;
+  return join_fds(e, pp, 0);
 }
 
 static void drop_parked_fds(struct ayana_cold_env *e) {
@@ -717,9 +1084,7 @@ static long map_one(struct ayana_cold_env *e, const struct ayana_cold_vma *v, co
     r = G(e, NR_MMAP, want, len, v->prot, flags, -1, 0);
     return (r == want) ? 0 : (r < 0 ? r : -E_IO);
   }
-  struct file_id id;
-  vma_id(v, &id);
-  long fd = open_saved(e, path, v->path_len, 0u, &id, 1);
+  long fd = open_vma_file(e, v, path);
   if (fd < 0) return fd;
   flags |= (v->flags & AYANA_COLD_VF_SHARED) ? MAP_SHARED_V : MAP_PRIVATE_V;
   r = G(e, NR_MMAP, want, len, v->prot, flags, fd, v->offset);
@@ -846,6 +1211,31 @@ long set_attributes(struct ayana_cold_env *e, const struct ayana_cold_plan_proc 
   return 0;
 }
 
+/* The threads besides the process's own. Only in memory that is complete. */
+static __attribute__((noinline))
+long build_threads(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp) {
+  uint64_t off = pp->rec_off, gpr[AYANA_COLD_GPR_COUNT], tls = 0ULL;
+  const uint8_t *fp = NULL, *pl;
+  struct ayana_cold_thread th;
+  struct ayana_cold_rec rec;
+  uint32_t n = 0u, have = 0u;
+  while (off < pp->rec_end && ayana_cold_next(e->meta, pp->rec_end, &off, &rec, &pl) == 1) {
+    if (rec.type == AYANA_COLD_R_THREAD) {
+      ayana_memcpy(&th, pl, sizeof(th));
+      n++;
+      have = 0u;
+    } else if (rec.type == AYANA_COLD_R_REGSET && n > 1u) {
+      if (rec.sub == AYANA_COLD_NT_PRSTATUS) ayana_memcpy(gpr, pl, sizeof(gpr));
+      else if (rec.sub == AYANA_COLD_NT_PRFPREG) fp = pl;
+      else ayana_memcpy(&tls, pl, sizeof(tls));
+      if (++have != 3u) continue;
+      long r = e->hooks->thread(e, &th, gpr, fp, tls);
+      if (r < 0) return r;
+    }
+  }
+  return 0;
+}
+
 static __attribute__((noinline))
 long build_process(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp) {
   uint64_t l1, l2, l3, l4, l5;
@@ -863,6 +1253,8 @@ long build_process(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *
   if (r == 0) r = build_memory(e, pp);
   if (r == 0) r = take_fds(e, pp);
   if (r == 0) r = e->hooks->attach_state(e);
+  if (r == 0) r = name_socks(e, pp);
+  if (r == 0) r = build_threads(e, pp);
   return r;
 }
 
@@ -1006,6 +1398,8 @@ static __attribute__((noinline)) void start(struct ayana_cold_env *e, const stru
   ayana_memcpy(&tls, find_rec(e, me, AYANA_COLD_R_REGSET, AYANA_COLD_NT_ARM_TLS, &n), sizeof(tls));
   ayana_memcpy(&th, find_rec(e, me, AYANA_COLD_R_THREAD, 0u, &n), sizeof(th));
   drop_parked_fds(e);
+  /* Closing any descriptor of a file ended this process's locks on it. */
+  (void)join_fds(e, me, 1);
   /* Signals are blocked until the registers are loaded, so these wait. */
   if ((p->flags & AYANA_COLD_PF_SIGCHLD) != 0u) G(e, NR_KILL, self, SIGCHLD_V, 0, 0, 0, 0);
   if ((p->flags & AYANA_COLD_PF_CTTY) != 0u && p->ktpgid != 0u && p->kpgid == p->ktpgid) {

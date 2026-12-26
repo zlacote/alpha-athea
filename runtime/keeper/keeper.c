@@ -208,7 +208,7 @@ enum trace_cmd_kind {
   TCMD_VPOKE       = 9,
   TCMD_VSETOPTS    = 10,
   TCMD_VSETSIGINFO = 11,
-  TCMD_COLD_REGS   = 12, /* registers of a held process (section 9) */
+  TCMD_COLD_REGS   = 12, /* registers of a thread, arg0, of a held process (section 9) */
   TCMD_HOLD        = 20, /* flags = HOLD_R_*, arg0 = start time */
   TCMD_UNHOLD      = 21, /* flags = HOLD_R_* */
   TCMD_HELD        = 22, /* the answer is that of hold_state() */
@@ -1609,7 +1609,7 @@ static void *tracer_thread_main(void *arg) {
       } else if (cmd.kind == TCMD_COLD_REGS && cmd.pid_real > 0u) {
         if (slot >= 0 && table[slot].active && table[slot].pid_real == cmd.pid_real) ack = -EBUSY;
         else if (hold_state(hs, cmd.pid_real) <= 0) ack = -ESRCH;
-        else ack = tracer_read_cold_regs((pid_t)cmd.pid_real, &k->cold_regs);
+        else ack = tracer_read_cold_regs((pid_t)cmd.arg0, &k->cold_regs);
       } else if (cmd.kind == TCMD_VPOKE && cmd.pid_real > 0u) {
         if (slot < 0 || !table[slot].active || table[slot].pid_real != cmd.pid_real) {
           ack = -ESRCH;
@@ -3837,6 +3837,8 @@ static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, u
   struct keeper_proc_slot *ps = &k->procs[slot];
   if (!ps->in_use) {
     uint32_t vpid = alloc_unique_vpid(k, pid_virt_req ? pid_virt_req : pid_real, 1u);
+    /* Whoever had the number before has ended, and must not be found under it any more. */
+    for (uint32_t i = 0u; i < k->procs_cap; i++) if (k->procs[i].in_use && k->procs[i].pid_virt == vpid) k->procs[i].pid_virt = 0u;
     memset(ps, 0, sizeof(*ps));
     ps->in_use = 1;
     ps->reserver_cfd = -1;
@@ -4635,15 +4637,42 @@ static int cold_op_held(void *ud, uint32_t rpid) {
   return (rc == -ETIMEDOUT) ? 0 : rc;
 }
 
-static int cold_op_regs(void *ud, uint32_t rpid, struct keeper_cold_regs *out) {
+static int cold_op_regs(void *ud, uint32_t rpid, uint32_t tid, struct keeper_cold_regs *out) {
   struct keeper_ctx *k = (struct keeper_ctx *)ud;
-  int rc = keeper_tracer_rpc(k, TCMD_COLD_REGS, rpid, 0u, 0ULL, 0ULL);
+  int rc = keeper_tracer_rpc(k, TCMD_COLD_REGS, rpid, 0u, tid, 0ULL);
   if (rc == 0) *out = k->cold_regs;
   return rc;
 }
 
+static uint32_t cold_op_name(void *ud, uint32_t proto, uint8_t *sa, uint32_t len, uint32_t cap) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  uint16_t fam;
+  memcpy(&fam, sa, 2u);
+  if ((fam == AF_INET && len >= 16u) || (fam == AF_INET6 && len >= 24u)) {
+    uint16_t port = (uint16_t)((sa[2] << 8) | sa[3]);
+    for (uint32_t i = 0u; i < k->ports_cap && port != 0u; i++) {
+      const struct ayana_sh_port *r = &k->ports[i].row;
+      if (!k->ports[i].in_use || r->real_port != port || r->proto != proto) continue;
+      sa[2] = (uint8_t)(r->virt_port >> 8);
+      sa[3] = (uint8_t)r->virt_port;
+      break;
+    }
+  } else if (fam == AF_UNIX && len > 3u && sa[2] == 0u) {
+    for (uint32_t i = 0u; i < k->unix_cap; i++) {
+      const struct ayana_sh_unix *r = &k->unix_socks[i].row;
+      if (!k->unix_socks[i].in_use || r->real_len != len - 3u || memcmp(r->real_name, sa + 3, r->real_len) != 0 ||
+          3u + r->virt_len > cap) {
+        continue;
+      }
+      memcpy(sa + 3, r->virt_name, r->virt_len);
+      return 3u + r->virt_len;
+    }
+  }
+  return len;
+}
+
 static struct keeper_cold *keeper_cold_collect(struct keeper_ctx *k, uint32_t gen, uint32_t caller_rpid) {
-  struct keeper_cold_ops ops = { k, cold_op_hold, cold_op_unhold, cold_op_held, cold_op_regs };
+  struct keeper_cold_ops ops = { k, cold_op_hold, cold_op_unhold, cold_op_held, cold_op_regs, cold_op_name };
   struct keeper_cold *cs = keeper_cold_begin(k->root_real, k->state_fd, gen, &ops);
   if (!cs) return NULL;
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
@@ -5201,12 +5230,16 @@ static uint32_t proc_path_pid(const char *path) {
 /* The process with that number. Its parent may have seen its end before the news of it came here:
  * the kernel is asked too. */
 static const struct keeper_proc_slot *proc_slot_of(const struct keeper_ctx *k, uint32_t vpid) {
+  const struct keeper_proc_slot *oldest = NULL;
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
     const struct keeper_proc_slot *ps = &k->procs[i];
     if (ps->in_use && ps->pid_virt == vpid && (ps->flags & (AYANA_SHPROC_F_ALIVE | AYANA_SHPROC_F_ZOMBIE)) != 0u &&
         ((pid_t)ps->pid_real <= 0 || kill((pid_t)ps->pid_real, 0) == 0 || errno != ESRCH)) return ps;
+    /* Number 1 is always there, as for the paths of the runtime (map_pid). */
+    if (vpid == 1u && ps->in_use && (ps->flags & AYANA_SHPROC_F_ALIVE) != 0u &&
+        (!oldest || ps->pid_virt < oldest->pid_virt)) oldest = ps;
   }
-  return NULL;
+  return oldest;
 }
 
 /* Is that number a thread of the process that asks? Linux shows it under its own number too. */

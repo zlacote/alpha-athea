@@ -288,11 +288,57 @@ long ayana_mount_normalize(const char *raw_path,
   return append_norm_components(raw_path, out, out_cap, &pos, min_pos);
 }
 
-int ayana_mount_resolve_abs(const struct ayana_mount_table *mt,
-                            const char *norm_vpath,
-                            char *out_real,
-                            uint32_t out_cap,
-                            struct ayana_mount_match *out_match) {
+uint32_t ayana_mount_pid_name(const char *name, uint32_t len) {
+  uint32_t v = 0u;
+  if (len == 0u || len > 9u || name[0] == '0') return 0u;
+  for (uint32_t i = 0u; i < len; i++) {
+    if (name[i] < '0' || name[i] > '9') return 0u;
+    v = v * 10u + (uint32_t)(name[i] - '0');
+  }
+  return v;
+}
+
+/* Puts the number the other side knows into /proc/<pid> and /proc/<pid>/task/<pid>. */
+static __attribute__((noinline))
+long map_proc_pid(const struct ayana_mount_table *mt, char *path, uint32_t cap, int to_real) {
+  uint32_t len = (uint32_t)ayana_strlen(path), at = 6u, e = 6u, pid = 0u, other = 0u;
+  for (int round = 0; round < 2; round++, at = e = e + 6u) {
+    while (path[e] && path[e] != '/') e++;
+    uint32_t v = ayana_mount_pid_name(path + at, e - at);
+    if (round == 0) {
+      if (v == 0u || (other = mt->pid_map(mt, v, to_real)) == 0u || other == v) break;
+      pid = v;
+    } else if (v != pid) {
+      break;
+    }
+    char d[12];
+    uint32_t n = 0u;
+    for (uint32_t u = other; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
+    if (len - (e - at) + n + 1u > cap) return -E_NAMETOOLONG;
+    ayana_memmove(path + at + n, path + e, len - e + 1u);
+    len = len - (e - at) + n;
+    e = at + n;
+    while (n > 0u) path[at++] = d[--n];
+    if (ayana_strncmp(path + e, "/task/", 6u) != 0) break;
+  }
+  return (long)len;
+}
+
+static int resolve_row(const struct ayana_mount_table *mt, const char *norm_vpath, char *out_real, uint32_t out_cap,
+                       struct ayana_mount_match *out_match);
+
+int ayana_mount_resolve_abs(const struct ayana_mount_table *mt, const char *norm_vpath, char *out_real,
+                            uint32_t out_cap, struct ayana_mount_match *out_match) {
+  int r = resolve_row(mt, norm_vpath, out_real, out_cap, out_match);
+  if (r > 0 && mt->pid_map && ayana_strncmp(out_real, "/proc/", 6u) == 0) {
+    long n = map_proc_pid(mt, out_real, out_cap, 1);
+    if (n < 0) return (int)n;
+  }
+  return r;
+}
+
+static int resolve_row(const struct ayana_mount_table *mt, const char *norm_vpath, char *out_real, uint32_t out_cap,
+                       struct ayana_mount_match *out_match) {
   if (!mt || !mt->active_ns) return 0;
   if (!norm_vpath || norm_vpath[0] != '/' || !out_real || out_cap < 2u) return -E_INVAL;
 
@@ -415,6 +461,9 @@ long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
     ayana_memcpy(out_virt, real_path, real_len);
     out_virt[real_len] = '\0';
     res = (long)real_len;
+    if (mt->pid_map && ayana_strncmp(out_virt, "/proc/", 6u) == 0 && (res = map_proc_pid(mt, out_virt, out_cap, 0)) < 0) {
+      return res;
+    }
   }
 
   if (mt->chroot_prefix[0] == '/' && mt->chroot_prefix[1] != '\0' && res > 0) {
@@ -561,6 +610,8 @@ long ayana_mount_open_in_root(const struct ayana_mount_table *mt, long dirfd, co
   rc = ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), &m);
   if (rc < 0) return rc;
   if (!m.is_root) return -E_AGAIN;
+  const uint64_t changes = O_WRONLY_V | O_RDWR_V | O_CREAT_V | O_TRUNC_V;
+  if ((m.flags & AYANA_MNT_F_RDONLY) != 0u && (flags & changes) != 0ULL) return -E_AGAIN; /* judged once found */
   const char *rel = path_from_root(raw_path, shape, sc);
   if (!rel) return -E_NAMETOOLONG;
   long fd = open_in_root(mt, rel, flags, mode, 0ULL, gate, nrs);
@@ -731,6 +782,7 @@ static long locate_by_steps(const struct ayana_mount_table *mt, const char *raw_
       continue; /* the last one may be missing: the call itself says so, or makes it */
     }
     if (++hops > 40u) return -E_LOOP;
+    if (n >= (long)(sizeof(sc->real) - 1u)) return -E_NAMETOOLONG;
     if (m.kind != AYANA_MNT_DIR && sc->real[0] == '/') {
       sc->real[n] = '\0';
       size_t room = (size_t)(rest - sc->cwd);

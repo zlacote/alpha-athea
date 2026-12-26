@@ -14,7 +14,7 @@
 /* Slot fields that start_aarch64.S reads and writes; checked against the
  * structure below, so the assembly cannot drift from the C layout. */
 #define AYANA_SLOT_TID_REAL_OFF      8916
-#define AYANA_SLOT_SAVED_RET_PC_OFF  9152
+#define AYANA_SLOT_SAVED_RET_PC_OFF  9160
 #define AYANA_POOL_LIVE_OFF          0x30
 #define AYANA_POOL_ONLY_OFF          0x34
 #define AYANA_POOL_HINT_OFF          0x38
@@ -41,6 +41,11 @@
 #define AYANA_SLOT_MAGIC       0x534c4f54u                 /* "SLOT" */
 #define AYANA_SLOT_NONE        0xffffffffu
 
+#define AYANA_BEGIN_NOW        0u
+#define AYANA_BEGIN_NUMBERED   1u /* its creator finds a number for it */
+#define AYANA_BEGIN_RESTORED   2u /* on its way to the point where it was saved */
+#define AYANA_BEGIN_READY      3u /* there, and waiting for all the others */
+
 typedef long (*ayana_mprotect_fn)(void *addr, uint64_t len, int prot);
 
 struct ayana_thread_slot {
@@ -60,7 +65,7 @@ struct ayana_thread_slot {
   uint64_t saved_ret_pc;
   uint64_t stub_arg0;        /* x0 of the syscall a patched site makes, for a restart */
   int32_t  keeper_rfd;
-  int32_t  keeper_rfd_pad;
+  uint32_t begin;            /* AYANA_BEGIN_*: what a new thread waits for */
   struct ayana_vfork_ident vfork_ident;
 };
 
@@ -75,8 +80,8 @@ _Static_assert(offsetof(struct ayana_thread_slot, thread) + offsetof(struct ayan
 _Static_assert(offsetof(struct ayana_thread_slot, saved_ret_pc) == AYANA_SLOT_SAVED_RET_PC_OFF, "slot saved_ret_pc offset");
 _Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
 _Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
-_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9168u, "slot keeper_rfd offset");
-_Static_assert(sizeof(struct ayana_thread_slot) == 9176u + sizeof(struct ayana_vfork_ident), "slot exact size");
+_Static_assert(offsetof(struct ayana_thread_slot, keeper_rfd) == 9176u, "slot keeper_rfd offset");
+_Static_assert(sizeof(struct ayana_thread_slot) == 9184u + sizeof(struct ayana_vfork_ident), "slot exact size");
 _Static_assert(sizeof(struct ayana_thread_slot) <= 0x3000u, "slot leaves room for the capture record (cold.h)");
 #endif
 
@@ -91,6 +96,7 @@ struct ayana_stack_pool {
   uint32_t live;  /* slots in use */
   uint32_t only;  /* the one slot in use, + 1; 0: ask the kernel which thread this is */
   uint32_t slot_hint[1u << AYANA_SLOT_HINT_BITS]; /* by thread number: where its slot, + 1, was last */
+  uint32_t renumbered; /* some thread goes by another number than the kernel's */
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -118,6 +124,13 @@ struct ayana_thread_slot *ayana_stacks_from_sp(const struct ayana_stack_pool *sp
                                                uint64_t ptr);
 
 struct ayana_thread_slot *ayana_stacks_find_by_tid(const struct ayana_stack_pool *sp, uint32_t tid_real);
+
+/* Threads that came back from a snapshot keep their numbers, which the kernel
+ * may give to others now. The real number behind one, or 0; and a number for a
+ * new thread that nobody in the process goes by. */
+uint32_t ayana_stacks_tid_v2r(const struct ayana_stack_pool *sp, uint32_t tid_virt);
+uint32_t ayana_stacks_new_tid(const struct ayana_stack_pool *sp, uint32_t tid_real);
+
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
                             struct ayana_thread_slot *keep_slot);
 

@@ -24,3 +24,14 @@ cd /proc/self/../../tmp/x && cat f; cd /tmp; cat /proc/self/cwd/x/f; cat /proc/s
 echo "== another root"
 mkdir -p /tmp/jail/etc /tmp/jail/in; echo inner > /tmp/jail/etc/v; ln -s /etc/v /tmp/jail/v; ln -s /in /tmp/jail/etc/in; echo deep > /tmp/jail/in/w
 /root/inroot /tmp/jail /v /etc/../../etc/v /etc/../v /etc/in/w /etc/in/../v /tmp/x/f
+echo "== long links"
+cd /tmp
+for n in 1 255 1000 3000 4094 4095 4096 5000; do
+  python3 -S -c '
+import os, sys
+n = int(sys.argv[1]); p = "x/" * (n // 2) + "y" * (n % 2)
+try:
+    os.symlink(p, "/tmp/long"); print(n, len(os.readlink("/tmp/long")), os.readlink("/tmp/long") == p, os.lstat("/tmp/long").st_size)
+    os.unlink("/tmp/long")
+except OSError as e: print(n, e.errno)' $n
+done

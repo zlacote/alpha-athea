@@ -28,13 +28,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -139,11 +143,66 @@ static void *map_at(uint64_t a, size_t n) {
 }
 
 #define HEAP_AT 0x200000000000ULL
+#define THREADS_AT 0x210000000000ULL
+
+static int idle_thread(void *a) {
+  prctl(PR_SET_NAME, (const char *)a, 0, 0, 0);
+  for (;;) syscall(SYS_pause);
+  return 0;
+}
+
+/* Threads with a slot each; the later one has the lower number inside. */
+static void more_threads(uint8_t *slots, uint32_t n, uint32_t with_slot) {
+  static const char *const names[] = { "worker-a", "worker-b" };
+  uint8_t *st = (uint8_t *)map_at(THREADS_AT, 0x10000u * n);
+  for (uint32_t i = 0u; i < n; i++) {
+    int tid = clone(idle_thread, st + 0x10000u * (i + 1u),
+                    CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM,
+                    (void *)(uintptr_t)names[i & 1u]);
+    char path[64], name[32] = "";
+    snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+    while (strncmp(name, "worker", 6) != 0) {
+      int fd = open(path, O_RDONLY);
+      ssize_t r = read(fd, name, sizeof(name) - 1u);
+      (void)r;
+      close(fd);
+    }
+    if (i >= with_slot) continue;
+    struct ayana_thread_slot *sl =
+        (struct ayana_thread_slot *)(void *)(slots + (i + 1u) * AYANA_SLOT_STRIDE + AYANA_SLOT_META_OFF);
+    sl->magic = AYANA_SLOT_MAGIC;
+    sl->in_use = 1u;
+    sl->thread.tid_real = (uint32_t)tid;
+    sl->thread.tid_virt = 50u - i;
+    sl->thread.clear_tid = THREADS_AT + 16u * i;
+    sl->sig.virt_mask = 0x100ULL << i;
+    g_pool.carved = i + 2u;
+  }
+}
+
+/* One of each: 8 epoll, 9 eventfd, 10 timerfd, 11 signalfd, 12 pidfd. */
+static int open_special(void) {
+  if (epoll_create1(EPOLL_CLOEXEC) != 8 || eventfd(5, EFD_NONBLOCK) != 9) return 20;
+  if (timerfd_create(CLOCK_MONOTONIC, 0) != 10) return 21;
+  struct itimerspec it = { { 2, 0 }, { 1000, 500 } };
+  timerfd_settime(10, 0, &it, NULL);
+  sigset_t s;
+  sigemptyset(&s); sigaddset(&s, SIGUSR2);
+  if (signalfd(-1, &s, 0) != 11 || syscall(SYS_pidfd_open, getpid(), 0) != 12) return 22;
+  if (eventfd(3, EFD_SEMAPHORE) != 13) return 23;
+  struct epoll_event ev = { EPOLLIN | EPOLLET, { .u64 = 0x1122334455667788ULL } };
+  if (epoll_ctl(8, EPOLL_CTL_ADD, 9, &ev) != 0) return 24;
+  ev.events = EPOLLIN; ev.data.u64 = 6u;
+  if (epoll_ctl(8, EPOLL_CTL_ADD, 6, &ev) != 0) return 25;
+  struct flock fl = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = 100, .l_len = 10 };
+  if (fcntl(0, F_SETLK, &fl) != 0 || flock(3, LOCK_EX) != 0) return 26;
+  return 0;
+}
 
 static int child_main(const char *mode, const char *root) {
   int pg = getpagesize();
   struct ayana_header_page *h = (struct ayana_header_page *)map_at(AYANA_HEADER_ADDR_64, 0x8000);
-  uint8_t *slot = (uint8_t *)map_at(AYANA_STACK_POOL_ADDR_64, AYANA_SLOT_STRIDE);
+  uint8_t *slot = (uint8_t *)map_at(AYANA_STACK_POOL_ADDR_64, 3u * AYANA_SLOT_STRIDE);
   uint8_t *tail = (uint8_t *)map_at(AYANA_WINDOW_END_64, 0x4000);
   memset(tail, 0x77, 0x4000); /* the runtime's own variables */
   set_src(&g_src);
@@ -183,9 +242,18 @@ static int child_main(const char *mode, const char *root) {
   strcpy((char *)m + 5 * pg, "text");
   mprotect(m + 5 * pg, (size_t)pg, PROT_READ);
 
-  if (!strcmp(mode, "socket")) (void)!socket(AF_UNIX, SOCK_STREAM, 0);
-  if (!strcmp(mode, "epoll")) (void)!epoll_create1(0);
-  if (!strcmp(mode, "lock")) flock(3, LOCK_EX);
+  if (!strcmp(mode, "socket")) (void)!socket(AF_PACKET, SOCK_DGRAM, 0);
+  if (!strcmp(mode, "inotify")) (void)!inotify_init1(0);
+  if (!strcmp(mode, "unwatched")) { /* it watches a file whose number is gone */
+    struct epoll_event ev = { EPOLLIN, { .u64 = 0 } };
+    epoll_ctl(epoll_create1(0), EPOLL_CTL_ADD, 7, &ev);
+    dup2(7, 9);
+    close(7);
+  }
+  if (!strcmp(mode, "threads")) more_threads(slot, 2u, 2u);
+  if (!strcmp(mode, "noslot")) more_threads(slot, 2u, 1u);
+  if (!strcmp(mode, "special")) { int r = open_special(); if (r) return r; }
+  if (!strcmp(mode, "vanon")) mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(mode, "deleted")) { int d = open("gone", O_RDWR | O_CREAT, 0600); (void)d; unlink("gone"); }
   if (!strcmp(mode, "foreign")) (void)!open("/proc/version", O_RDONLY);
   if (!strcmp(mode, "vforeign")) {
@@ -195,8 +263,8 @@ static int child_main(const char *mode, const char *root) {
     close(d);
   }
   if (!strcmp(mode, "vshared")) {
-    int d = open("data", O_RDWR);
-    mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, d, 0);
+    int d = open("shared", O_RDWR);
+    strcpy((char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, d, 0), "through memory");
     close(d);
   }
   if (!strcmp(mode, "vlocked")) mlock(m, (size_t)pg);
@@ -269,7 +337,7 @@ static int op_held(void *ud, uint32_t rpid) {
   int st = 0;
   (void)ud;
   pid_t w;
-  while ((w = waitpid((pid_t)rpid, &st, __WALL | WNOHANG)) > 0) (void)hold_event(g_hold, w, st);
+  while ((w = waitpid(-1, &st, __WALL | WNOHANG)) > 0) (void)hold_event(g_hold, w, st);
   return hold_state(g_hold, rpid);
 }
 
@@ -278,8 +346,8 @@ static void op_unhold(void *ud, uint32_t rpid) {
   hold_drop(g_hold, rpid, HOLD_R_SNAPSHOT);
 }
 
-static int op_regs(void *ud, uint32_t tid, struct keeper_cold_regs *out) {
-  (void)ud;
+static int op_regs(void *ud, uint32_t rpid, uint32_t tid, struct keeper_cold_regs *out) {
+  (void)ud; (void)rpid;
   memset(out, 0, sizeof(*out));
   uint64_t r[34];
   struct iovec io = { r, sizeof(r) };
@@ -365,7 +433,7 @@ static void save_child(const char *mode, struct saved *s) {
   (void)w;
   struct hold_env henv = { NULL, no_entry, no_notify };
   if (!g_hold) g_hold = hold_new(&henv);
-  struct keeper_cold_ops ops = { NULL, op_hold, op_unhold, op_held, op_regs };
+  struct keeper_cold_ops ops = { NULL, op_hold, op_unhold, op_held, op_regs, NULL };
   struct keeper_cold *cs = keeper_cold_begin(g_root, -1, s->gen, &ops);
   struct keeper_cold_row row = { (uint32_t)s->pid, 1u, 1u, 1u, 0u, 0u, 0u };
   pid_t pids[4];
@@ -550,10 +618,11 @@ static void test_save_unseen(void) {
 
 static void test_save_refusals(void) {
   static const struct { const char *mode; uint32_t reason; } t[] = {
-    { "socket", AYANA_COLD_X_FD_SOCKET },   { "epoll", AYANA_COLD_X_FD_ANON },
-    { "lock", AYANA_COLD_X_FD_LOCK },       { "deleted", AYANA_COLD_X_FD_DELETED },
+    { "socket", AYANA_COLD_X_FD_SOCKET },   { "inotify", AYANA_COLD_X_FD_ANON },
+    { "unwatched", AYANA_COLD_X_FD_WATCH }, { "noslot", AYANA_COLD_X_THREADS },
+    { "deleted", AYANA_COLD_X_FD_DELETED },
     { "foreign", AYANA_COLD_X_FD_FOREIGN }, { "vforeign", AYANA_COLD_X_VMA_FOREIGN },
-    { "vshared", AYANA_COLD_X_VMA_SHARED }, { "vlocked", AYANA_COLD_X_VMA_FLAGS },
+    { "vanon", AYANA_COLD_X_VMA_SHARED },   { "vlocked", AYANA_COLD_X_VMA_FLAGS },
     { "vcode", AYANA_COLD_X_PAGES },        { "outpipe", AYANA_COLD_X_FD_PIPE },
     { "off", AYANA_COLD_X_DISABLED },       { "keys", AYANA_COLD_X_PAC },
     { "block", AYANA_COLD_X_FEATURE },      { "inside", AYANA_COLD_X_IN_RUNTIME },
@@ -602,6 +671,141 @@ static void test_save_refusals(void) {
   check("cold-1: nothing is cut off at 256 mappings and 128 descriptors",
         pr && s.reason == AYANA_COLD_OK && pr->vma_count > 300u && pr->fd_count == 307u);
   end_child(&s);
+  free(s.meta);
+}
+
+static void test_save_threads(void) {
+  struct saved s;
+  save_child("threads", &s);
+  struct ayana_cold_proc *p = s.meta ? (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL) : NULL;
+  struct ayana_cold_thread *t[4] = { NULL, NULL, NULL, NULL };
+  for (uint32_t i = 0u; p && i < 4u; i++) {
+    t[i] = (struct ayana_cold_thread *)(void *)rec_find(&s, AYANA_COLD_R_THREAD, 0, i, NULL);
+  }
+  check("cold-1: a process with threads is saved as resumable", s.rc == 0 && s.reason == AYANA_COLD_OK);
+  if (s.reason != AYANA_COLD_OK) fprintf(stderr, "  rc=%d %s\n", s.rc, ayana_cold_reason_str(s.reason));
+  check("cold-1: all three of them, its own first and the others in order",
+        p && p->thread_count == 3u && t[2] && !t[3] && t[0]->tid_virt == p->vpid &&
+        t[1]->tid_virt == 49u && t[2]->tid_virt == 50u);
+  if (t[2] && !t[3]) {
+    check("cold-1: each with its name, mask and address to clear",
+          !strcmp(t[2]->comm, "worker-a") && !strcmp(t[1]->comm, "worker-b") &&
+          t[2]->clear_tid == THREADS_AT && t[1]->clear_tid == THREADS_AT + 16u &&
+          t[2]->sig_mask == 0x100ULL && t[1]->sig_mask == 0x200ULL);
+    uint64_t *g1 = (uint64_t *)(void *)rec_find(&s, AYANA_COLD_R_REGSET, 1, 1, NULL);
+    uint64_t *g2 = (uint64_t *)(void *)rec_find(&s, AYANA_COLD_R_REGSET, 1, 2, NULL);
+    check("cold-1: and its own registers", g1 && g2 && g2[31] > THREADS_AT && g2[31] <= THREADS_AT + 0x10000u &&
+          g1[31] > THREADS_AT + 0x10000u && g1[31] <= THREADS_AT + 0x20000u);
+    uint32_t ps = (uint32_t)getpagesize(), keep = t[1]->tid_virt;
+#define THREADS_BAD() (ayana_cold_validate(s.meta, s.meta_len, s.recs, ps, s.meta_off) != 0)
+    check("cold-3: (control) three threads", !THREADS_BAD());
+    t[1]->tid_virt = 50u;
+    check("cold-3: refused: one number for two threads", THREADS_BAD());
+    t[1]->tid_virt = p->vpid;
+    check("cold-3: refused: a thread with the number of the process", THREADS_BAD());
+    t[1]->tid_virt = keep;
+    t[1]->clear_tid = AYANA_WINDOW_BASE_64;
+    check("cold-3: refused: a thread that clears a word of the runtime", THREADS_BAD());
+    t[1]->clear_tid = 0u;
+    memset(t[1]->comm, 'x', sizeof(t[1]->comm));
+    check("cold-3: refused: a thread name without an end", THREADS_BAD());
+    t[1]->comm[15] = '\0';
+    p->thread_count = 2u;
+    check("cold-3: refused: more threads than counted", THREADS_BAD());
+    p->thread_count = 4u;
+    check("cold-3: refused: fewer threads than counted", THREADS_BAD());
+#undef THREADS_BAD
+  }
+  end_child(&s);
+  free(s.meta);
+
+  /* bionic: mov x8, #101; svc. Others keep the number where nobody sees it. */
+  static const uint32_t near[4] = { 0xaa0203e2u, 0xd2800ca8u, 0xaa0303e3u, 0xd503201fu };
+  static const uint32_t far[4] = { 0xaa0203e2u, 0xaa0a03e8u, 0xaa0303e3u, 0xd503201fu };
+  static const uint32_t rd3[4] = { 0xd28007e8u, 0xd503201fu, 0xd503201fu, 0xd503201fu };
+  uint64_t g[8] = { 0u, 0u, 0x7000000u, 0u, 0u, 0u, 0u, 0u };
+  check("cold-5: the call before restart_syscall is read from the code", ayana_cold_restarted_nr(near, 4u, g) == 101);
+  check("cold-5: or known by what it got: clock_nanosleep", ayana_cold_restarted_nr(far, 4u, g) == 115);
+  g[0] = 0x7000100u; g[1] = 0x7000200u;
+  check("cold-5: nanosleep", ayana_cold_restarted_nr(far, 4u, g) == 101);
+  g[1] = 0x189u; g[3] = 0x7000200u;
+  check("cold-5: futex", ayana_cold_restarted_nr(far, 4u, g) == 98);
+  check("cold-5: a call that never goes on this way", ayana_cold_restarted_nr(rd3, 4u, g) == -1);
+}
+
+static uint32_t decide(void);
+static int refused(uint32_t why);
+
+static uint64_t lock_of(struct saved *s, uint32_t kind, struct ayana_cold_lock *out) {
+  struct ayana_cold_lock *l;
+  uint64_t n = 0u;
+  for (uint32_t i = 0; (l = (struct ayana_cold_lock *)(void *)rec_find(s, AYANA_COLD_R_LOCK, 0, i, NULL)); i++) {
+    if (l->kind == kind) { *out = *l; n++; }
+  }
+  return n;
+}
+
+static void test_save_special(void) {
+  struct saved s;
+  save_child("special", &s);
+  check("cold-1: event descriptors and locks are saved", s.rc == 0 && s.reason == AYANA_COLD_OK);
+  if (s.reason != AYANA_COLD_OK) fprintf(stderr, "  rc=%d %s\n", s.rc, ayana_cold_reason_str(s.reason));
+  struct ayana_cold_fd *f[14];
+  int all = s.meta != NULL;
+  for (int i = 8; i < 14 && all; i++) all = (f[i] = fd_rec(&s, i)) != NULL;
+  check("cold-1: every one of them", all);
+  if (all) {
+    struct ayana_cold_watch *w = (struct ayana_cold_watch *)(void *)(f[8] + 1);
+    int e = (f[8]->kind == AYANA_COLD_FK_EPOLL && f[8]->cloexec && f[8]->path_len == 2u * sizeof(*w)) ? (w[0].fd == 9 ? 0 : 1) : -1;
+    check("cold-1: an epoll set with all it watches",
+          e >= 0 && w[e].fd == 9 && w[e].events == (EPOLLIN | EPOLLET | EPOLLERR | EPOLLHUP) &&
+          w[e].data == 0x1122334455667788ULL && w[1 - e].fd == 6 && w[1 - e].data == 6u);
+    check("cold-1: a counter with its count", f[9]->kind == AYANA_COLD_FK_EVENTFD && f[9]->pos == 5u &&
+          f[9]->size == 0u && (f[9]->oflags & O_NONBLOCK));
+    check("cold-1: one that counts down by one", f[13]->kind == AYANA_COLD_FK_EVENTFD && f[13]->pos == 3u && f[13]->size == 1u);
+    struct ayana_cold_timer *t = (struct ayana_cold_timer *)(void *)(f[10] + 1);
+    check("cold-1: a timer with what is left of its time", f[10]->kind == AYANA_COLD_FK_TIMERFD &&
+          t->clockid == CLOCK_MONOTONIC && t->expired == 0u && t->interval_ns == 2000000000ULL &&
+          t->left_ns > 900000000000ULL && t->left_ns <= 1000000000500ULL);
+    check("cold-1: a signal descriptor", f[11]->kind == AYANA_COLD_FK_SIGNALFD && f[11]->pos == 1ULL << (SIGUSR2 - 1));
+    check("cold-1: a process descriptor, by the number inside", f[12]->kind == AYANA_COLD_FK_PIDFD && f[12]->pos == 1u);
+    struct ayana_cold_lock l;
+    check("cold-1: a lock on a part of a file, in only one of its descriptors",
+          lock_of(&s, AYANA_COLD_LK_POSIX, &l) >= 1u && l.write == 0u && l.start == 100u && l.len == 10u);
+    check("cold-1: a lock on a whole file", lock_of(&s, AYANA_COLD_LK_FLOCK, &l) == 1u && l.fd == 3 && l.write == 1u);
+    uint32_t ps = (uint32_t)getpagesize();
+#define BAD(p, v) ({ __typeof__(p) o_ = (p); (p) = (v); int r_ = ayana_cold_validate(s.meta, s.meta_len, s.recs, ps, s.meta_off) != 0; (p) = o_; r_; })
+    struct ayana_cold_lock *lr = (struct ayana_cold_lock *)(void *)rec_find(&s, AYANA_COLD_R_LOCK, 0, 0, NULL);
+    check("cold-3: refused: half an entry of an epoll set", BAD(f[8]->path_len, 24u));
+    check("cold-3: refused: a timer without its time", BAD(f[10]->path_len, 16u));
+    check("cold-3: refused: a counter with a text", BAD(f[9]->path_len, 8u));
+    check("cold-3: refused: a lock of a kind nobody knows", BAD(lr->kind, 4u));
+    check("cold-3: refused: a lock on no descriptor", BAD(lr->fd, 900));
+    check("cold-3: refused: a lock that wraps around", BAD(lr->len, 1ULL << 63));
+#undef BAD
+  }
+  /* The program must find its counters as they were: they were tried out. */
+  char path[64], text[256] = "";
+  snprintf(path, sizeof(path), "/proc/%d/fdinfo/13", (int)s.pid);
+  int fd = open(path, O_RDONLY);
+  ssize_t r = read(fd, text, sizeof(text) - 1u);
+  (void)r;
+  close(fd);
+  check("cold-1: looking changes no counter", strstr(text, "eventfd-count:                3") != NULL);
+  end_child(&s);
+  free(s.meta);
+
+  save_child("vshared", &s);
+  end_child(&s);
+  check("cold-1: memory shared with a file is saved", s.rc == 0 && s.reason == AYANA_COLD_OK);
+  check("cold-2: and resumed while the file is the same", decide() == AYANA_COLD_REF_NONE);
+  int d = open(in_root("/shared"), O_WRONLY);
+  ssize_t w = pwrite(d, "through memory", 14, 0);
+  check("cold-2: even if it was written with the same bytes", decide() == AYANA_COLD_REF_NONE);
+  w = pwrite(d, "T", 1, 0);
+  (void)w;
+  close(d);
+  check("cold-2: but not when they differ", refused(AYANA_COLD_X_FILE));
   free(s.meta);
 }
 
@@ -1367,6 +1571,7 @@ int main(int argc, char **argv) {
   mkdir(in_root("/.ayana/snapshots"), 0755);
   put_file(in_root("/data"), "0123456789");
   put_file(in_root("/log"), "line\n");
+  put_file(in_root("/shared"), "0123456789012345678901234567890");
   snprintf(out, sizeof(out), "%s.outside", g_root);
   put_file(out, "0123456789");
   snprintf(cmd, sizeof(cmd), "cp /proc/%d/exe %s/bin/prog", (int)getpid(), g_root);
@@ -1378,6 +1583,8 @@ int main(int argc, char **argv) {
   test_save_plain();
   test_save_unseen();
   test_save_refusals();
+  test_save_threads();
+  test_save_special();
   test_decision();
   test_hostile();
   test_plan();
