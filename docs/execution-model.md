@@ -2039,12 +2039,31 @@ two processes of the container by a name (`connect`) also counts as broken.
 *What it costs.* The programs stand still while they are written, and a big one
 fills hundreds of megabytes each time. So the time between two snapshots grows
 with their size: 8 MB for a minute of work, 40 MB for a minute when the app
-leaves the screen. A full-screen program draws only what changes, and its
+leaves the screen. Pages are packed together with the ones right before them, up
+to 64 KB, as the memory of a program repeats itself from page to page: `opencode`
+with 505 MB of its own memory takes 117 MB. The memory of a process is written
+last, once everything else about it can be saved, so nothing is written in vain.
+The new snapshot stands beside the last one until it is complete, and takes at
+most half of the room that is left on the phone; if it needs more, the last one
+stays. A full-screen program draws only what changes, and its
 terminal is a new one: the app shows it another size for a moment, until it has
 drawn everything.
 
+*Watches of files* (`inotify`) come back under their numbers. The kernel tells
+which file a watch is on but not by which path, so the runtime notes the path when
+the watch is made, and the keeper uses it only if it still leads to that file. The
+kernel gives numbers out in turn; those in between are taken and given back. A
+watch whose file is gone, or was made by a path longer than 247 bytes, is lost,
+and the program goes on without it.
+
+*What counts as a change of files.* Opening for writing, creating, renaming,
+deleting, changing owner or mode, and any change of a file that was open for
+writing at the snapshot. Two things do not, as nothing a program remembers can
+contradict them: new times on a file (programs keep a lock file alive that way),
+and lines added to a log the program opened only to append to.
+
 Not built yet: incremental snapshots, waits that continue with their remaining
-time, memory shared without a file, `inotify`, pseudo-terminals made by a program
+time, memory shared without a file, pseudo-terminals made by a program
 of the container, daemons that belong to no tab, restore after an app update or a
 reboot, and cgroup membership.
 

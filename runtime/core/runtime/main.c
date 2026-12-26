@@ -1994,6 +1994,10 @@ static long rt_cold_name(struct ayana_cold_env *e, int bind, long fd, const void
   return ayana_min_cold_name(&((struct ayana_thread_slot *)e->ctx)->thread, bind, fd, sa, len);
 }
 
+static void rt_cold_note(struct ayana_cold_env *e, int32_t fd, int32_t wd, const char *path) {
+  ayana_min_note_watch(&((struct ayana_thread_slot *)e->ctx)->thread, fd, wd, path);
+}
+
 static long rt_cold_attach_state(struct ayana_cold_env *e) {
   struct ayana_thread_slot *slot = (struct ayana_thread_slot *)e->ctx;
   int fd = (int)(e->reserved_floor + AYANA_RFD_STATE);
@@ -2090,7 +2094,7 @@ static void rt_cold_go(struct ayana_cold_env *e, const uint64_t *gpr, const uint
 }
 
 static const struct ayana_cold_hooks g_cold_hooks = {
-    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_name, rt_cold_thread,
+    rt_cold_fork, rt_cold_enlist, rt_cold_apply, rt_cold_attach_state, rt_cold_sync_code, rt_cold_name, rt_cold_note, rt_cold_thread,
     rt_cold_go,
 };
 

@@ -130,7 +130,7 @@ static void set_src(struct ayana_cold_src *s) {
   s->nnp_addr = (uint64_t)(uintptr_t)&g_nnp;
   s->dumpable_addr = (uint64_t)(uintptr_t)&g_dumpable;
   s->generation_addr = (uint64_t)(uintptr_t)&g_generation;
-  s->keyrings_addr = s->fanotify_addr = (uint64_t)(uintptr_t)&g_zero64;
+  s->keyrings_addr = s->fanotify_addr = s->notes_addr = (uint64_t)(uintptr_t)&g_zero64;
   s->gate_svc = AYANA_WINDOW_BASE_64 + 0x6f00ULL;
   s->text_start = (uint64_t)(uintptr_t)text_begin;
   s->text_end = (uint64_t)(uintptr_t)etext;
@@ -262,7 +262,18 @@ static int child_main(const char *mode, const char *root) {
   mprotect(m + 5 * pg, (size_t)pg, PROT_READ);
 
   if (!strcmp(mode, "socket") && !fd_on_its_way()) return 9;
-  if (!strcmp(mode, "inotify")) (void)!inotify_init1(0);
+  if (!strcmp(mode, "plain")) { /* a file it both reads and writes */
+    int h = open("held", O_RDWR | O_CREAT, 0644);
+    fcntl(h, F_DUPFD, 70);
+    close(h);
+  }
+  if (!strcmp(mode, "odd-fd")) (void)!syscall(SYS_userfaultfd, 1 /* UFFD_USER_MODE_ONLY */);
+  if (!strcmp(mode, "inotify")) {
+    int w = inotify_init1(IN_NONBLOCK);
+    inotify_rm_watch(w, inotify_add_watch(w, "/", IN_CREATE));
+    inotify_add_watch(w, "/", IN_DELETE);
+    fcntl(w, F_DUPFD, 60);
+  }
   if (!strcmp(mode, "unwatched")) { /* it watches a file whose number is gone */
     struct epoll_event ev = { EPOLLIN, { .u64 = 0 } };
     epoll_ctl(epoll_create1(0), EPOLL_CTL_ADD, 7, &ev);
@@ -433,6 +444,8 @@ static pid_t start_child(const char *mode) {
   return c;
 }
 
+static uint64_t g_room = UINT64_MAX;
+
 static void save_child(const char *mode, struct saved *s) {
   memset(s, 0, sizeof(*s));
   s->reason = 9999u;
@@ -459,7 +472,7 @@ static void save_child(const char *mode, struct saved *s) {
   s->rc = keeper_cold_add(cs, &row);
   if (s->rc == 0 && !keeper_cold_freeze(cs)) s->rc = -EBUSY;
   if (s->rc == 0 && keeper_cold_unsettled(cs, pids, starts, 4u) > 0u) (void)keeper_cold_settle(cs);
-  if (s->rc == 0) s->rc = keeper_cold_write(cs, fd, &h);
+  if (s->rc == 0) s->rc = keeper_cold_write(cs, fd, &h, g_room);
   w = pwrite(fd, &h, sizeof(h), 0);
   (void)keeper_cold_release(cs, s->rc == 0);
   keeper_cold_end(cs);
@@ -546,11 +559,14 @@ static void test_save_plain(void) {
   struct ayana_cold_page *pg = (struct ayana_cold_page *)(void *)rec_find(&s, AYANA_COLD_R_PAGES, 0, 0, &plen);
   int good = 0, ro = 0, zero = 0, window = 0;
   uint64_t ps = (uint64_t)getpagesize();
-  uint8_t *raw = malloc(ps), *st = malloc(ps);
+  uint8_t *win = malloc(AYANA_SNAP_WINDOW), *raw = win, *st = malloc(ps);
   for (uint64_t i = 0; pg && i < plen / sizeof(*pg); i++) {
-    if (pg[i].vaddr == HEAP_AT + 2 * ps && pread(fd, st, pg[i].stored_len, (off_t)pg[i].file_off) > 0) {
+    if (pread(fd, st, pg[i].stored_len, (off_t)pg[i].file_off) > 0) {
+      raw = win + pg[i].back * ps;
       if (pg[i].kind == AYANA_PAGE_RAW) memcpy(raw, st, ps);
-      else ayana_snap_rle_decompress(st, pg[i].stored_len, raw, (uint32_t)ps);
+      else if (ayana_snap_unpack(st, pg[i].stored_len, raw, (uint32_t)ps, (uint32_t)(pg[i].back * ps)) != 0) memset(raw, 0, ps);
+    }
+    if (pg[i].vaddr == HEAP_AT + 2 * ps) {
       good = raw[100] == (uint8_t)(700 + 3) && raw[ps - 1] == (uint8_t)((ps - 1) * 7 + ((ps - 1) >> 5));
     }
     if (pg[i].vaddr == HEAP_AT + 5 * ps) ro = 1;
@@ -564,7 +580,7 @@ static void test_save_plain(void) {
   check("cold-1: pages that are read-only by now are saved too", ro);
   check("cold-1: untouched pages take no room", !zero);
   check("cold-1: the runtime's own memory is not saved as the program's", !window);
-  free(raw); free(st);
+  free(win); free(st);
   close(fd);
   struct ayana_cold_proc *p = (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL);
   struct ayana_cold_sig *sg = (struct ayana_cold_sig *)(void *)rec_find(&s, AYANA_COLD_R_SIG, 0, 0, NULL);
@@ -636,7 +652,7 @@ static void test_save_unseen(void) {
 
 static void test_save_refusals(void) {
   static const struct { const char *mode; uint32_t reason; } t[] = {
-    { "socket", AYANA_COLD_X_FD_SOCKET },   { "inotify", AYANA_COLD_X_FD_ANON },
+    { "socket", AYANA_COLD_X_FD_SOCKET },   { "odd-fd", AYANA_COLD_X_FD_ANON },
     { "unwatched", AYANA_COLD_X_FD_WATCH }, { "noslot", AYANA_COLD_X_THREADS },
     { "deleted", AYANA_COLD_X_FD_DELETED },
     { "foreign", AYANA_COLD_X_FD_FOREIGN }, { "vforeign", AYANA_COLD_X_VMA_FOREIGN },
@@ -688,6 +704,22 @@ static void test_save_refusals(void) {
   struct ayana_cold_proc *pr = s.meta ? (struct ayana_cold_proc *)(void *)rec_find(&s, AYANA_COLD_R_PROC, 0, 0, NULL) : NULL;
   check("cold-1: nothing is cut off at 256 mappings and 128 descriptors",
         pr && s.reason == AYANA_COLD_OK && pr->vma_count > 300u && pr->fd_count == 307u);
+  end_child(&s);
+  free(s.meta);
+  save_child("inotify", &s);
+  struct ayana_cold_fd *w = s.meta ? fd_rec(&s, 60) : NULL;
+  struct ayana_cold_note *n = (w && w->path_len == sizeof(*n)) ? (struct ayana_cold_note *)(void *)(w + 1) : NULL;
+  check("cold-1: a watch of files keeps its number, also when nobody noted its path",
+        s.reason == AYANA_COLD_OK && n && w->kind == AYANA_COLD_FK_INOTIFY && n->wd == 2 && n->mask == IN_DELETE &&
+        n->path_len == 0u);
+  end_child(&s);
+  free(s.meta);
+  struct stat st;
+  g_room = 4096u;
+  save_child("many", &s);
+  g_room = UINT64_MAX;
+  check("cold-1: memory that would leave the phone without room is not written",
+        s.rc == -ENOSPC && stat(s.path, &st) == 0 && st.st_size <= 4096);
   end_child(&s);
   free(s.meta);
 }
@@ -913,7 +945,7 @@ static void test_decision(void) {
         decide() == AYANA_COLD_REF_NONE && g_env.plan.resumed == 1u && g_env.gen == s.gen);
   check("cold-2: a process that is not in the file", decide_as(0u, 77u) == AYANA_COLD_REF_NO_ROOT);
 
-  /* Reading files may grow; written ones and mapped code may not change. */
+  /* Files read and logs may grow; written ones and mapped code may not change. */
   put_file(in_root("/data.new"), "0123456789 longer content");
   int a = open(in_root("/data"), O_WRONLY | O_APPEND);
   ssize_t w = write(a, "more", 4);
@@ -921,6 +953,10 @@ static void test_decision(void) {
   close(a);
   check("cold-2: a file open for reading may have grown", decide() == AYANA_COLD_REF_NONE);
   a = open(in_root("/log"), O_WRONLY | O_APPEND);
+  w = write(a, "x", 1);
+  close(a);
+  check("cold-2: a log it only adds to may have grown", decide() == AYANA_COLD_REF_NONE);
+  a = open(in_root("/held"), O_WRONLY | O_APPEND);
   w = write(a, "x", 1);
   close(a);
   check("cold-2: a file open for writing must be untouched", refused(AYANA_COLD_X_FILE));

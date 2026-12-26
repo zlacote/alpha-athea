@@ -36,7 +36,7 @@ const char *ayana_cold_reason_str(uint32_t reason) {
     case AYANA_COLD_X_MAPS:        return "its memory map is not readable";
     case AYANA_COLD_X_PAGES:       return "its memory is not readable";
     case AYANA_COLD_X_FD_SOCKET:   return "it holds a socket that cannot be made again";
-    case AYANA_COLD_X_FD_ANON:     return "it holds a file watcher or another special descriptor";
+    case AYANA_COLD_X_FD_ANON:     return "it holds a special descriptor that cannot be made again";
     case AYANA_COLD_X_FD_DELETED:  return "it holds a deleted file";
     case AYANA_COLD_X_FD_FOREIGN:  return "it holds a file outside the container";
     case AYANA_COLD_X_FD_PIPE:     return "it holds a pipe to the outside";
@@ -259,6 +259,16 @@ static int take_fd(struct proc_check *c, const struct ayana_cold_rec *r, const u
     if (!path_ok(pl + sizeof(f), f.path_len)) return -E_IO;
   } else if (f.kind == AYANA_COLD_FK_EPOLL) {
     if ((f.path_len % sizeof(struct ayana_cold_watch)) != 0u) return -E_IO;
+  } else if (f.kind == AYANA_COLD_FK_INOTIFY) {
+    struct ayana_cold_note n;
+    int32_t last = 0;
+    for (uint32_t at = 0u; at < f.path_len; at += (uint32_t)sizeof(n) + n.path_len) {
+      if (f.path_len - at < sizeof(n)) return -E_IO;
+      ayana_memcpy(&n, pl + sizeof(f) + at, sizeof(n));
+      if (n.wd <= last || n.wd > AYANA_COLD_NOTE_LAST_WD || n.path_len > f.path_len - at - sizeof(n)) return -E_IO;
+      if (n.path_len != 0u && !path_ok(pl + sizeof(f) + at + sizeof(n), n.path_len)) return -E_IO;
+      last = n.wd;
+    }
   } else if (f.path_len != ((f.kind == AYANA_COLD_FK_TIMERFD) ? sizeof(struct ayana_cold_timer) : 0u)) {
     return -E_IO;
   }
@@ -284,12 +294,16 @@ static int take_pages(struct proc_check *c, const struct ayana_cold_rec *r, cons
   struct ayana_cold_vma v;
   uint32_t left = c->vmas;
   uint64_t prev = 0ULL;
+  uint32_t prev_back = 0u;
   v.start = 0ULL; v.end = 0ULL; v.kind = 0u; v.offset = 0ULL; v.prot = 0u;
   for (uint64_t i = 0ULL; i < n; i++) {
     struct ayana_cold_page pg;
     ayana_memcpy(&pg, pl + i * sizeof(pg), sizeof(pg));
     if ((pg.vaddr & ((uint64_t)ps - 1ULL)) != 0ULL || (i != 0ULL && pg.vaddr <= prev)) return -E_IO;
+    const int follows = i != 0ULL && pg.vaddr == prev + ps;
+    if (pg.back != 0u && (!follows || pg.back > prev_back + 1u || (pg.back + 1ULL) * ps > AYANA_SNAP_WINDOW)) return -E_IO;
     prev = pg.vaddr;
+    prev_back = pg.back;
     while (pg.vaddr >= v.end) {
       struct ayana_cold_rec vr;
       const uint8_t *vp;
@@ -300,10 +314,10 @@ static int take_pages(struct proc_check *c, const struct ayana_cold_rec *r, cons
       ayana_memcpy(&v, vp, sizeof(v));
       left--;
     }
-    if (pg.vaddr < v.start || v.kind == AYANA_COLD_VK_VDSO) return -E_IO;
+    if (pg.vaddr - pg.back * (uint64_t)ps < v.start || pg.vaddr < v.start || v.kind == AYANA_COLD_VK_VDSO) return -E_IO;
     if (pg.kind == AYANA_PAGE_RAW) {
       if (pg.stored_len != ps) return -E_IO;
-    } else if (pg.kind != AYANA_PAGE_RLE || pg.stored_len == 0u || pg.stored_len >= ps) {
+    } else if (pg.kind != AYANA_PAGE_PACKED || pg.stored_len == 0u || pg.stored_len >= ps) {
       return -E_IO;
     }
     if (pg.file_off < sizeof(struct ayana_snap_header) || pg.file_off > data_end ||

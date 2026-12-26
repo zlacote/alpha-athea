@@ -94,7 +94,7 @@ enum ayana_cold_reason {
   AYANA_COLD_X_MAPS        = 20, /* mappings or page map unreadable */
   AYANA_COLD_X_PAGES       = 21, /* a page could not be read */
   AYANA_COLD_X_FD_SOCKET   = 22,
-  AYANA_COLD_X_FD_ANON     = 23, /* inotify, io_uring, ... */
+  AYANA_COLD_X_FD_ANON     = 23, /* io_uring, ... */
   AYANA_COLD_X_FD_DELETED  = 24,
   AYANA_COLD_X_FD_FOREIGN  = 25,
   AYANA_COLD_X_FD_PIPE     = 26, /* the other end is outside the container */
@@ -307,7 +307,27 @@ struct ayana_cold_vma {
 #define AYANA_COLD_FK_SIGNALFD 10u /* pos: its signals */
 #define AYANA_COLD_FK_PIDFD   11u /* pos: the process, 0 if it is gone */
 #define AYANA_COLD_FK_SOCKET  12u /* ino: key of its SOCK record */
-#define AYANA_COLD_FK_LAST    12u
+#define AYANA_COLD_FK_INOTIFY 13u /* followed by its watches: struct ayana_cold_note and the path, each */
+#define AYANA_COLD_FK_LAST    13u
+
+struct ayana_cold_note {
+  int32_t  wd;            /* ascending: numbers are given out in turn */
+  uint32_t mask;
+  uint32_t path_len;      /* 0: what it watches is not known any more */
+};
+#define AYANA_COLD_NOTE_LAST_WD 200000 /* each number below it costs two calls to get past */
+
+/* What the kernel does not tell of a watch: its path, below the root. A slot is found by the
+ * numbers of the descriptor and the watch; a later one takes the place of an earlier. */
+#define AYANA_NOTES_MAX 8192u
+struct ayana_note_slot {
+  int32_t fd;
+  int32_t wd;             /* 0: free */
+  char    path[248];
+};
+static inline uint32_t ayana_note_index(int32_t fd, int32_t wd) {
+  return ((uint32_t)fd * 797u + (uint32_t)wd) % AYANA_NOTES_MAX;
+}
 
 struct ayana_cold_watch {
   int32_t  fd;            /* number under which it was added */
@@ -395,7 +415,8 @@ struct ayana_cold_page {
   uint64_t file_off;      /* payload position in the snapshot file */
   uint64_t hash64;
   uint32_t stored_len;
-  uint32_t kind;          /* AYANA_PAGE_RAW or AYANA_PAGE_RLE */
+  uint16_t kind;          /* AYANA_PAGE_RAW or AYANA_PAGE_PACKED */
+  uint16_t back;          /* it may copy from so many pages right before it, saved too */
 };
 
 #define AYANA_COLD_S_CWD    1u
@@ -615,6 +636,7 @@ struct ayana_cold_src {
   uint64_t generation_addr;
   uint64_t keyrings_addr; /* u64, non-zero: has virtual keyrings */
   uint64_t fanotify_addr; /* u64, non-zero: has a fanotify group */
+  uint64_t notes_addr;    /* u64: its struct ayana_note_slot[AYANA_NOTES_MAX], 0 if it has none */
   uint64_t text_start;    /* code of the runtime image */
   uint64_t text_end;
   uint64_t image_end;     /* its variables reach a little beyond the window */

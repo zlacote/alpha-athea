@@ -83,7 +83,12 @@ class SnapshotSchedule(
         // A shell that was only told `cd` has used no time anyone could measure, so whether to save
         // is known here; what runs without a word is known there.
         val result = take(!wasUsed)
-        if (result == SessionSnapshots.Result.Failed && wasUsed) used = true
+        if (result == SessionSnapshots.Result.Failed) {
+            if (wasUsed) used = true
+            // It may have written a lot before it failed, for want of room for instance.
+            savedAt = now()
+            savedBytes = maxOf(savedBytes, FAILED_BYTES)
+        }
         if (result is SessionSnapshots.Result.Saved) {
             savedAt = now()
             savedBytes = result.bytes
@@ -96,6 +101,9 @@ class SnapshotSchedule(
         /** A command shorter than this is typed again sooner than it is missed. */
         const val WORTH_SAVING_MS = 30_000L
         const val SETTLE_MS = 2_000L
+
+        /** What a failed one counts as: tried again a minute later at the earliest. */
+        const val FAILED_BYTES = 40_000_000L
 
         /** 8 MB for every minute of work, so 40 MB are still saved every [WORK_PERIOD_MS]. */
         const val WORK_BYTES_PER_MS = 8_000_000L / 60_000L

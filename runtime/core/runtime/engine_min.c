@@ -274,6 +274,7 @@ struct ayana_min_ctx {
   struct ayana_keyring_state  *keyrings;
   struct ayana_ofd_table      *ofds;
   struct ayana_fanotify_state *fanotify;
+  struct ayana_note_slot      *notes; /* paths of inotify watches, for snapshots */
   const struct ayana_stack_pool *stacks;
   uint64_t                     syslog_read_off;
   uint32_t                     syslog_cleared;
@@ -924,9 +925,30 @@ void ayana_min_cold_publish(struct ayana_thread *t, struct ayana_cold_src *src) 
   src->generation_addr = (uint64_t)(uintptr_t)&ctx->generation;
   src->keyrings_addr = (uint64_t)(uintptr_t)&ctx->keyrings;
   src->fanotify_addr = (uint64_t)(uintptr_t)&ctx->fanotify;
+  src->notes_addr = (uint64_t)(uintptr_t)&ctx->notes;
   src->size = sizeof(*src);
   src->magic = AYANA_COLD_SRC_MAGIC;
   __atomic_store_n(&t->header->cold_src, (uint64_t)(uintptr_t)src, __ATOMIC_RELEASE);
+}
+
+/* A watch of an inotify descriptor, by its path below the root. Everybody stands still while the
+ * keeper reads it, and it makes sure that a path leads to the file watched. */
+__attribute__((noinline))
+void ayana_min_note_watch(struct ayana_thread *t, int32_t fd, int32_t wd, const char *path) {
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  size_t n = ayana_strlen(path);
+  if (fd < 0 || wd <= 0 || n >= sizeof(ctx->notes->path)) return;
+  struct ayana_note_slot *all = __atomic_load_n(&ctx->notes, __ATOMIC_ACQUIRE);
+  if (!all) {
+    struct ayana_note_slot *fresh = (struct ayana_note_slot *)ayana_alloc_pool_carve(ctx->pool, sizeof(*all) * AYANA_NOTES_MAX);
+    if (!fresh) return;
+    /* Another thread may have been first; memory never touched costs nothing. */
+    if (__atomic_compare_exchange_n(&ctx->notes, &all, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) all = fresh;
+  }
+  struct ayana_note_slot *s = &all[ayana_note_index(fd, wd)];
+  s->fd = fd;
+  ayana_memcpy(s->path, path, n + 1u);
+  __atomic_store_n(&s->wd, wd, __ATOMIC_RELEASE);
 }
 
 /* prctl in a container with snapshots: the CPU shows no pointer authentication
@@ -1090,6 +1112,7 @@ int cold_open_is_harmless(struct ayana_thread *t, long nr, const long args[6]) {
 static __attribute__((noinline))
 void cold_note_disk(struct ayana_thread *t, struct ayana_min_ctx *ctx, long nr, const long args[6]) {
   if (!ctx) return;
+  if (nr == 88L /* utimensat */) return; /* new times only: a sign of life on a lock file, for instance */
   if ((nr == NR_OPENAT || nr == NR_OPENAT2) && cold_open_is_harmless(t, nr, args)) return;
   cold_mark_changed(t, ctx);
 }
@@ -4486,6 +4509,12 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     r = handle_hl_unlink_or_rename(t, ctx, nr, p0, x);
   } else {
     r = t->ops->gate(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
+    if (nr == NR_INOTIFY_ADD_WATCH && r > 0 && cold_is_on(t) && m[0].kind == AYANA_MNT_DIR) {
+      size_t rl = ayana_strlen(ctx->mount.root_real);
+      if (ayana_strncmp(p0, ctx->mount.root_real, rl) == 0 && (p0[rl] == '/' || p0[rl] == '\0')) {
+        ayana_min_note_watch(t, (int32_t)args[0], (int32_t)r, p0[rl] ? p0 + rl : "/");
+      }
+    }
     if (nr == NR_CHDIR && r == 0) ayana_mount_entered(&ctx->mount, ctx->mount.active_ns ? sc->virt : NULL);
   }
 

@@ -19,6 +19,7 @@
 #define O_EXCL_V       0200u
 #define O_NOCTTY_V     0400u
 #define O_TRUNC_V      01000u
+#define O_APPEND_V     02000u
 #define O_NONBLOCK_V   04000u
 #if defined(__x86_64__) /* host tests */
 #define O_NOFOLLOW_V   0400000u
@@ -178,8 +179,10 @@ static void fd_id(const struct ayana_cold_fd *f, struct file_id *id) {
 }
 
 /* A file open for reading is found again at its position whatever was appended;
- * one that is written, and code in memory, must be exactly as it was. */
+ * one that is written, and code in memory, must be exactly as it was. Not a log,
+ * which it can neither read nor change but only add to. */
 static int fd_strict(const struct ayana_cold_fd *f) {
+  if ((f->oflags & (O_ACCMODE_V | O_APPEND_V)) == (1u /* O_WRONLY */ | O_APPEND_V)) return 0;
   return (f->oflags & O_ACCMODE_V) != 0u && (f->oflags & O_PATH_V) == 0u;
 }
 
@@ -860,6 +863,68 @@ long name_socks(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp)
   return 0;
 }
 
+/* An inotify descriptor with its watches under their old numbers. The kernel gives numbers out in
+ * turn, so those that are gone by now are given out again, on the snapshot itself, and dropped. */
+static __attribute__((noinline))
+long make_inotify(struct ayana_cold_env *e, uint32_t at, uint32_t nb, uint32_t len, const uint8_t *more) {
+  struct ayana_cold_note n;
+  char self[40], none[40];
+  int32_t next = 1, waiting = 0;
+  long r = place(e, G(e, 26 /* inotify_init1 */, nb, 0, 0, 0, 0, 0), at);
+  put_u(put_s(none, "/proc/self/fd/"), (uint64_t)e->snap_fd);
+  for (uint32_t off = 0u; r >= 0 && off < len; off += (uint32_t)sizeof(n) + n.path_len) {
+    ayana_memcpy(&n, more + off, sizeof(n));
+    long p = -1;
+    if (n.path_len != 0u && n.path_len < AYANA_COLD_MAX_PATH) {
+      ayana_memcpy(e->path, more + off + sizeof(n), n.path_len);
+      e->path[n.path_len] = '\0';
+      p = open_place(e);
+    }
+    while (r >= 0 && next <= n.wd) {
+      int last = next == n.wd && p >= 0;
+      if (last) put_u(put_s(self, "/proc/self/fd/"), (uint64_t)p);
+      r = G(e, 27 /* inotify_add_watch */, at, P(last ? self : none), last ? n.mask : 0x400u /* IN_DELETE_SELF */, 0, 0, 0);
+      if (last && r < 0) { /* not ours to watch any more; its number is passed all the same */
+        G(e, NR_CLOSE, p, 0, 0, 0, 0, 0);
+        p = -1;
+        r = 0;
+        continue;
+      }
+      if (!last && r > 0) {
+        r = G(e, 28 /* inotify_rm_watch */, at, r, 0, 0, 0, 0);
+        waiting++;
+      }
+      next++;
+      /* Each one dropped leaves word of it, which the program is not to read. */
+      int32_t unread = 0;
+      if (waiting != 0 && (waiting >= 128 || next > n.wd) &&
+          G(e, NR_IOCTL, at, 0x541B /* FIONREAD */, P(&unread), 0, 0, 0) == 0) {
+        while (unread > 0 && r >= 0) {
+          long got = G(e, NR_READ, at, P(e->page), e->page_size, 0, 0, 0);
+          if (got <= 0) break;
+          unread -= (int32_t)got;
+        }
+        waiting = 0;
+      }
+    }
+    if (p >= 0) G(e, NR_CLOSE, p, 0, 0, 0, 0, 0);
+  }
+  return (r < 0) ? r : 0;
+}
+
+/* The runtime of each process that has the descriptor knows the paths again. */
+static __attribute__((noinline))
+void note_again(struct ayana_cold_env *e, const struct ayana_cold_fd *f, const uint8_t *more) {
+  struct ayana_cold_note n;
+  for (uint32_t off = 0u; off < f->path_len; off += (uint32_t)sizeof(n) + n.path_len) {
+    ayana_memcpy(&n, more + off, sizeof(n));
+    if (n.path_len == 0u || n.path_len >= AYANA_COLD_MAX_PATH) continue;
+    ayana_memcpy(e->path, more + off + sizeof(n), n.path_len);
+    e->path[n.path_len] = '\0';
+    e->hooks->note(e, f->fd, n.wd, e->path);
+  }
+}
+
 static long open_one(struct ayana_cold_env *e, const struct ayana_cold_fd *f, const uint8_t *path) {
   uint32_t at = e->fd_base + f->ofd;
   uint32_t nb = (f->oflags & O_NONBLOCK_V) | O_CLOEXEC_V;
@@ -878,6 +943,7 @@ static long open_one(struct ayana_cold_env *e, const struct ayana_cold_fd *f, co
     case AYANA_COLD_FK_SOCKET:
       r = make_sock(e, f, at);
       return (r < 0) ? r : sock_flags(e, f, at);
+    case AYANA_COLD_FK_INOTIFY: return make_inotify(e, at, nb, f->path_len, path);
     case AYANA_COLD_FK_PIDFD: return 0; /* nobody is there yet: take_fds() */
     default: break;
   }
@@ -1022,6 +1088,7 @@ long join_fds(struct ayana_cold_env *e, const struct ayana_cold_plan_proc *pp, i
       struct ayana_cold_fd f;
       ayana_memcpy(&f, pl, sizeof(f));
       if (f.kind == AYANA_COLD_FK_EPOLL) r = watch_again(e, &f, pl + sizeof(f));
+      if (f.kind == AYANA_COLD_FK_INOTIFY) note_again(e, &f, pl + sizeof(f));
     }
   }
   return (r < 0) ? r : 0;
@@ -1120,7 +1187,7 @@ static long load_page(struct ayana_cold_env *e, const struct ayana_cold_page *pg
   } else {
     long r = pread_full(e, e->snap_fd, e->page, pg->stored_len, pg->file_off);
     if (r < 0) return r;
-    if (ayana_snap_rle_decompress(e->page, pg->stored_len, dst, e->page_size) != e->page_size) return -E_IO;
+    if (ayana_snap_unpack(e->page, pg->stored_len, dst, e->page_size, pg->back * e->page_size) != 0) return -E_IO;
   }
   return (ayana_snap_page_hash64(dst, e->page_size) == pg->hash64) ? 0 : -E_IO;
 }

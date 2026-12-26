@@ -88,6 +88,7 @@ struct ayana_cold_thread;
 void ayana_min_cold_publish(struct ayana_thread *t, struct ayana_cold_src *src);
 void ayana_min_cold_note(struct ayana_thread *t, long nr, const long args[6]);
 void ayana_min_cold_note_root_end(struct ayana_thread *t);
+void ayana_min_note_watch(struct ayana_thread *t, int32_t fd, int32_t wd, const char *path);
 long ayana_min_cold_name(struct ayana_thread *t, int bind, long fd, const void *sa, uint32_t len);
 long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *p,
                           const struct ayana_cold_cred *cr, const struct ayana_cold_sig *sg,

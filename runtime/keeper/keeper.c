@@ -4136,7 +4136,7 @@ static int keeper_snapshot_verify(struct keeper_ctx *k, const char *arg,
   }
 
   uint32_t ps = h.page_size;
-  uint8_t *pbuf = (uint8_t *)malloc(ps);
+  uint8_t *pbuf = (uint8_t *)malloc(AYANA_SNAP_WINDOW);
   uint8_t *cbuf = (uint8_t *)malloc(ps);
   if (!pbuf || !cbuf) {
     free(pbuf); free(cbuf); close(fd);
@@ -4844,9 +4844,14 @@ static int keeper_snapshot_save(struct keeper_ctx *k, uint32_t caller_rpid,
 
   /* Disk space guard (execution-model section 9: Storage). */
   struct statvfs svfs;
+  uint64_t room = UINT64_MAX;
   if (statvfs(sdir, &svfs) == 0) {
     uint64_t avail = (uint64_t)svfs.f_bavail * (uint64_t)svfs.f_frsize;
     if (avail < AYANA_SNAP_MIN_FREE_BYTES) return -ENOSPC;
+    /* The last one stays until this one is done, and the phone needs room for everything else:
+     * no more than half of what is left. */
+    room = avail - AYANA_SNAP_MIN_FREE_BYTES;
+    if (room > avail / 2u) room = avail / 2u;
   }
 
   uint32_t existing_latest = 0u;
@@ -4892,7 +4897,7 @@ static int keeper_snapshot_save(struct keeper_ctx *k, uint32_t caller_rpid,
   if (!keeper_cold_quiet(k, cold, &parked_before, &parked_before_n)) still = 0;
   if (still) hdr.flags |= AYANA_SNAP_F_CONSISTENT;
   if (caller_rpid == 0u) hdr.flags |= AYANA_SNAP_F_BY_APP;
-  int wrc = keeper_cold_write(cold, fd, &hdr);
+  int wrc = keeper_cold_write(cold, fd, &hdr, room);
   if (wrc == 0 && pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) wrc = -EIO;
   /* Only what can be resumed takes the place of the last one. */
   close(fd);

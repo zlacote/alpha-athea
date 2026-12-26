@@ -1,7 +1,7 @@
 /*
  * Milestone 4 - Step 10a host test suite:
  *   S10a-1: Freestanding snapshot.c primitives (zero-page scan, 64-bit hash,
- *           RLE compress/decompress round-trip, header validation, window exclusion)
+ *           page packing there and back, header validation, window exclusion)
  *   S10a-2: Round H remark #1 regression: push_uts_to_keeper respects ns_id == 1
  *   S10a-3: /proc/ayana/ctl VFD access control (CAP_SYS_ADMIN required for write)
  *   S10a-4: /proc/ayana/ctl status, cache stats, cache clear (regular .sites only,
@@ -170,9 +170,10 @@ static void test_s10a_1_primitives(void) {
   memcpy(mpage, rpage, 4096u);
   mpage[2222] ^= 0x01u;
   uint64_t h2 = ayana_snap_page_hash64(mpage, 4096u);
-  uint32_t clen = ayana_snap_rle_compress(rpage, 4096u, cbuf, 4096u);
+  static uint16_t table[AYANA_SNAP_TABLE];
+  uint32_t clen = ayana_snap_pack(rpage, 0u, 4096u, cbuf, 4096u, table);
   memset(dbuf, 0xcc, sizeof(dbuf));
-  uint32_t dlen = ayana_snap_rle_decompress(cbuf, clen, dbuf, 4096u);
+  int back_ok = ayana_snap_unpack(cbuf, clen, dbuf, 4096u, 0u) == 0;
 
   /* Incompressible pseudo-random page -> compress returns 0 (fallback to RAW) */
   uint32_t rng = 0x12345678u;
@@ -180,10 +181,47 @@ static void test_s10a_1_primitives(void) {
     rng = rng * 1664525u + 1013904223u;
     mpage[i] = (uint8_t)(rng >> 24);
   }
-  uint32_t c_rand = ayana_snap_rle_compress(mpage, 4096u, cbuf, 4096u);
-  check("s10a-1b: 64-bit page hash detects 1-bit flip & RLE compresses/round-trips cleanly",
+  memset(table, 0, sizeof(table));
+  uint32_t c_rand = ayana_snap_pack(mpage, 0u, 4096u, cbuf, 4096u, table);
+  check("s10a-1b: 64-bit page hash detects 1-bit flip & a page packs and comes back",
         h1 != 0ULL && h1 != h2 && clen > 0u && clen < 1024u &&
-        dlen == 4096u && memcmp(rpage, dbuf, 4096u) == 0 && c_rand == 0u);
+        back_ok && memcmp(rpage, dbuf, 4096u) == 0 && c_rand == 0u);
+
+  /* Windows of every sort of data: each page comes back from its own pack and the pages before
+   * it, and neither a broken nor a cut pack ever writes or reads outside. */
+  static uint8_t win[AYANA_SNAP_WINDOW], out[AYANA_SNAP_WINDOW + 64u], small[4096];
+  int all_back = 1, inside = 1;
+  uint32_t second = 0u;
+  for (uint32_t kind = 0u; kind < 48u; kind++) {
+    for (uint32_t i = 0u; i < sizeof(win); i++) {
+      rng = rng * 1664525u + 1013904223u;
+      uint32_t x = rng >> 16;
+      if (kind == 0u) win[i] = (i < 4096u) ? (uint8_t)(x >> 3) : win[i - 4096u]; /* a page again and again */
+      else if (kind % 4u == 1u) win[i] = (uint8_t)((x % (kind + 1u)) ? (i >= kind ? win[i - kind] : 7u) : x);
+      else if (kind % 4u == 2u) win[i] = (uint8_t)(x % kind);
+      else win[i] = (uint8_t)((i % 8u < 3u) ? x : i / 4096u);
+    }
+    memset(table, 0, sizeof(table));
+    memset(out, 0xa5, sizeof(out));
+    for (uint32_t at = 0u; at < sizeof(win); at += 4096u) {
+      uint32_t c = ayana_snap_pack(win, at, 4096u, small, 4096u, table);
+      if (c >= 4096u) all_back = 0;
+      if (kind == 0u && at == 4096u) second = c;
+      if (c == 0u) { memcpy(out + at, win + at, 4096u); continue; }
+      for (uint32_t bad = 0u; bad < 8u; bad++) {
+        memcpy(cbuf, small, c);
+        rng = rng * 1664525u + 1013904223u;
+        cbuf[(rng >> 8) % c] ^= (uint8_t)(1u << (bad & 7u));
+        (void)ayana_snap_unpack(cbuf, (bad & 1u) ? c : (rng >> 8) % c, out + at, 4096u, at);
+        for (uint32_t k = 0u; k < 64u; k++) inside &= out[at + 4096u + k] == 0xa5u;
+      }
+      if (ayana_snap_unpack(small, c, out + at, 4096u, at) != 0) all_back = 0;
+    }
+    if (memcmp(win, out, sizeof(win)) != 0) all_back = 0;
+  }
+  check("s10a-1b2: pages pack with the ones before them and come back the same", all_back);
+  check("s10a-1b3: a page seen before takes next to nothing", second > 0u && second < 64u);
+  check("s10a-1b4: a broken pack writes nothing beyond its page", inside);
 
   struct ayana_snap_header h;
   memset(&h, 0, sizeof(h));

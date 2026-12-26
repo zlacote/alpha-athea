@@ -111,6 +111,7 @@ struct keeper_cold {
   int      state_fd;
   uint32_t gen;
   int      enabled;
+  uint64_t room;           /* the file may grow so far */
   struct keeper_cold_ops ops;
   struct cproc *procs;
   uint32_t n, cap;
@@ -805,8 +806,13 @@ struct mem_ctx {
   int pagemap;
   uint32_t ps;
   int out;
-  uint64_t out_off;
+  uint64_t out_off, room;
   uint8_t *b1, *b2;
+  /* Pages in a row, to pack each with the ones before it: win_n of them, the next one's address. */
+  uint8_t *win;
+  uint32_t win_n;
+  uint64_t win_next;
+  uint16_t table[AYANA_SNAP_TABLE];
 };
 
 static int cmp_u64(const void *a, const void *b) {
@@ -992,17 +998,24 @@ static uint32_t save_page(struct mem_ctx *m, uint64_t a, int anon, int code, int
   struct ayana_cold_page r;
   memset(&r, 0, sizeof(r));
   r.vaddr = a;
-  if (read_page(m->p->row.rpid, a, m->b1, m->ps) != 0) return AYANA_COLD_X_PAGES;
-  if (code) unpatch(m, a, m->b1);
-  if (anon && ayana_snap_page_is_zero(m->b1, m->ps)) return AYANA_COLD_OK;
-  uint32_t cl = ayana_snap_rle_compress(m->b1, m->ps, m->b2, m->ps);
+  /* Right after the page before it, if there is still room there. */
+  uint32_t back = (m->win_n != 0u && a == m->win_next && (m->win_n + 1u) * m->ps <= AYANA_SNAP_WINDOW) ? m->win_n : 0u;
+  uint8_t *pg = m->win + back * m->ps;
+  if (read_page(m->p->row.rpid, a, pg, m->ps) != 0) return AYANA_COLD_X_PAGES;
+  if (code) unpatch(m, a, pg);
+  if (anon && ayana_snap_page_is_zero(pg, m->ps)) { m->win_n = 0u; return AYANA_COLD_OK; }
+  if (back == 0u) memset(m->table, 0, sizeof(m->table));
+  uint32_t cl = ayana_snap_pack(m->win, back * m->ps, m->ps, m->b2, m->ps, m->table);
   const uint8_t *d = m->b2;
-  r.kind = AYANA_PAGE_RLE;
-  if (cl == 0u || cl >= m->ps) { cl = m->ps; d = m->b1; r.kind = AYANA_PAGE_RAW; }
+  r.kind = AYANA_PAGE_PACKED;
+  r.back = (uint16_t)back;
+  if (cl == 0u) { cl = m->ps; d = pg; r.kind = AYANA_PAGE_RAW; }
+  m->win_n = back + 1u;
+  m->win_next = a + m->ps;
   r.stored_len = cl;
-  r.hash64 = ayana_snap_page_hash64(m->b1, m->ps);
+  r.hash64 = ayana_snap_page_hash64(pg, m->ps);
   r.file_off = m->out_off;
-  int w = write_all(m->out, d, cl);
+  int w = (m->out_off + cl > m->room) ? -ENOSPC : write_all(m->out, d, cl);
   if (w != 0) { *ioerr = w; return AYANA_COLD_X_PAGES; }
   m->out_off += cl;
   m->stored += cl;
@@ -1022,6 +1035,7 @@ static uint32_t save_page(struct mem_ctx *m, uint64_t a, int anon, int code, int
 static uint32_t save_range(struct mem_ctx *m, uint64_t lo, uint64_t hi, int anon, int code,
                            int *ioerr) {
   uint64_t e[512];
+  m->win_n = 0u;
   for (uint64_t a = lo; a < hi;) {
     uint64_t n = (hi - a) / m->ps;
     if (n > 512u) n = 512u;
@@ -1413,10 +1427,78 @@ static int is_semaphore(uint32_t pid, int fd, const char *text, uint64_t count) 
   return res;
 }
 
+static int cmp_note(const void *a, const void *b) {
+  const struct ayana_cold_note *x = *(struct ayana_cold_note *const *)a, *y = *(struct ayana_cold_note *const *)b;
+  return (x->wd > y->wd) - (x->wd < y->wd);
+}
+
+/* The watches of an inotify descriptor. The kernel tells the file of each; its path is what the
+ * runtime noted, if that still leads there. One without a path is lost, not the program. */
+static uint32_t read_notes(struct keeper_cold *cs, const struct cproc *p, int fd, const char *text,
+                           void **out, size_t *len) {
+  uint32_t pid = p->row.rpid, n = 0u, cap = 0u, r = AYANA_COLD_OK;
+  uint64_t at = 0ULL;
+  struct ayana_cold_note **v = NULL;
+  struct ayana_note_slot *slots = NULL;
+  if (p->src.notes_addr != 0ULL && rd(pid, p->src.notes_addr, &at, 8u) == 0 && at != 0ULL) {
+    slots = (struct ayana_note_slot *)malloc(sizeof(*slots) * AYANA_NOTES_MAX);
+    if (slots && rd(pid, at, slots, sizeof(*slots) * AYANA_NOTES_MAX) != 0) { free(slots); slots = NULL; }
+  }
+  *len = 0u;
+  for (const char *l = strstr(text, "inotify wd:"); l && r == AYANA_COLD_OK; l = strstr(l + 1, "\ninotify wd:")) {
+    unsigned wd = 0u, dev = 0u, mask = 0u;
+    unsigned long long ino = 0ULL;
+    if (*l == '\n') l++;
+    if (sscanf(l, "inotify wd:%x ino:%llx sdev:%x mask:%x", &wd, &ino, &dev, &mask) != 4) { r = AYANA_COLD_X_FD_READ; break; }
+    if (wd == 0u || wd > AYANA_COLD_NOTE_LAST_WD) continue;
+    const char *path = NULL;
+    /* Its own slot first; one noted under another number of the same descriptor after that. */
+    for (uint32_t i = 0u; slots && !path && i <= AYANA_NOTES_MAX; i++) {
+      struct ayana_note_slot *s = &slots[i == 0u ? ayana_note_index(fd, (int32_t)wd) : i - 1u];
+      char real[AYANA_COLD_MAX_PATH];
+      struct stat st;
+      if (s->wd != (int32_t)wd || (i == 0u && s->fd != fd)) continue;
+      s->path[sizeof(s->path) - 1u] = '\0';
+      snprintf(real, sizeof(real), "%s%s", cs->root, s->path);
+      if (stat(real, &st) == 0 && (uint64_t)st.st_ino == ino && st.st_dev == makedev(dev >> 20, dev & 0xfffffu)) path = s->path;
+    }
+    size_t pl = path ? strlen(path) : 0u;
+    struct ayana_cold_note **nv = (struct ayana_cold_note **)grow(v, &cap, n + 1u, sizeof(*nv));
+    if (nv) v = nv;
+    struct ayana_cold_note *one = nv ? (struct ayana_cold_note *)malloc(sizeof(*one) + pl) : NULL;
+    if (!one) { r = AYANA_COLD_X_TOO_BIG; break; }
+    *one = (struct ayana_cold_note){ (int32_t)wd, mask, (uint32_t)pl };
+    if (pl != 0u) memcpy(one + 1, path, pl);
+    v[n++] = one;
+    *len += sizeof(*one) + pl;
+  }
+  if (r == AYANA_COLD_OK && n != 0u) {
+    qsort(v, n, sizeof(*v), cmp_note);
+    char *o = (char *)malloc(*len);
+    if (!o) r = AYANA_COLD_X_TOO_BIG;
+    *out = o;
+    for (uint32_t i = 0u; o && i < n; i++) {
+      size_t one = sizeof(**v) + v[i]->path_len;
+      memcpy(o, v[i], one);
+      o += one;
+    }
+  }
+  if (r != AYANA_COLD_OK) *len = 0u;
+  for (uint32_t i = 0u; i < n; i++) free(v[i]);
+  free(v);
+  free(slots);
+  return r;
+}
+
 /* Descriptors that are no file: what they are is in the text of the kernel. */
-static uint32_t save_special(struct keeper_cold *cs, uint32_t pid, uint64_t floor_fd, const char *targ,
+static uint32_t save_special(struct keeper_cold *cs, const struct cproc *p, uint64_t floor_fd, const char *targ,
                              const char *text, struct ayana_cold_fd *f, void **extra, size_t *len) {
   uint64_t v = 0ULL;
+  uint32_t pid = p->row.rpid;
+  if (strcmp(targ, "anon_inode:inotify") == 0) {
+    f->kind = AYANA_COLD_FK_INOTIFY;
+    return read_notes(cs, p, f->fd, text, extra, len);
+  }
   if (strcmp(targ, "anon_inode:[eventpoll]") == 0) {
     f->kind = AYANA_COLD_FK_EPOLL;
     return read_watches(pid, floor_fd, text, extra, len);
@@ -1717,7 +1799,7 @@ static uint32_t save_one_fd(struct keeper_cold *cs, struct cproc *p, int fd, uin
     char *text = NULL;
     void *extra = NULL;
     read_fdinfo(p->row.rpid, fd, &fi, &text);
-    uint32_t r = text ? save_special(cs, p->row.rpid, floor_fd, targ, text, &f, &extra, &vl) : AYANA_COLD_X_FD_READ;
+    uint32_t r = text ? save_special(cs, p, floor_fd, targ, text, &f, &extra, &vl) : AYANA_COLD_X_FD_READ;
     if (r == AYANA_COLD_OK) r = assign_ofd(cs, &f, p->row.rpid);
     f.path_len = (uint32_t)vl;
     if (r == AYANA_COLD_OK) put(b, AYANA_COLD_R_FD, 0u, &f, sizeof(f), extra, vl);
@@ -1914,14 +1996,16 @@ static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_
   m.ps = ps;
   m.pagemap = -1;
   m.out = fd;
-  m.out_off = (uint64_t)lseek(fd, 0, SEEK_CUR);
+  const off_t start = lseek(fd, 0, SEEK_CUR);
+  m.out_off = (uint64_t)start;
+  m.room = cs->room;
   m.b1 = (uint8_t *)malloc(ps);
   m.b2 = (uint8_t *)malloc(ps);
+  m.win = (uint8_t *)malloc(AYANA_SNAP_WINDOW);
   m.pt = read_patch_table(p);
   struct engine_copy *e = (struct engine_copy *)calloc(1, sizeof(*e));
   uint32_t rc = AYANA_COLD_X_RUNTIME;
-  if (m.b1 && m.b2 && m.pt && e) rc = save_state(cs, p, r, e, m.pt, b);
-  if (rc == AYANA_COLD_OK) rc = save_memory(cs, &m, b, ioerr);
+  if (m.b1 && m.b2 && m.win && m.pt && e) rc = save_state(cs, p, r, e, m.pt, b);
   if (rc == AYANA_COLD_OK) {
     uint32_t n = 0u;
     int err = 0;
@@ -1940,16 +2024,19 @@ static uint32_t save_live(struct keeper_cold *cs, struct cproc *p, struct ayana_
     if (rc == AYANA_COLD_OK) put_raw(b, &locks);
     free(locks.p);
     r->fd_count = n;
-    r->vma_count = m.vmas;
-    r->page_count = m.pages;
   }
+  /* The memory last: it is the most by far, and in vain if anything else cannot be saved. */
+  if (rc == AYANA_COLD_OK) rc = save_memory(cs, &m, b, ioerr);
+  r->vma_count = m.vmas;
+  r->page_count = m.pages;
+  if (rc != AYANA_COLD_OK && (ftruncate(fd, start) != 0 || lseek(fd, start, SEEK_SET) != start)) *ioerr = -errno;
   if (rc == AYANA_COLD_OK) {
     put(b, AYANA_COLD_R_PAGES, 0u, m.pg, (size_t)m.pages * sizeof(*m.pg), NULL, 0u);
     h->total_pages += m.pages;
     h->compressed_bytes += m.stored;
   }
   if (m.pagemap >= 0) close(m.pagemap);
-  free(m.b1); free(m.b2); free(m.pt); free(m.v); free(m.skip); free(m.pg); free(e);
+  free(m.b1); free(m.b2); free(m.win); free(m.pt); free(m.v); free(m.skip); free(m.pg); free(e);
   return rc;
 }
 
@@ -2101,8 +2188,9 @@ static void hash_runtime(const struct cproc *p, struct ayana_cold_container *c) 
   free(b);
 }
 
-int keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h) {
+int keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h, uint64_t room) {
   if (!cs || !h) return -EINVAL;
+  cs->room = room;
   uint32_t page_size = h->page_size;
   h->proc_count = cs->n;
   h->total_pages = 0ULL;
@@ -2321,7 +2409,7 @@ void keeper_cold_spaces(const char *root_real, struct keeper_cold_spaces *out) {
   free(meta);
 }
 
-int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, uint64_t *pages) {
+int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *win, uint8_t *tmp, uint64_t *pages) {
   uint8_t *meta = NULL;
   uint64_t len = 0ULL, off = 0ULL;
   *pages = 0ULL;
@@ -2334,9 +2422,11 @@ int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, u
       for (uint64_t at = 0ULL; at < r.len && rc == 0; at += sizeof(struct ayana_cold_page)) {
         struct ayana_cold_page pg;
         memcpy(&pg, p + at, sizeof(pg));
+        /* Checked by now: [back] pages before it stand right before its place. */
+        uint8_t *raw = win + (size_t)pg.back * page_size;
         uint8_t *dst = (pg.kind == AYANA_PAGE_RAW) ? raw : tmp;
         if (pread(fd, dst, pg.stored_len, (off_t)pg.file_off) != (ssize_t)pg.stored_len ||
-            (dst == tmp && ayana_snap_rle_decompress(tmp, pg.stored_len, raw, page_size) != page_size) ||
+            (dst == tmp && ayana_snap_unpack(tmp, pg.stored_len, raw, page_size, pg.back * page_size) != 0) ||
             ayana_snap_page_hash64(raw, page_size) != pg.hash64) {
           rc = -EIO;
         }

@@ -16,6 +16,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -83,6 +85,16 @@ static void *nothing(void *a) { *(int *)a = (int)syscall(SYS_gettid); return NUL
 int main(void) {
   pthread_t th[N];
   char line[16];
+  int ino = inotify_init1(IN_NONBLOCK);
+  mkdir("/root/w1", 0755); mkdir("/root/w2", 0755); mkdir("/root/w3", 0755);
+  int wd = inotify_add_watch(ino, "/root/w1", IN_CREATE);
+  inotify_rm_watch(ino, wd);
+  int wd2 = inotify_add_watch(ino, "/root/w2", IN_CREATE | IN_DELETE);
+  if (chdir("/root") != 0) return 1;
+  int wd3 = inotify_add_watch(ino, "w3", IN_CREATE);
+  while (read(ino, line, sizeof(line)) > 0) {}
+  int lg = open("/root/log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (write(lg, "first\n", 6) != 6) return 1;
   struct itimerspec it = { { 0, 0 }, { 6, 0 } };
   uint64_t v = 0;
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -111,7 +123,13 @@ int main(void) {
   (void)!write(g_pipe[1], "one", 3);
   usleep(300000);
   printf("ready with threads\n");
+  /* It lives on after the snapshot, with a line in its log and a sign of life. */
+  struct pollfd in = { 0, POLLIN, 0 };
+  for (int i = 0; poll(&in, 1, 200) == 0; i++) {
+    if (write(lg, "alive\n", 6) != 6 || utimensat(AT_FDCWD, "/root/w2", NULL, 0) != 0) return 1;
+  }
   if (!fgets(line, sizeof(line), stdin)) return 3;
+  if (write(lg, "last\n", 5) != 5) return 1;
 
   printf("went on as %d\n", getpid());
   int was = __atomic_load_n(&g_steps, __ATOMIC_RELAXED);
@@ -123,6 +141,18 @@ int main(void) {
   __atomic_store_n(&g_go, 1, __ATOMIC_RELEASE);
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_mu);
+  close(open("/root/w1/a", O_CREAT | O_WRONLY, 0644));
+  close(open("/root/w3/c", O_CREAT | O_WRONLY, 0644));
+  close(open("/root/w2/b", O_CREAT | O_WRONLY, 0644));
+  unlink("/root/w2/b");
+  char ib[1024];
+  printf("files seen:");
+  for (ssize_t at = 0, got = read(ino, ib, sizeof(ib)); at < got;) {
+    struct inotify_event *e = (struct inotify_event *)(ib + at);
+    printf(" %s-%s-%x", e->wd == wd2 ? "w2" : e->wd == wd3 ? "w3" : "?", e->len ? e->name : "", e->mask);
+    at += (ssize_t)(sizeof(*e) + e->len);
+  }
+  printf(" next %d\n", inotify_add_watch(ino, "/root/w1", IN_CREATE) - wd3);
   v = 7;
   (void)!write(g_efd, &v, 8);
   (void)!write(g_pipe[1], "two", 3);
@@ -148,6 +178,7 @@ int main(void) {
   (void)!read(sfd, &si, sizeof(si));
   printf("signal by descriptor: %d\n", si.ssi_signo == SIGUSR2);
   m[1] = 'E';
+  if (system("grep -c first /root/log; tail -n 1 /root/log") != 0) return 1;
   char b[8] = "", c[8] = "";
   (void)!pread(f, b, 6, 0); (void)!pread(f, c, 4, 4096);
   printf("file memory %s %s\n", b, c);

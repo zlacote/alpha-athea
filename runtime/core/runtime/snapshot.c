@@ -68,68 +68,94 @@ uint64_t ayana_snap_page_hash64(const void *page, uint32_t page_size) {
   return h;
 }
 
-/* PackBits-style byte-run RLE:
- *   ctrl in [0..127]   -> literal run of (ctrl + 1) bytes follow
- *   ctrl in [128..255] -> repeat next 1 byte (ctrl - 128 + 3) times (3..130)
- */
-uint32_t ayana_snap_rle_compress(const uint8_t *src, uint32_t src_len,
-                                 uint8_t *dst, uint32_t dst_cap) {
-  if (!src || !dst || src_len == 0u || dst_cap == 0u) return 0u;
-  uint32_t i = 0u;
-  uint32_t o = 0u;
-  while (i < src_len) {
-    uint32_t run = 1u;
-    while (i + run < src_len && run < 130u && src[i + run] == src[i]) {
-      run++;
-    }
-    if (run >= 3u) {
-      if (o + 2u > dst_cap) return 0u;
-      dst[o++] = (uint8_t)(128u + (run - 3u));
-      dst[o++] = src[i];
-      i += run;
-    } else {
-      uint32_t lit_start = i;
-      uint32_t lit_len = 0u;
-      while (i < src_len && lit_len < 128u) {
-        if (i + 2u < src_len && src[i] == src[i + 1u] && src[i] == src[i + 2u]) {
-          break;
-        }
-        i++;
-        lit_len++;
-      }
-      if (lit_len == 0u) {
-        lit_len = 1u;
-        i++;
-      }
-      if (o + 1u + lit_len > dst_cap) return 0u;
-      dst[o++] = (uint8_t)(lit_len - 1u);
-      ayana_memcpy(dst + o, src + lit_start, lit_len);
-      o += lit_len;
-    }
-  }
+static uint32_t word_at(const uint8_t *p) {
+  uint32_t v;
+  ayana_memcpy(&v, p, 4u);
+  return v;
+}
+
+/* A length that does not fit the four bits of the first byte goes on in bytes of 255. */
+static uint32_t put_len(uint8_t *dst, uint32_t o, uint32_t cap, uint32_t n) {
+  for (; n >= 255u && o < cap; n -= 255u) dst[o++] = 255u;
+  if (o < cap) dst[o++] = (uint8_t)n;
   return o;
 }
 
-uint32_t ayana_snap_rle_decompress(const uint8_t *src, uint32_t src_len,
-                                   uint8_t *dst, uint32_t dst_cap) {
-  if (!src || !dst || src_len == 0u || dst_cap == 0u) return 0u;
-  uint32_t i = 0u;
-  uint32_t o = 0u;
-  while (i < src_len) {
-    uint8_t ctrl = src[i++];
-    if (ctrl < 128u) {
-      uint32_t lit_len = (uint32_t)ctrl + 1u;
-      if (i + lit_len > src_len || o + lit_len > dst_cap) return 0u;
-      ayana_memcpy(dst + o, src + i, lit_len);
-      i += lit_len;
-      o += lit_len;
-    } else {
-      uint32_t rep_len = (uint32_t)(ctrl - 128u) + 3u;
-      if (i >= src_len || o + rep_len > dst_cap) return 0u;
-      uint8_t val = src[i++];
-      ayana_memset(dst + o, (int)val, rep_len);
-      o += rep_len;
+/* [lit] bytes as they are, then a copy of [copy] bytes from [from] back; none if copy is 0. */
+static uint32_t put_piece(uint8_t *dst, uint32_t o, uint32_t cap, const uint8_t *lits, uint32_t lit,
+                          uint32_t copy, uint32_t from) {
+  uint32_t c = copy ? copy - 4u : 0u;
+  if (o >= cap) return cap;
+  dst[o++] = (uint8_t)(((lit < 15u ? lit : 15u) << 4) | (c < 15u ? c : 15u));
+  if (lit >= 15u) o = put_len(dst, o, cap, lit - 15u);
+  if (lit > cap - o) return cap;
+  ayana_memcpy(dst + o, lits, lit);
+  o += lit;
+  if (copy == 0u) return o;
+  if (cap - o < 2u) return cap;
+  dst[o++] = (uint8_t)from;
+  dst[o++] = (uint8_t)(from >> 8);
+  return (c >= 15u) ? put_len(dst, o, cap, c - 15u) : o;
+}
+
+uint32_t ayana_snap_pack(const uint8_t *win, uint32_t at, uint32_t len, uint8_t *dst, uint32_t cap,
+                         uint16_t table[AYANA_SNAP_TABLE]) {
+  const uint32_t end = at + len;
+  uint32_t i = at, lit = at, o = 0u;
+  while (i + 4u <= end && o < cap) {
+    const uint32_t w = word_at(win + i), h = (w * 2654435761u) >> 20;
+    const uint32_t seen = table[h];
+    table[h] = (uint16_t)i;
+    /* Place 0 stands for none. */
+    if (seen == 0u || seen >= i || word_at(win + seen) != w) {
+      i += 1u + ((i - lit) >> 6); /* what does not repeat is passed faster and faster */
+      continue;
     }
+    uint32_t n = 4u;
+    while (i + n < end && win[seen + n] == win[i + n]) n++;
+    o = put_piece(dst, o, cap, win + lit, i - lit, n, i - seen);
+    i += n;
+    lit = i;
+    if (i + 2u <= end && i >= 2u) table[(word_at(win + i - 2u) * 2654435761u) >> 20] = (uint16_t)(i - 2u);
   }
-  return o;
+  if (lit < end) o = put_piece(dst, o, cap, win + lit, end - lit, 0u, 0u);
+  return (o < cap) ? o : 0u;
+}
+
+static uint32_t take_len(const uint8_t *src, uint32_t *i, uint32_t src_len, uint32_t n) {
+  if (n < 15u) return n;
+  while (*i < src_len) {
+    uint8_t b = src[(*i)++];
+    n += b;
+    if (b != 255u || n > AYANA_SNAP_WINDOW) return n;
+  }
+  return ~0u;
+}
+
+int ayana_snap_unpack(const uint8_t *src, uint32_t src_len, uint8_t *dst, uint32_t len, uint32_t back) {
+  uint32_t i = 0u, o = 0u;
+  while (i < src_len) {
+    const uint32_t b = src[i++];
+    const uint32_t lit = take_len(src, &i, src_len, b >> 4);
+    if (lit > src_len - i || lit > len - o) return -1;
+    ayana_memcpy(dst + o, src + i, lit);
+    i += lit;
+    o += lit;
+    if (o == len) return (i == src_len) ? 0 : -1;
+    if (src_len - i < 2u) return -1;
+    const uint32_t from = (uint32_t)src[i] | ((uint32_t)src[i + 1u] << 8);
+    i += 2u;
+    uint32_t n = take_len(src, &i, src_len, b & 15u);
+    if (n == ~0u || n + 4u > len - o || from == 0u || from > o + back) return -1;
+    n += 4u;
+    const uint8_t *s = dst + o - from;
+    if (from >= n) {
+      ayana_memcpy(dst + o, s, n);
+    } else {
+      for (uint32_t k = 0u; k < n; k++) dst[o + k] = s[k]; /* it repeats what it is just writing */
+    }
+    o += n;
+    if (o == len) return (i == src_len) ? 0 : -1;
+  }
+  return -1;
 }

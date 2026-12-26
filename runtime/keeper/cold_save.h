@@ -83,8 +83,9 @@ int  keeper_cold_settle(struct keeper_cold *cs);
 uint32_t keeper_cold_unsettled(struct keeper_cold *cs, pid_t *pids, uint64_t *starts, uint32_t cap);
 
 /* Append everything after the header, and enter in *h what that amounts to
- * (h->page_size is the caller's). 0 or a negative errno. */
-int  keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h);
+ * (h->page_size is the caller's). 0 or a negative errno: -ENOSPC if memory does
+ * not fit into the first room bytes of the file. */
+int  keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *h, uint64_t room);
 
 /* From now on the first disk change of a saved process is recorded. Then lets
  * every process go on, parked threads too; returns 1 if there were any. */
@@ -94,9 +95,9 @@ void keeper_cold_end(struct keeper_cold *cs);
 /* Read side, for `snapshot verify` and `snapshot plan`: load and check the
  * metadata of an open snapshot. *meta is malloc'ed. */
 int  keeper_cold_load(int fd, uint32_t page_size, uint8_t **meta, uint64_t *meta_len);
-/* As above, plus the content of every page and pipe it points to. raw and
- * tmp are page_size bytes each; *pages is the number of pages. */
-int  keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, uint64_t *pages);
+/* As above, plus the content of every page and pipe it points to. win is
+ * AYANA_SNAP_WINDOW bytes, tmp page_size; *pages is the number of pages. */
+int  keeper_cold_verify(int fd, uint32_t page_size, uint8_t *win, uint8_t *tmp, uint64_t *pages);
 int  keeper_cold_format_plan(const uint8_t *meta, uint64_t meta_len, char *out, size_t cap);
 
 /* Remove all changed_<gen>_* records. */

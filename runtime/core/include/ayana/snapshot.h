@@ -1,6 +1,6 @@
 /*
  * Container snapshot file (.aysn): its header, page hashing, zero-page
- * detection and fast RLE page compression (execution-model section 9). What
+ * detection and page packing (execution-model section 9). What
  * follows the header is described in cold.h. There is one version number for
  * the whole file, and a file of any other version is not read.
  *
@@ -14,13 +14,13 @@
 #include <stdint.h>
 
 #define AYANA_SNAP_MAGIC          0x4e535941u /* "AYSN" */
-#define AYANA_SNAP_VERSION        6u
+#define AYANA_SNAP_VERSION        7u
 
 #define AYANA_SNAP_F_CONSISTENT   (1u << 0) /* everything stood still */
 #define AYANA_SNAP_F_BY_APP       (1u << 1) /* nobody in the container asked for it */
 
 #define AYANA_PAGE_RAW            1u
-#define AYANA_PAGE_RLE            2u
+#define AYANA_PAGE_PACKED         2u
 
 #define AYANA_SNAP_MIN_FREE_BYTES (64ULL * 1024ULL * 1024ULL) /* 64 MB disk guard */
 
@@ -47,12 +47,17 @@ int      ayana_snap_is_excluded_vma(uint64_t start, uint64_t end,
 int      ayana_snap_page_is_zero(const void *page, uint32_t page_size);
 uint64_t ayana_snap_page_hash64(const void *page, uint32_t page_size);
 
-/* Fast zero-allocation byte-run RLE codec for snapshot pages.
- * Returns compressed/decompressed byte count (> 0), or 0 if output overflows dst_cap
- * or input is malformed. */
-uint32_t ayana_snap_rle_compress(const uint8_t *src, uint32_t src_len,
-                                 uint8_t *dst, uint32_t dst_cap);
-uint32_t ayana_snap_rle_decompress(const uint8_t *src, uint32_t src_len,
-                                   uint8_t *dst, uint32_t dst_cap);
+/* Pages are packed as sequences of literal bytes and copies of what came before, which may lie in
+ * the pages right before it, up to AYANA_SNAP_WINDOW in all: the memory of a program repeats
+ * itself from page to page more than within one.
+ *
+ * Packs win[at .. at + len), len > 0 and at + len <= AYANA_SNAP_WINDOW. The table goes on from page
+ * to page of one window and is all zeros at its start. Returns the length, or 0 if it is not below cap. */
+#define AYANA_SNAP_WINDOW 65536u
+#define AYANA_SNAP_TABLE  4096u
+uint32_t ayana_snap_pack(const uint8_t *win, uint32_t at, uint32_t len, uint8_t *dst, uint32_t cap,
+                         uint16_t table[AYANA_SNAP_TABLE]);
+/* Fills dst[0 .. len), with the [back] bytes before dst to copy from. 0, or -1 for a broken input. */
+int      ayana_snap_unpack(const uint8_t *src, uint32_t src_len, uint8_t *dst, uint32_t len, uint32_t back);
 
 #endif /* AYANA_SNAPSHOT_H */
