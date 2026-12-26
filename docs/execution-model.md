@@ -1994,10 +1994,36 @@ running as running and gives a full-screen program its screen again. The
 numbers of trees that are still to come back are kept for them; a new shell that
 starts in such a place takes the place's number.
 
+*Big programs.* All threads of a process come back, each with its registers, its
+number and name, its signal mask, nice value and alternate stack: the first one
+builds the process and makes the others, which wait until all of it is there.
+Descriptors of the kernel's own come back too: `epoll` sets with their watches,
+event counters, timers with the time they have left, `signalfd` and `pidfd`, and
+locks on files, POSIX ones last, as they vanish when any descriptor of their
+file is closed. A shared mapping of a file is made again only if the file still
+has the content the program saw in it.
+
+*Sockets.* What stays inside the container works on: both ends of a socket pair
+with the data nobody has read, servers with their port or name, and datagram
+sockets. The kernel does not tell which two sockets are a pair, so the engine
+marks both when they are made (`SO_MAX_PACING_RATE`, which has no meaning for
+them). A connection to anything else is made again as a broken one: a read
+gives `ECONNRESET`, as after a loss of the network, and programs connect again.
+This replaces the rule above that a program with such a connection is restarted:
+the program keeps its work, which is what it is there for. A connection between
+two processes of the container by a name (`connect`) also counts as broken.
+
+*What it costs.* The programs stand still while they are written, and a big one
+fills hundreds of megabytes each time. So the time between two snapshots grows
+with their size: 8 MB for a minute of work, 40 MB for a minute when the app
+leaves the screen. A full-screen program draws only what changes, and its
+terminal is a new one: the app shows it another size for a moment, until it has
+drawn everything.
+
 Not built yet: incremental snapshots, waits that continue with their remaining
-time, sockets, `epoll`, shared writable memory, processes with several threads,
-daemons that belong to no tab, restore after an app update or a reboot, and
-cgroup membership.
+time, memory shared without a file, `inotify`, pseudo-terminals made by a program
+of the container, daemons that belong to no tab, restore after an app update or a
+reboot, and cgroup membership.
 
 --------------------------------------------------------------------------
 ## 10. Remaining seams
@@ -2301,13 +2327,8 @@ has (dispatch entries, the keeper, the shared state).
 
 **Milestone 4: deep Linux.** The steps keep the numbers they have always had;
 they are built in the order given here.
-- **Step 10:** snapshots and restore (9). Memory snapshots and the cold
-  restore of one terminal's process tree are built. Next, big programs: one
-  with several threads or an open connection is saved but not started again
-  from there. Threads first (their registers are known when the program is
-  held), then connections between programs of the container; a connection to
-  the network cannot outlive the app, and the program is told so the way Linux
-  tells it.
+- **Step 10:** snapshots and restore (9). Built, big programs with threads and
+  sockets included; what is left is listed in section 9.
 - **Step 12a:** isolation: the namespace operations listed below, mounts of
   their own, the network helper for nested networks. cgroup v2 is built (3.4).
 - **Step 12b:** disk images, overlay and FUSE owners; then systemd as init.
