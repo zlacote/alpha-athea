@@ -11,6 +11,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
@@ -51,10 +53,15 @@ internal class RootfsInstaller(private val context: Context) {
             }
             writeTextAtomic(File(rootfsDir, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost\n")
             ensureStandardDirs()
-            markerFile.writeText("ok\n")
+            markerFile.writeText(MARKER_DONE)
             AyanaLog.log("rootfs", "extracted rootfs in ${System.currentTimeMillis() - t0} ms")
         } else {
             ensureStandardDirs()
+            if (markerFile.readText() != MARKER_DONE) { // unpacked by a version that forgot owners and setuid
+                runCatching { context.assets.open(ROOTFS_ASSET).use { extractTar(it, rootfsDir, onlyAccess = true) } }
+                    .onSuccess { markerFile.writeText(MARKER_DONE) }
+                    .onFailure { AyanaLog.log("rootfs", "owners of files not restored: ${it.message}") }
+            }
         }
         ensureWorldReadable(File(rootfsDir, "etc/hosts"))
         ensureWorldReadable(File(rootfsDir, "etc/resolv.conf"))
@@ -86,7 +93,7 @@ internal class RootfsInstaller(private val context: Context) {
             File(rootfsDir, "var/cache/apt/archives/partial"),
         )
         for (dir in dirs) {
-            if (!dir.isDirectory) dir.mkdirs()
+            makeDirs(dir)
         }
         runCatching { Os.chmod(File(rootfsDir, "tmp").path, 0x3ff) } // 01777
     }
@@ -135,7 +142,8 @@ internal class RootfsInstaller(private val context: Context) {
         if (file.isFile) runCatching { Os.chmod(file.path, MODE_0644) }
     }
 
-    private fun extractTar(raw: InputStream, dest: File) {
+    /** With [onlyAccess] nothing is unpacked: files that are there get the owner and mode that were not kept. */
+    private fun extractTar(raw: InputStream, dest: File, onlyAccess: Boolean = false) {
         val input = BufferedInputStream(raw, IO_BUFFER_SIZE)
         val header = ByteArray(512)
         val copyBuf = ByteArray(IO_BUFFER_SIZE)
@@ -155,6 +163,8 @@ internal class RootfsInstaller(private val context: Context) {
             }
             val size = parseOctal(header, 124, 12)
             val mode = parseOctal(header, 100, 8).toInt()
+            val uid = parseOctal(header, 108, 8).toInt()
+            val gid = parseOctal(header, 116, 8).toInt()
             val type = header[156].toInt().toChar()
 
             if (type == 'x' || type == 'g' || type == 'L' || type == 'K') {
@@ -208,15 +218,21 @@ internal class RootfsInstaller(private val context: Context) {
                 }
             }
             val target = if (cleanName.isEmpty()) dest else File(dest, cleanName)
+            if (onlyAccess) {
+                val isDir = type == '5'
+                if (isDir || type == '0' || type == '\u0000' || type == '1') addAccess(target, mode, uid, gid, isDir)
+                skipBytes(input, size + pad512(size))
+                continue
+            }
             val parent = target.parentFile
-            if (parent != null && !parent.isDirectory) parent.mkdirs()
+            if (parent != null) makeDirs(parent)
 
             when (type) {
                 '5' -> {
                     if (!target.isDirectory && !target.mkdirs()) {
                         throw IOException("mkdir failed: ${target.path}")
                     }
-                    runCatching { Os.chmod(target.path, (mode and 0x1ff) or 0x1c0) } // | 0700
+                    setAccess(target, mode, uid, gid, isDir = true)
                     skipBytes(input, size + pad512(size))
                 }
                 '2' -> {
@@ -236,23 +252,51 @@ internal class RootfsInstaller(private val context: Context) {
                                     copyStream(srcIn, dstOut, -1L, copyBuf)
                                 }
                             }
-                            runCatching { Os.chmod(target.path, (mode and 0x1ff) or 0x180) } // | 0600
+                            setAccess(target, mode, uid, gid, isDir = false)
                         }
                     }
                     skipBytes(input, size + pad512(size))
                 }
                 '0', '\u0000', '7' -> {
-                    if (isSymlink(target)) target.delete()
+                    removeEntry(target)
                     FileOutputStream(target).use { dstOut ->
                         copyStream(input, dstOut, size, copyBuf)
                     }
                     skipBytes(input, pad512(size))
-                    runCatching { Os.chmod(target.path, (mode and 0x1ff) or 0x180) } // | 0600
+                    setAccess(target, mode, uid, gid, isDir = false)
                 }
                 else -> {
                     skipBytes(input, size + pad512(size))
                 }
             }
+        }
+    }
+
+    /** Directories that anybody in the container may enter; Android would close them to all but the app. */
+    private fun makeDirs(dir: File) {
+        if (dir.isDirectory) return
+        dir.parentFile?.let { makeDirs(it) }
+        if (dir.mkdir()) runCatching { Os.chmod(dir.path, 0x1ed) } // 0755
+    }
+
+    /** The mode of a file, and what the disk cannot say about it, the way the runtime notes it down. */
+    private fun setAccess(file: File, mode: Int, uid: Int, gid: Int, isDir: Boolean) {
+        runCatching { Os.chmod(file.path, (mode and 0x1ff) or if (isDir) 0x1c0 else 0x180) } // | 0700 or 0600
+        val record = accessRecord(mode, uid, gid, isDir)
+        if (record != null) {
+            runCatching { Os.setxattr(file.path, ACCESS_RECORD, record, 0) }
+                .onFailure { AyanaLog.log("rootfs", "owner of ${file.name} not kept: ${it.message}") }
+        } else {
+            runCatching { Os.removexattr(file.path, ACCESS_RECORD) }
+        }
+    }
+
+    private fun addAccess(file: File, mode: Int, uid: Int, gid: Int, isDir: Boolean) {
+        val record = accessRecord(mode, uid, gid, isDir) ?: return
+        val type = runCatching { Os.lstat(file.path).st_mode and 0xf000 }.getOrDefault(0)
+        if (type != if (isDir) 0x4000 else 0x8000) return
+        if (runCatching { Os.getxattr(file.path, ACCESS_RECORD) }.isFailure) {
+            runCatching { Os.setxattr(file.path, ACCESS_RECORD, record, 0) }
         }
     }
 
@@ -389,7 +433,18 @@ internal class RootfsInstaller(private val context: Context) {
 
     private fun pad512(size: Long): Long = (512L - (size and 511L)) and 511L
 
-    private companion object {
+    internal companion object {
+        /** Owner and mode as `struct ayana_xattr_meta` of the runtime has them; null when the disk says it all. */
+        fun accessRecord(mode: Int, uid: Int, gid: Int, isDir: Boolean): ByteArray? {
+            val all = mode and 0xfff
+            val onDisk = (all and 0x1ff) or if (isDir) 0x1c0 else 0x180
+            if (uid == 0 && gid == 0 && all == onDisk) return null
+            return ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x41594d44).putInt(7).putInt(uid).putInt(gid).putInt(all).array()
+        }
+
+        private const val ACCESS_RECORD = "user.ayana.meta"
+        private const val MARKER_DONE = "ok access\n"
         const val ROOTFS_ASSET = "rootfs.tar"
         const val MARKER_NAME = "rootfs-trixie-v1.ok"
         const val IO_BUFFER_SIZE = 65536
