@@ -5,6 +5,8 @@
  * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
  */
 #include "ayana/ns_user.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/shared_state.h"
 #define STATX_NLINK_OFF 16u
 #include "ayana/util.h"
 #include "ayana/errno.h"
@@ -68,6 +70,63 @@ int ayana_creds_has_cap(const struct ayana_creds *c, uint32_t cap) {
   return ((c->cap_eff >> cap) & 1ULL) ? 1 : 0;
 }
 
+static __attribute__((noinline))
+uint32_t id_moved(const struct ayana_creds *c, int gid, uint32_t id, int in) {
+  struct ayana_sh_ns ns;
+  return (c->sh && ayana_shstate_find_ns(c->sh, c->ns_id, &ns)) ? ayana_id_move(&ns, gid, id, in) : AYANA_NO_ID;
+}
+
+uint32_t ayana_creds_shown(const struct ayana_creds *c, int gid, uint32_t id) {
+  if (!c || c->ns_id <= 1u) return id;
+  uint32_t v = id_moved(c, gid, id, 1);
+  return v == AYANA_NO_ID ? AYANA_OVERFLOW_ID : v;
+}
+
+uint32_t ayana_creds_meant(const struct ayana_creds *c, int gid, uint32_t id) {
+  return (!c || c->ns_id <= 1u || id == AYANA_NO_ID) ? id : id_moved(c, gid, id, 0);
+}
+
+__attribute__((noinline))
+int ayana_creds_has_cap_in(const struct ayana_creds *c, uint32_t ns, uint32_t cap) {
+  struct ayana_sh_ns r;
+  if (!c) return 0;
+  while (ns != c->ns_id) {
+    if (ns <= 1u || !c->sh || !ayana_shstate_find_ns(c->sh, ns, &r) || r.kind != AYANA_NS_USER) return 0;
+    if (r.parent_id == c->ns_id && r.owner_uid == c->euid) return 1;
+    ns = r.parent_id;
+  }
+  return ayana_creds_has_cap(c, cap);
+}
+
+int ayana_creds_knows(const struct ayana_creds *c, uint32_t uid, uint32_t gid) {
+  return c->ns_id <= 1u || (id_moved(c, 0, uid, 1) != AYANA_NO_ID && id_moved(c, 1, gid, 1) != AYANA_NO_ID);
+}
+
+int ayana_creds_has_cap_over(const struct ayana_creds *c, uint32_t uid, uint32_t gid, uint32_t cap) {
+  if (!ayana_creds_has_cap(c, cap)) return 0;
+  return ayana_creds_knows(c, uid, gid);
+}
+
+void ayana_creds_show_stat(const struct ayana_creds *c, int statx, void *st) {
+  if (!c || c->ns_id <= 1u || !st) return;
+  uint32_t id[2];
+  uint8_t *at = (uint8_t *)st + (statx ? 0x14u : AYANA_STAT_UID_OFF);
+  ayana_memcpy(id, at, sizeof(id));
+  id[0] = ayana_creds_shown(c, 0, id[0]);
+  id[1] = ayana_creds_shown(c, 1, id[1]);
+  ayana_memcpy(at, id, sizeof(id));
+}
+
+void ayana_creds_enter_ns(struct ayana_creds *c, uint32_t ns) {
+  c->ns_id = ns;
+  c->cap_eff = AYANA_CAP_FULL_MASK;
+  c->cap_prm = AYANA_CAP_FULL_MASK;
+  c->cap_bnd = AYANA_CAP_FULL_MASK;
+  c->cap_inh = 0ULL;
+  c->cap_amb = 0ULL;
+  c->keep_caps = 0u;
+}
+
 int ayana_creds_in_group(const struct ayana_creds *c, uint32_t gid) {
   if (!c) return 0;
   if (c->egid == gid || c->fsgid == gid) return 1;
@@ -81,21 +140,22 @@ int ayana_creds_in_group(const struct ayana_creds *c, uint32_t gid) {
 
 static void adjust_caps_on_uid_change(struct ayana_creds *c,
                                       uint32_t old_ruid, uint32_t old_euid, uint32_t old_suid) {
-  int was_any_root = (old_ruid == 0u || old_euid == 0u || old_suid == 0u);
-  int now_all_nonroot = (c->ruid != 0u && c->euid != 0u && c->suid != 0u);
+  const uint32_t root = ayana_creds_meant(c, 0, 0u);
+  int was_any_root = (old_ruid == root || old_euid == root || old_suid == root);
+  int now_all_nonroot = (c->ruid != root && c->euid != root && c->suid != root);
   if (was_any_root && now_all_nonroot && !c->keep_caps) {
     c->cap_prm = 0ULL;
     c->cap_eff = 0ULL;
     c->cap_amb = 0ULL;
-  } else if (old_euid == 0u && c->euid != 0u) {
+  } else if (old_euid == root && c->euid != root) {
     c->cap_eff = 0ULL;
-  } else if (old_euid != 0u && c->euid == 0u) {
+  } else if (old_euid != root && c->euid == root) {
     c->cap_eff = c->cap_prm;
   }
 }
 
 long ayana_creds_setuid(struct ayana_creds *c, uint32_t uid) {
-  if (!c || uid == NOCHANGE_ID) return -E_INVAL;
+  if (!c || (uid = ayana_creds_meant(c, 0, uid)) == NOCHANGE_ID) return -E_INVAL;
   u_lock(c);
   uint32_t oru = c->ruid, oeu = c->euid, osu = c->suid;
   if (ayana_creds_has_cap(c, AYANA_CAP_SETUID)) {
@@ -112,7 +172,7 @@ long ayana_creds_setuid(struct ayana_creds *c, uint32_t uid) {
 }
 
 long ayana_creds_setgid(struct ayana_creds *c, uint32_t gid) {
-  if (!c || gid == NOCHANGE_ID) return -E_INVAL;
+  if (!c || (gid = ayana_creds_meant(c, 1, gid)) == NOCHANGE_ID) return -E_INVAL;
   u_lock(c);
   if (ayana_creds_has_cap(c, AYANA_CAP_SETGID)) {
     c->rgid = c->egid = c->sgid = c->fsgid = gid;
@@ -126,8 +186,15 @@ long ayana_creds_setgid(struct ayana_creds *c, uint32_t gid) {
   return 0;
 }
 
+/* A number a program gives, or -1 for no change. 0: there is no such user in its namespace. */
+static int wanted(const struct ayana_creds *c, int gid, uint32_t *id) {
+  if (*id == NOCHANGE_ID) return 1;
+  *id = ayana_creds_meant(c, gid, *id);
+  return *id != NOCHANGE_ID;
+}
+
 long ayana_creds_setreuid(struct ayana_creds *c, uint32_t ruid, uint32_t euid) {
-  if (!c) return -E_INVAL;
+  if (!c || !wanted(c, 0, &ruid) || !wanted(c, 0, &euid)) return -E_INVAL;
   u_lock(c);
   uint32_t oru = c->ruid, oeu = c->euid, osu = c->suid;
   int priv = ayana_creds_has_cap(c, AYANA_CAP_SETUID);
@@ -145,7 +212,7 @@ long ayana_creds_setreuid(struct ayana_creds *c, uint32_t ruid, uint32_t euid) {
 }
 
 long ayana_creds_setregid(struct ayana_creds *c, uint32_t rgid, uint32_t egid) {
-  if (!c) return -E_INVAL;
+  if (!c || !wanted(c, 1, &rgid) || !wanted(c, 1, &egid)) return -E_INVAL;
   u_lock(c);
   uint32_t org = c->rgid, oeg = c->egid, osg = c->sgid;
   int priv = ayana_creds_has_cap(c, AYANA_CAP_SETGID);
@@ -162,7 +229,7 @@ long ayana_creds_setregid(struct ayana_creds *c, uint32_t rgid, uint32_t egid) {
 }
 
 long ayana_creds_setresuid(struct ayana_creds *c, uint32_t ruid, uint32_t euid, uint32_t suid) {
-  if (!c) return -E_INVAL;
+  if (!c || !wanted(c, 0, &ruid) || !wanted(c, 0, &euid) || !wanted(c, 0, &suid)) return -E_INVAL;
   u_lock(c);
   uint32_t oru = c->ruid, oeu = c->euid, osu = c->suid;
   if (!ayana_creds_has_cap(c, AYANA_CAP_SETUID)) {
@@ -180,7 +247,7 @@ long ayana_creds_setresuid(struct ayana_creds *c, uint32_t ruid, uint32_t euid, 
 }
 
 long ayana_creds_setresgid(struct ayana_creds *c, uint32_t rgid, uint32_t egid, uint32_t sgid) {
-  if (!c) return -E_INVAL;
+  if (!c || !wanted(c, 1, &rgid) || !wanted(c, 1, &egid) || !wanted(c, 1, &sgid)) return -E_INVAL;
   u_lock(c);
   uint32_t org = c->rgid, oeg = c->egid, osg = c->sgid;
   if (!ayana_creds_has_cap(c, AYANA_CAP_SETGID)) {
@@ -200,6 +267,7 @@ long ayana_creds_setfsuid(struct ayana_creds *c, uint32_t fsuid) {
   if (!c) return -E_INVAL;
   u_lock(c);
   uint32_t old = c->fsuid;
+  fsuid = ayana_creds_meant(c, 0, fsuid);
   if (fsuid != NOCHANGE_ID) {
     if (ayana_creds_has_cap(c, AYANA_CAP_SETUID) ||
         fsuid == c->ruid || fsuid == c->euid || fsuid == c->suid || fsuid == c->fsuid) {
@@ -207,13 +275,14 @@ long ayana_creds_setfsuid(struct ayana_creds *c, uint32_t fsuid) {
     }
   }
   u_unlock(c);
-  return (long)old;
+  return (long)ayana_creds_shown(c, 0, old);
 }
 
 long ayana_creds_setfsgid(struct ayana_creds *c, uint32_t fsgid) {
   if (!c) return -E_INVAL;
   u_lock(c);
   uint32_t old = c->fsgid;
+  fsgid = ayana_creds_meant(c, 1, fsgid);
   if (fsgid != NOCHANGE_ID) {
     if (ayana_creds_has_cap(c, AYANA_CAP_SETGID) ||
         fsgid == c->rgid || fsgid == c->egid || fsgid == c->sgid || fsgid == c->fsgid) {
@@ -221,13 +290,13 @@ long ayana_creds_setfsgid(struct ayana_creds *c, uint32_t fsgid) {
     }
   }
   u_unlock(c);
-  return (long)old;
+  return (long)ayana_creds_shown(c, 1, old);
 }
 
 long ayana_creds_getresuid(const struct ayana_creds *c, struct ayana_thread *t,
                            void *ru, void *eu, void *su) {
   if (!c || !t || !t->ops) return -E_INVAL;
-  uint32_t v0 = c->ruid, v1 = c->euid, v2 = c->suid;
+  uint32_t v0 = ayana_creds_shown(c, 0, c->ruid), v1 = ayana_creds_shown(c, 0, c->euid), v2 = ayana_creds_shown(c, 0, c->suid);
   if (ru && t->ops->copy_to_user(ru, &v0, 4u) < 0) return -E_FAULT;
   if (eu && t->ops->copy_to_user(eu, &v1, 4u) < 0) return -E_FAULT;
   if (su && t->ops->copy_to_user(su, &v2, 4u) < 0) return -E_FAULT;
@@ -237,7 +306,7 @@ long ayana_creds_getresuid(const struct ayana_creds *c, struct ayana_thread *t,
 long ayana_creds_getresgid(const struct ayana_creds *c, struct ayana_thread *t,
                            void *rg, void *eg, void *sg) {
   if (!c || !t || !t->ops) return -E_INVAL;
-  uint32_t v0 = c->rgid, v1 = c->egid, v2 = c->sgid;
+  uint32_t v0 = ayana_creds_shown(c, 1, c->rgid), v1 = ayana_creds_shown(c, 1, c->egid), v2 = ayana_creds_shown(c, 1, c->sgid);
   if (rg && t->ops->copy_to_user(rg, &v0, 4u) < 0) return -E_FAULT;
   if (eg && t->ops->copy_to_user(eg, &v1, 4u) < 0) return -E_FAULT;
   if (sg && t->ops->copy_to_user(sg, &v2, 4u) < 0) return -E_FAULT;
@@ -251,23 +320,33 @@ long ayana_creds_getgroups(const struct ayana_creds *c, struct ayana_thread *t,
   if (n > AYANA_MAX_GROUPS) n = AYANA_MAX_GROUPS;
   if (size == 0) return (long)n;
   if ((uint64_t)size < (uint64_t)n) return -E_INVAL;
-  if (n > 0u) {
-    long cr = t->ops->copy_to_user(user_list, c->groups, (uint64_t)n * sizeof(uint32_t));
+  for (uint32_t i = 0u; i < n; i++) {
+    uint32_t v = ayana_creds_shown(c, 1, c->groups[i]);
+    long cr = t->ops->copy_to_user((uint8_t *)user_list + i * 4u, &v, 4u);
     if (cr < 0) return cr;
   }
   return (long)n;
 }
 
+/* Groups can be left only where that takes nothing away from who made the namespace. */
+static __attribute__((noinline)) int groups_open(const struct ayana_creds *c) {
+  struct ayana_sh_ns ns;
+  if (c->ns_id <= 1u) return 1;
+  return c->sh && ayana_shstate_find_ns(c->sh, c->ns_id, &ns) && ns.ranges[1] != 0u &&
+         (ns.flags & AYANA_USERNS_F_NO_SETGROUPS) == 0u;
+}
+
 long ayana_creds_setgroups(struct ayana_creds *c, struct ayana_thread *t,
                            long size, const void *user_list) {
   if (!c || !t || !t->ops) return -E_INVAL;
-  if (!ayana_creds_has_cap(c, AYANA_CAP_SETGID)) return -E_PERM;
+  if (!ayana_creds_has_cap(c, AYANA_CAP_SETGID) || !groups_open(c)) return -E_PERM;
   if (size < 0 || (uint64_t)size > AYANA_MAX_GROUPS) return -E_INVAL;
   uint32_t tmp[AYANA_MAX_GROUPS];
   if (size > 0) {
     long cr = t->ops->copy_from_user(tmp, user_list, (uint64_t)size * sizeof(uint32_t));
     if (cr < 0) return cr;
   }
+  for (long i = 0; i < size; i++) if ((tmp[i] = ayana_creds_meant(c, 1, tmp[i])) == NOCHANGE_ID) return -E_INVAL;
   u_lock(c);
   c->ngroups = (uint32_t)size;
   if (size > 0) ayana_memcpy(c->groups, tmp, (size_t)size * sizeof(uint32_t));
@@ -342,10 +421,10 @@ int ayana_dac_check(const struct ayana_creds *c,
   uint32_t want = want_rwx & 7u;
   int is_dir = ((file_mode & S_IFMT_V) == S_IFDIR_V) ? 1 : 0;
 
-  if (ayana_creds_has_cap(c, AYANA_CAP_DAC_OVERRIDE)) {
+  if (ayana_creds_has_cap_over(c, file_uid, file_gid, AYANA_CAP_DAC_OVERRIDE)) {
     if (is_dir || (want & 1u) == 0u || (file_mode & 0111u) != 0u) return 0;
   }
-  if ((want & 2u) == 0u && ayana_creds_has_cap(c, AYANA_CAP_DAC_READ_SEARCH)) {
+  if ((want & 2u) == 0u && ayana_creds_has_cap_over(c, file_uid, file_gid, AYANA_CAP_DAC_READ_SEARCH)) {
     if (is_dir || (want & 1u) == 0u) return 0;
   }
 
@@ -368,7 +447,9 @@ void ayana_creds_apply_exec(struct ayana_creds *c,
   uint32_t new_euid = c->euid;
   uint32_t new_egid = c->egid;
 
-  if (!no_new_privs) {
+  const uint32_t root = ayana_creds_meant(c, 0, 0u);
+  /* A file of somebody the namespace does not know gives nothing. */
+  if (!no_new_privs && ayana_creds_knows(c, file_uid, file_gid)) {
     if ((file_mode & S_ISUID_V) != 0u) new_euid = file_uid;
     if ((file_mode & S_ISGID_V) != 0u && (file_mode & 0010u) != 0u) new_egid = file_gid;
   }
@@ -377,13 +458,10 @@ void ayana_creds_apply_exec(struct ayana_creds *c,
   c->euid = c->suid = c->fsuid = new_euid;
   c->egid = c->sgid = c->fsgid = new_egid;
 
-  if (c->euid == 0u) {
-    c->cap_prm = c->cap_bnd;
-    c->cap_eff = c->cap_prm;
-  } else {
-    c->cap_prm = c->cap_amb;
-    c->cap_eff = c->cap_amb;
-  }
+  if (changed) c->cap_amb = 0ULL;
+  c->cap_prm = c->cap_amb;
+  if (root != AYANA_NO_ID && (c->euid == root || c->ruid == root)) c->cap_prm |= c->cap_bnd | c->cap_inh;
+  c->cap_eff = (root != AYANA_NO_ID && c->euid == root) ? c->cap_prm : c->cap_amb;
   if (changed && out_set_secure) *out_set_secure = 1;
 }
 

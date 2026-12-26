@@ -14,6 +14,7 @@
 #include "ayana/engine.h"
 
 /* Places in struct stat of the kernel. */
+#define AYANA_STAT_INO_OFF   8u
 #if defined(__x86_64__) /* host tests */
 #define AYANA_STAT_MODE_OFF  24u
 #define AYANA_STAT_NLINK_OFF 16u
@@ -47,6 +48,7 @@
 #define AYANA_CAP_SYS_RESOURCE    24u
 #define AYANA_CAP_SYS_TIME        25u
 #define AYANA_CAP_MKNOD           27u
+#define AYANA_CAP_SETFCAP         31u
 
 #define AYANA_CAP_FULL_MASK       ((1ULL << 41) - 1ULL)
 
@@ -85,9 +87,14 @@ struct ayana_xattr_meta {
   uint32_t nlink;
 };
 
+struct ayana_shstate_view;
+
+/* All numbers here are those of the container's first user namespace; what a program says or is told goes
+ * through the map of its own one (`ns_id`, in the shared state `sh`). */
 struct ayana_creds {
   uint32_t lock;
   uint32_t ns_id;
+  const struct ayana_shstate_view *sh;
   uint32_t real_uid; /* Android app uid (mapped <-> virtual 0) */
   uint32_t real_gid; /* Android app gid (mapped <-> virtual 0) */
   uint32_t ruid;
@@ -121,6 +128,22 @@ void ayana_creds_init(struct ayana_creds *c,
 void ayana_creds_post_fork(struct ayana_creds *c);
 
 int  ayana_creds_has_cap(const struct ayana_creds *c, uint32_t cap);
+/* The same over what belongs to the user namespace `ns`: its own one or one below. */
+int  ayana_creds_has_cap_in(const struct ayana_creds *c, uint32_t ns, uint32_t cap);
+/* The same over a file or whatever else has an owner: its namespace has to know them. */
+int  ayana_creds_has_cap_over(const struct ayana_creds *c, uint32_t uid, uint32_t gid, uint32_t cap);
+
+/* Have both a number in its namespace? */
+int  ayana_creds_knows(const struct ayana_creds *c, uint32_t uid, uint32_t gid);
+
+/* What a user (`gid` = 0) or a group (1) of the container is for this program, and back: AYANA_NO_ID when
+ * there is no such user in its namespace. */
+uint32_t ayana_creds_shown(const struct ayana_creds *c, int gid, uint32_t id);
+uint32_t ayana_creds_meant(const struct ayana_creds *c, int gid, uint32_t id);
+/* The owner in a struct stat (statx: 1) as the program sees it. */
+void ayana_creds_show_stat(const struct ayana_creds *c, int statx, void *st);
+/* Into a user namespace: every capability, but only there. */
+void ayana_creds_enter_ns(struct ayana_creds *c, uint32_t ns);
 
 int  ayana_creds_in_group(const struct ayana_creds *c, uint32_t gid);
 

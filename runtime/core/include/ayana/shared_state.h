@@ -60,28 +60,67 @@ struct ayana_sh_proc {
   uint32_t ns_net;
   uint32_t euid;
   uint32_t suid;
+  uint32_t egid;
+  uint32_t pad;
 };
 
+/* A mount of the mount namespace `ns_mnt`, in the order they were made. A namespace without rows
+ * has what every container starts with. A real_path that begins with `@` is below the root. */
 struct ayana_sh_mount {
   uint32_t ns_mnt;
   uint32_t kind;
   uint32_t flags;
-  uint32_t pad;
+  uint32_t id;
   char     vprefix[128];
   char     real_path[256];
 };
 
+/* `count` user or group numbers from `inside` on are those from `outside` on in the container's first
+ * namespace, whichever namespace the map was written from. */
+struct ayana_id_range {
+  uint32_t inside;
+  uint32_t outside;
+  uint32_t count;
+};
+
+#define AYANA_ID_RANGES 16u
+#define AYANA_NO_ID     0xffffffffu
+#define AYANA_OVERFLOW_ID 65534u
+
+#define AYANA_USERNS_F_NO_SETGROUPS (1u << 0) /* "deny" in /proc/<pid>/setgroups */
+#define AYANA_USERNS_F_SETFCAP      (1u << 1) /* who made it could have given files capabilities */
+
+/* A namespace. The first ones of the container are number 1 in every kind, and only the uts one of them
+ * has a row. */
 struct ayana_sh_ns {
   uint32_t ns_id;
-  uint32_t kind;
-  uint32_t parent_id;
-  uint32_t owner_uid;
+  uint32_t kind;      /* AYANA_NS_* */
+  uint32_t parent_id; /* the user namespace it was made in */
+  uint32_t owner_uid; /* who made it */
   uint32_t flags;
+  uint32_t ranges[2]; /* of user and of group numbers; 0: no map yet */
   uint32_t pad;
-  int64_t  time_offset_ns;
-  char     uts_nodename[68];
-  char     uts_domainname[68];
+  union {
+    struct {
+      char nodename[68];
+      char domainname[68];
+    } uts;
+    struct ayana_id_range map[2][AYANA_ID_RANGES];
+  } u;
 };
+
+/* What a number of the container is in `ns` (inside), or one of `ns` in the container (outside); of a user
+ * (`gid` = 0) or a group (1). AYANA_NO_ID when it has none there; programs are shown AYANA_OVERFLOW_ID then. */
+static inline uint32_t ayana_id_move(const struct ayana_sh_ns *ns, int gid, uint32_t id, int in) {
+  for (uint32_t i = 0u; i < ns->ranges[gid] && i < AYANA_ID_RANGES; i++) {
+    const struct ayana_id_range *g = &ns->u.map[gid][i];
+    uint32_t from = in ? g->outside : g->inside;
+    if (id >= from && id - from < g->count) return (in ? g->inside : g->outside) + (id - from);
+  }
+  return AYANA_NO_ID;
+}
+static inline uint32_t ayana_id_inside(const struct ayana_sh_ns *ns, int gid, uint32_t id) { return ayana_id_move(ns, gid, id, 1); }
+static inline uint32_t ayana_id_outside(const struct ayana_sh_ns *ns, int gid, uint32_t id) { return ayana_id_move(ns, gid, id, 0); }
 
 struct ayana_sh_vfd {
   uint64_t cookie;
@@ -162,7 +201,7 @@ struct ayana_shstate_syscalls {
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct ayana_sh_proc) == 64, "sh_proc size");
+_Static_assert(sizeof(struct ayana_sh_proc) == 72, "sh_proc size");
 _Static_assert(sizeof(struct ayana_sh_vfd) == 152, "sh_vfd size");
 _Static_assert(sizeof(struct ayana_sh_port) == 40, "sh_port size");
 _Static_assert(sizeof(struct ayana_sh_unix) == 144, "sh_unix size");
@@ -209,6 +248,9 @@ int  ayana_shstate_find_proc_by_rpid(const struct ayana_shstate_view *v,
 
 /* Flags of the cgroup table, 0 while no cgroup was ever created. */
 uint32_t ayana_shstate_cgroup_flags(const struct ayana_shstate_view *v);
+
+/* The namespace with this number, but for the first user namespace, which has no row. */
+int ayana_shstate_find_ns(const struct ayana_shstate_view *v, uint32_t ns_id, struct ayana_sh_ns *out);
 
 int ayana_shstate_ports_nonempty(const struct ayana_shstate_view *v);
 int ayana_shstate_port_has_virt(const struct ayana_shstate_view *v, uint16_t virt_port);

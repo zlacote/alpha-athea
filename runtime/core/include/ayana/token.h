@@ -12,10 +12,12 @@
 #include <stdint.h>
 #include "ayana/abi.h"
 #include "ayana/brk.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/mount.h"
 #include "ayana/ns_user.h"
 
 #define AYANA_TOKEN_MAGIC      0x4159544bu /* "AYTK" */
-#define AYANA_TOKEN_VERSION    3u
+#define AYANA_TOKEN_VERSION    4u
 
 #define AYANA_TOKEN_PATH_MAX   512u
 #define AYANA_TOKEN_SOCK_MAX   108u
@@ -58,14 +60,8 @@ struct ayana_state_token {
   uint32_t pgid_virt;
   uint32_t sid_virt;
 
-  uint32_t ns_mnt;
-  uint32_t ns_user;
-  uint32_t ns_pid;
-  uint32_t ns_uts;
-  uint32_t ns_ipc;
-  uint32_t ns_net;
-  uint32_t ns_time;
-  uint32_t ns_cgroup;
+  struct ayana_ns_set ns;
+  uint32_t ns_pad;
 
   uint32_t ruid;
   uint32_t euid;
@@ -95,6 +91,7 @@ struct ayana_state_token {
   char root_real[AYANA_TOKEN_PATH_MAX];
   char root_kreal[AYANA_TOKEN_PATH_MAX];
   char chroot_prefix[128];
+  char cwd_virt[AYANA_MOUNT_CWD_MAX];
   char uts_nodename[68];
   char uts_domainname[68];
   int64_t time_mono_off_ns;

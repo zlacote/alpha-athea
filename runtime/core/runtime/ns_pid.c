@@ -248,8 +248,9 @@ long ayana_pid_setsid(struct ayana_pid_state *ps,
 }
 
 static int kill_permitted(const struct ayana_pid_state *ps, const struct ayana_sh_proc *p,
-                          int sig, uint32_t ruid, uint32_t euid, int has_cap_kill) {
-  if (has_cap_kill || euid == p->uid || euid == p->suid || ruid == p->uid || ruid == p->suid) {
+                          int sig, const struct ayana_creds *c) {
+  if (c->euid == p->uid || c->euid == p->suid || c->ruid == p->uid || c->ruid == p->suid ||
+      ayana_creds_has_cap_in(c, p->ns_user, AYANA_CAP_KILL)) {
     return 1;
   }
   return sig == SIGCONT_V && p->sid_virt == ps->sid_virt;
@@ -259,7 +260,7 @@ long ayana_pid_kill(struct ayana_thread *t,
                     const struct ayana_pid_state *ps,
                     const struct ayana_shstate_view *sh,
                     int32_t pid_arg, int sig,
-                    uint32_t caller_ruid, uint32_t caller_euid, int has_cap_kill,
+                    const struct ayana_creds *caller,
                     long nr_kill) {
   if (!t || !ps || !t->ops || !t->ops->gate) return -E_INVAL;
   if (sig < 0 || sig > 64) return -E_INVAL;
@@ -274,7 +275,7 @@ long ayana_pid_kill(struct ayana_thread *t,
       struct ayana_sh_proc p;
       if (ayana_shstate_find_proc_by_vpid(sh, vpid, &p)) {
         if (p.ns_pid != ps->ns_id) return -E_SRCH;
-        if (!kill_permitted(ps, &p, sig, caller_ruid, caller_euid, has_cap_kill)) return -E_PERM;
+        if (!kill_permitted(ps, &p, sig, caller)) return -E_PERM;
         return t->ops->gate(nr_kill, (long)p.pid_real, sig, 0, 0, 0, 0);
       }
     }
@@ -298,7 +299,7 @@ long ayana_pid_kill(struct ayana_thread *t,
                            ayana_shstate_next_proc(sh, ps->ns_id, is_all ? 0u : want_pgid, at, &p); at = p.pid_virt) {
       if (is_all && (p.pid_virt == 1u || p.pid_virt == ps->pid_virt)) continue;
       matched++;
-      if (!kill_permitted(ps, &p, sig, caller_ruid, caller_euid, has_cap_kill)) {
+      if (!kill_permitted(ps, &p, sig, caller)) {
         last_err = -E_PERM;
         continue;
       }

@@ -227,19 +227,21 @@ static void test_pid_ns_and_kill_scoping(void) {
   struct ayana_thread tk;
   memset(&tk, 0, sizeof(tk));
   tk.ops = &g_kill_ops;
+  struct ayana_creds root;
+  ayana_creds_init(&root, 0u, 0u, 0u, 0u);
 
   g_kill_count = 0;
   check("pid: kill(-1) signals ONLY sibling 5020 (skips init=1, self=5010, ns2=5030)",
-        ayana_pid_kill(&tk, &ps, &view, -1, 15, 0u, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, &view, -1, 15, &root, 129) == 0 &&
         g_kill_count == 1 && g_kill_targets[0] == 5020L);
 
   g_kill_count = 0;
   check("pid: kill(-5010) signals pgid 5010 in ns 1 only, the caller last",
-        ayana_pid_kill(&tk, &ps, &view, -5010, 15, 0u, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, &view, -5010, 15, &root, 129) == 0 &&
         g_kill_count == 2 && g_kill_targets[0] == 5020L && g_kill_targets[1] == 5010L);
 
   check("pid: kill(5030 in other ns) -> ESRCH",
-        ayana_pid_kill(&tk, &ps, &view, 5030, 15, 0u, 0u, 1, 129) == -ESRCH);
+        ayana_pid_kill(&tk, &ps, &view, 5030, 15, &root, 129) == -ESRCH);
 
   /* Group 5555: its leader is gone and has no row, member 5021 is left. */
   p = (struct ayana_sh_proc *)ayana_shstate_writer_begin_draft(rw, sz, AYANA_TBL_PROCS, &drf);
@@ -365,15 +367,17 @@ static void test_step3b_anomalies_ab(void) {
   struct ayana_thread tk;
   memset(&tk, 0, sizeof(tk));
   tk.ops = &g_kill_ops;
+  struct ayana_creds root;
+  ayana_creds_init(&root, 0u, 0u, 0u, 0u);
   g_kill_count = 0;
   check("fixA: standalone kill(foreign pid 99999) -> ESRCH (0 gate calls)",
-        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, 0u, 0u, 1, 129) == -ESRCH && g_kill_count == 0);
+        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, &root, 129) == -ESRCH && g_kill_count == 0);
   check("fixA: standalone kill(local child 1001) -> 0",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 0u, 1, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, &root, 129) == 0 &&
         g_kill_count == 1 && g_kill_targets[0] == 1001L);
   ayana_pid_forget_local_child(&ps, 1001u);
   check("fixA: forgotten child kill -> ESRCH",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 0u, 1, 129) == -ESRCH);
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, &root, 129) == -ESRCH);
 
   /* Anomaly B: xattr write failures must NOT return silent 0, and mknodat must unlink. */
   static uint8_t pbuf[262144] __attribute__((aligned(16)));

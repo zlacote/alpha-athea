@@ -12,6 +12,7 @@
 
 #define AYANA_MAX_MOUNTS         128u
 #define AYANA_MOUNT_VPREFIX_MAX  128u
+#define AYANA_MOUNT_CWD_MAX      256u
 #define AYANA_MOUNT_RPATH_MAX    512u
 #define AYANA_PATH_MAX           1024u
 
@@ -25,16 +26,42 @@ enum ayana_mount_kind {
 #define AYANA_MNT_F_SHARED_STORAGE (1u << 2) /* /sdcard vfat-like semantics (3.1) */
 #define AYANA_MNT_F_RUNTIME        (1u << 3) /* added at run time via mount() (4.6) */
 
+#define AYANA_MNT_F_HIDDEN         (1u << 4) /* something mounted later covers it */
+#define AYANA_MNT_F_NOSUID         (1u << 5)
+#define AYANA_MNT_F_NODEV          (1u << 6)
+#define AYANA_MNT_F_NOEXEC         (1u << 7)
+#define AYANA_MNT_F_NO_ALL         (AYANA_MNT_F_NOSUID | AYANA_MNT_F_NODEV | AYANA_MNT_F_NOEXEC)
+#define AYANA_MNT_F_SETTABLE       (AYANA_MNT_F_RDONLY | AYANA_MNT_F_NOSUID | AYANA_MNT_F_NODEV | AYANA_MNT_F_NOEXEC)
+/* What file system programs see there. */
+#define AYANA_MNT_FS(n)            ((uint32_t)(n) << 8)
+#define AYANA_MNT_FS_MASK          AYANA_MNT_FS(0xffu)
+enum ayana_mount_fs {
+  AYANA_FS_ROOT = 0, AYANA_FS_ANDROID, AYANA_FS_PROC, AYANA_FS_SYSFS, AYANA_FS_DEV,
+  AYANA_FS_DEVPTS, AYANA_FS_TMPFS, AYANA_FS_CGROUP2, AYANA_FS_KINDS
+};
+
 /* The directories of Android a container has under the same name: X(path, flags). In the root of
  * the container each is an empty directory without rights. The kernel, which resolves paths there,
  * gives EACCES where one leads into such a mount, and never a wrong file (4.6). The keeper makes
  * them so when it starts, and says in the shared state whether all of them are. */
 #define AYANA_ANDROID_MOUNTS(X) \
-  X("/proc", 0u) X("/sys", 0u) X("/dev", 0u) X("/system", 0u) X("/apex", 0u) X("/vendor", 0u) \
-  X("/linkerconfig", 0u) X("/system_ext", 0u) X("/product", 0u) X("/odm", 0u) \
-  X("/storage", AYANA_MNT_F_SHARED_STORAGE) X("/sdcard", AYANA_MNT_F_SHARED_STORAGE)
+  X("/proc", AYANA_MNT_FS(AYANA_FS_PROC) | AYANA_MNT_F_NO_ALL) \
+  X("/sys", AYANA_MNT_FS(AYANA_FS_SYSFS) | AYANA_MNT_F_NO_ALL) \
+  X("/dev", AYANA_MNT_FS(AYANA_FS_DEV)) \
+  X("/system", AYANA_MNT_FS(AYANA_FS_ANDROID)) X("/apex", AYANA_MNT_FS(AYANA_FS_ANDROID)) \
+  X("/vendor", AYANA_MNT_FS(AYANA_FS_ANDROID)) X("/linkerconfig", AYANA_MNT_FS(AYANA_FS_ANDROID)) \
+  X("/system_ext", AYANA_MNT_FS(AYANA_FS_ANDROID)) X("/product", AYANA_MNT_FS(AYANA_FS_ANDROID)) \
+  X("/odm", AYANA_MNT_FS(AYANA_FS_ANDROID)) \
+  X("/storage", AYANA_MNT_FS(AYANA_FS_ANDROID) | AYANA_MNT_F_SHARED_STORAGE) \
+  X("/sdcard", AYANA_MNT_FS(AYANA_FS_ANDROID) | AYANA_MNT_F_SHARED_STORAGE)
 
-#define AYANA_SHM_DIR "/.ayana/shm" /* behind /dev/shm, which Android does not have */
+#define AYANA_SHM_DIR    "/.ayana/shm"    /* behind /dev/shm, which Android does not have */
+#define AYANA_CGROUP_DIR "/.ayana/cgroup" /* hierarchy of the emulated cgroup v2, made by the keeper (4.9) */
+#define AYANA_TMPFS_DIR  "/.ayana/tmpfs"  /* a directory for each tmpfs, named by the id of its mount */
+/* More of them, in directories below the root: X(path, directory, flags). */
+#define AYANA_OWN_MOUNTS(X) \
+  X("/dev/shm", AYANA_SHM_DIR, AYANA_MNT_FS(AYANA_FS_TMPFS) | AYANA_MNT_F_NOSUID | AYANA_MNT_F_NODEV) \
+  X("/sys/fs/cgroup", AYANA_CGROUP_DIR, AYANA_MNT_FS(AYANA_FS_CGROUP2) | AYANA_MNT_F_NO_ALL)
 
 struct ayana_mount_row {
   uint32_t active;
@@ -64,6 +91,7 @@ struct ayana_mount_scratch {
 
 struct ayana_mount_table {
   uint32_t lock;
+  uint32_t gen;      /* odd while the rows are being changed; readers look twice */
   uint32_t rows_end; /* no row in use from here on, and nothing in them */
   uint32_t active_ns;
   uint32_t has_runtime_mounts;
@@ -75,6 +103,7 @@ struct ayana_mount_table {
   char     root_real[AYANA_MOUNT_RPATH_MAX];
   char     root_kreal[AYANA_MOUNT_RPATH_MAX];
   char     chroot_prefix[AYANA_MOUNT_VPREFIX_MAX];
+  char     cwd_virt[AYANA_MOUNT_CWD_MAX]; /* where chdir went to; "" when not known */
   struct ayana_mount_row rows[AYANA_MAX_MOUNTS];
 };
 
@@ -116,6 +145,27 @@ long ayana_mount_remount(struct ayana_mount_table *mt, const char *vprefix, uint
 long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix);
 long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,
                            int32_t *out_dir_fd);
+
+/* Puts other rows in place of all there are: begin, a row for each mount (a path that begins with
+ * `@` is below the root), end. With no rows at all it is again what every container starts with.
+ * Others wait meanwhile: only reading memory in between. */
+void ayana_mount_load_begin(struct ayana_mount_table *mt);
+void ayana_mount_load_row(struct ayana_mount_table *mt, const char *vprefix, const char *path,
+                          uint32_t kind, uint32_t flags);
+void ayana_mount_load_end(struct ayana_mount_table *mt, int any);
+
+/* The path of `real` for such a row: `@` in place of the root. Negative when it is too long. */
+long ayana_mount_stored_path(const struct ayana_mount_table *mt, const char *real, char *out, uint32_t cap);
+
+/* For a file of a proc that was mounted in another place: its usual name, in sc->virt. */
+void ayana_mount_kernel_name(const struct ayana_mount_table *mt, struct ayana_mount_scratch *sc);
+
+/* chdir has gone to `virt`; NULL: to a place without a known path. */
+void ayana_mount_entered(struct ayana_mount_table *mt, const char *virt);
+
+/* The current directory as the process has it, in sc->cwd. Returns its length. */
+long ayana_mount_getcwd(const struct ayana_mount_table *mt, struct ayana_mount_scratch *sc, ayana_gate_fn gate,
+                        const struct ayana_mount_syscalls *nrs);
 
 int  ayana_mount_is_mountpoint(const struct ayana_mount_table *mt, const char *norm_vpath);
 

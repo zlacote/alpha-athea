@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include "ayana/cold.h"
+#include "ayana/keeper_ipc.h"
+#include "ayana/shared_state.h"
 
 struct keeper_cold_row {
   uint32_t rpid;
@@ -22,6 +24,16 @@ struct keeper_cold_row {
   uint32_t uid;
   uint32_t gid;
   uint32_t caller; /* it waits for the answer to this very snapshot */
+  struct ayana_ns_set ns;
+};
+
+/* The namespaces and mounts of a snapshot. */
+struct keeper_cold_spaces {
+  struct ayana_sh_ns *ns;
+  struct ayana_sh_mount *mounts;
+  uint32_t ns_n, mounts_n;
+  struct { uint32_t vpid; struct ayana_ns_set ns; } *procs;
+  uint32_t procs_n;
 };
 
 struct keeper_cold_regs {
@@ -54,6 +66,9 @@ void keeper_cold_probe(void);
 struct keeper_cold *keeper_cold_begin(const char *root_real, int state_fd, uint32_t gen,
                                       const struct keeper_cold_ops *ops);
 int  keeper_cold_add(struct keeper_cold *cs, const struct keeper_cold_row *row);
+/* What its processes are in; both lists are the caller's and stay as they are until the end. */
+void keeper_cold_set_spaces(struct keeper_cold *cs, const struct ayana_sh_ns *ns, uint32_t ns_n,
+                            const struct ayana_sh_mount *mounts, uint32_t mounts_n);
 
 /* Stop every process but the caller. Returns 1 if all of them stand still. */
 int  keeper_cold_freeze(struct keeper_cold *cs);
@@ -95,5 +110,8 @@ int  keeper_cold_is_enabled(const char *root_real);
  * trees until those are back. *out is an array of (number, number of the first
  * process of its tree), to be freed. 0 entries when nothing can come back. */
 uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]);
+/* The namespaces of the snapshot that may be resumed; nothing when there is none. */
+void keeper_cold_spaces(const char *root_real, struct keeper_cold_spaces *out);
+void keeper_cold_spaces_free(struct keeper_cold_spaces *s);
 
 #endif /* AYANA_KEEPER_COLD_SAVE_H */

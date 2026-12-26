@@ -25,3 +25,12 @@ rootfs pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_arm64.deb 66aaebb68401a88b4f7
 rootfs pool/main/s/strace/strace_6.8-0ubuntu2_arm64.deb 41a1f7409e46251b6e66db834456cbda1e4f0bf58c52d015a0130630f6ef0a24
 rootfs pool/main/p/procps/procps_4.0.4-4ubuntu3_arm64.deb 840f28f78e5fed0267a7b1088ac4736deeda53ec1ff956b5d83e0d3f64a8649a
 rootfs pool/main/p/procps/libproc2-0_4.0.4-4ubuntu3_arm64.deb f87c4383dda7bea627cb32dc1fa4c27ec44bf0f68aa6d11fa8e44e1877883577
+rootfs pool/main/u/util-linux/mount_2.39.3-9ubuntu6_arm64.deb ad2f31b92f8fe3bcf27441a8758f56c5b9f20356fcf92d85cb03fab9b0d7cc4e
+rootfs pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6_arm64.deb b85e47ddba4b3352a0b5715a74684bb4d70bab5dd6bd1506b3058f4f7dcc0748
+rootfs pool/main/u/util-linux/libmount1_2.39.3-9ubuntu6_arm64.deb c25e54d256ad15e8b183165bf47021bc97f4604372b3264c63904d56955c9098
+rootfs pool/main/u/util-linux/libblkid1_2.39.3-9ubuntu6_arm64.deb 274fa3f3fce678479ad85e834ef99247c0874fe56c6c4a76f086a1110614ffef
+rootfs pool/main/u/util-linux/libsmartcols1_2.39.3-9ubuntu6_arm64.deb d1337ebd313be21fafb250fad741d0f21398b67fab7fc24bd1b28f7008714d2b
+rootfs pool/main/u/util-linux/libuuid1_2.39.3-9ubuntu6_arm64.deb f168c956126f5051136a5ce6fc43e0eab4fc762ae9488ce5d3692ce54b6f1235
+rootfs pool/main/libc/libcap2/libcap2_2.66-5ubuntu2_arm64.deb 88c75467ee09a14981661782bf62f4a0029458922245d7f22225c2ca4441eeee
+rootfs pool/main/b/bubblewrap/bubblewrap_0.9.0-1build1_arm64.deb 289226d284540afa1e6d7b1ca542a2cc5477857e3a8f65ebe235aa576d84401f
+rootfs pool/main/s/systemd/libudev1_255.4-1ubuntu8_arm64.deb 62567062c6f08702d6876bd5ad8993ff618478df9bd8613270032e9477b82e93

@@ -50,6 +50,7 @@
 #define CLONE_NEWUTS_V    0x04000000L
 #define MS_RDONLY_V       0x0001L
 #define MS_BIND_V         0x1000L
+#define MS_REMOUNT_V      0x0020L
 #define E_BUSY_V          16L
 #define E_ROFS_V          30L
 
@@ -210,7 +211,8 @@ static __attribute__((used)) void step3a_main(uint64_t *sp) {
     raw6(NR_CLOSE, wfd, 0, 0, 0, 0, 0);
   }
   long mr = raw6(NR_MOUNT, (long)(uintptr_t)"/tmp/s3a_src", (long)(uintptr_t)"/tmp/s3a_mnt",
-                 0, MS_BIND_V | MS_RDONLY_V, 0, 0);
+                 0, MS_BIND_V, 0, 0);
+  if (mr == 0) mr = raw6(NR_MOUNT, 0, (long)(uintptr_t)"/tmp/s3a_mnt", 0, MS_REMOUNT_V | MS_BIND_V | MS_RDONLY_V, 0, 0);
   long rfd = raw6(NR_OPENAT, AT_FDCWD_V, (long)(uintptr_t)"/tmp/s3a_mnt/hi", O_RDONLY_V, 0, 0, 0);
   char bbuf[16];
   long bn = 0;

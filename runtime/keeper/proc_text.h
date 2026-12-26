@@ -18,12 +18,16 @@ struct proc_text_who {
   const uint32_t *gids;
   int64_t  start_shift;    /* clock ticks between the boot of the phone and of the container */
   const char *root;        /* where the container's root is outside it */
+  uint32_t (*shown)(void *ud, int gid, uint32_t id); /* the number its reader sees for a user or a group */
   uint32_t (*virt)(void *ud, uint32_t rpid); /* the container's number of a process, 0 for none */
   void *ud;
 };
 
 /* Writes the file of that name; returns 0, or -1 when it is not one of those made here. */
 int proc_text(struct cg_buf *b, const struct proc_text_who *w, const char *file);
+
+/* The capabilities it has in effect; 0 when nobody can tell. */
+uint64_t proc_text_caps(uint32_t rpid);
 
 /* The processor time of a process and of its children it has waited for, in clock ticks. */
 void proc_text_times(uint32_t rpid, uint64_t *user, uint64_t *sys);

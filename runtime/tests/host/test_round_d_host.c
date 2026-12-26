@@ -117,6 +117,19 @@ static long g_d1b_tgsig_calls = 0;
 static long g_d1b_tgkill_calls = 0;
 static int  g_d1b_fail_tgsig = 0;
 
+/* The calls with which a path is found, by the numbers of aarch64. */
+static long path_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  switch (nr) {
+    case 17:  return raw_host_gate(__NR_getcwd, a0, a1, a2, a3, a4, a5);
+    case 56:  return raw_host_gate(__NR_openat, a0, a1, a2, a3, a4, a5);
+    case 57:  return raw_host_gate(__NR_close, a0, a1, a2, a3, a4, a5);
+    case 78:  return raw_host_gate(__NR_readlinkat, a0, a1, a2, a3, a4, a5);
+    case 79:  return raw_host_gate(__NR_newfstatat, a0, a1, a2, a3, a4, a5);
+    case 437: return raw_host_gate(__NR_openat2, a0, a1, a2, a3, a4, a5);
+    default:  return -ENOSYS;
+  }
+}
+
 static long d1b_mock_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
   if (nr == 240) {
@@ -280,6 +293,11 @@ static void test_d3_d4_d5_engine_syscalls(void) {
         got_h == fake_head && got_l == 24ULL && grl_srch == -ESRCH && grl_flt == -EFAULT);
 
   /* D4: mount(2) fstype validation + MS_REMOUNT */
+  ops.gate = path_gate;
+  char not_one[600];
+  snprintf(not_one, sizeof(not_one), "%s/not_a_mount", tmpdir);
+  int md = mkdir(not_one, 0755);
+  long m_gone  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"none", (long)(uintptr_t)"/mnt_gone", (long)(uintptr_t)"tmpfs", 0, 0, 0}, 0);
   long m_null  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"none", (long)(uintptr_t)"/mnt_tmp", 0, 0, 0, 0}, 0);
   long m_empty = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"none", (long)(uintptr_t)"/mnt_tmp", (long)(uintptr_t)"", 0, 0, 0}, 0);
   long m_none  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"none", (long)(uintptr_t)"/mnt_tmp", (long)(uintptr_t)"none", 0, 0, 0}, 0);
@@ -288,7 +306,7 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   long m_tmpfs = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"tmpfs", (long)(uintptr_t)"/mnt_tmp", (long)(uintptr_t)"tmpfs", 0, 0, 0}, 0);
   long m_proc  = ayana_engine_syscall(&t, 40, (long[6]){(long)(uintptr_t)"proc", (long)(uintptr_t)"/mnt_proc", (long)(uintptr_t)"proc", 0, 0, 0}, 0);
   check("d4: mount(2) validates fstype (tmpfs/proc ok, unknown->-ENODEV, NULL, empty and none->-EINVAL)",
-        m_null == -EINVAL && m_empty == -EINVAL && m_none == -EINVAL &&
+        md == 0 && m_gone == -ENOENT && m_null == -EINVAL && m_empty == -EINVAL && m_none == -EINVAL &&
         m_bogus == -ENODEV && m_ext4 == -ENODEV && m_tmpfs == 0 && m_proc == 0);
 
   long m_rem_bad = ayana_engine_syscall(&t, 40, (long[6]){0, (long)(uintptr_t)"/not_a_mount", 0, 0x21L, 0, 0}, 0);
@@ -296,6 +314,7 @@ static void test_d3_d4_d5_engine_syscalls(void) {
   long open_ro   = ayana_engine_syscall(&t, 56, (long[6]){AT_FDCWD, (long)(uintptr_t)"/mnt_tmp/x", O_CREAT | O_WRONLY, 0644, 0, 0}, 0);
   check("d4: mount(MS_REMOUNT|MS_RDONLY) marks mountpoint read-only (-EROFS) and rejects non-mountpoint (-EINVAL)",
         m_rem_bad == -EINVAL && m_rem_ok == 0 && open_ro == -EROFS);
+  ops.gate = raw_host_gate;
 
   /* D5: seccomp GET_ACTION_AVAIL(RET_USER_NOTIF) & NEW_LISTENER -> -EOPNOTSUPP */
   long nnp_ok = ayana_engine_syscall(&t, 167, (long[6]){38, 1, 0, 0, 0, 0}, 0);
@@ -311,6 +330,7 @@ static void test_d3_d4_d5_engine_syscalls(void) {
 
   rmdir(sub_b);
   rmdir(sub_a);
+  rmdir(not_one);
   rmdir(tmpdir);
 }
 

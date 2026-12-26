@@ -51,6 +51,7 @@ echo "  ayana_* references resolve inside core objects (except ayana_syscalls_aa
 
 echo "=== 3. Build and run host tests ==="
 CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
+"$CC" $CFLAGS_HOST -Ikeeper tests/host/test_mounts.c keeper/mounts.c keeper/cgroup.c keeper/hold.c -o build/bin/test_mounts
 "$CC" $CFLAGS_HOST tests/host/test_bpf_sim.c build/obj/filter.o build/obj/dispatch.o -o build/bin/test_bpf_sim
 "$CC" $CFLAGS_HOST tests/host/test_dispatch.c build/obj/dispatch.o -o build/bin/test_dispatch
 "$CC" $CFLAGS_HOST tests/host/test_conformance.c build/obj/filter.o build/obj/dispatch.o -o build/bin/test_conformance
@@ -59,7 +60,7 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST tests/host/test_step2c_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step2c_host
 "$CC" $CFLAGS_HOST tests/host/test_step3a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step3a_host
 "$CC" $CFLAGS_HOST tests/host/test_step3b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step3b_host
-"$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/cold_save.c keeper/keeper_main.c keeper/cgroup.c keeper/cgroup_srv.c keeper/hold.c keeper/proc_text.c build/obj/shared_state.o build/obj/snapshot.o build/obj/cold.o build/obj/patch.o build/obj/util.o -o build/bin/ayana-keeper
+"$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/mounts.c keeper/userns.c keeper/cold_save.c keeper/keeper_main.c keeper/cgroup.c keeper/cgroup_srv.c keeper/hold.c keeper/proc_text.c build/obj/shared_state.o build/obj/snapshot.o build/obj/cold.o build/obj/patch.o build/obj/util.o -o build/bin/ayana-keeper
 "$CC" $CFLAGS_HOST tests/host/test_step4_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step4_host
 "$CC" $CFLAGS_HOST tests/host/test_step5_conformance.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step5_conformance
 "$CC" $CFLAGS_HOST tests/host/test_step8a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -lpthread -o build/bin/test_step8a_host
@@ -67,6 +68,7 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 
 TO=""
 command -v timeout >/dev/null 2>&1 && TO="timeout 60"
+$TO ./build/bin/test_mounts
 $TO ./build/bin/test_bpf_sim
 $TO ./build/bin/test_dispatch
 $TO ./build/bin/test_conformance

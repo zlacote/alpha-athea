@@ -21,6 +21,19 @@
 #define FSTAT_MODE_OFF 24u
 #endif
 
+/* A namespace the keeper keeps, as /ns/<name> below the directory of a process. */
+/* The maps of the user namespace a process is in. */
+static int is_users_file(const char *q) {
+  return ayana_strcmp(q, "/uid_map") == 0 || ayana_strcmp(q, "/gid_map") == 0 || ayana_strcmp(q, "/setgroups") == 0;
+}
+
+static int is_ns_file(const char *p) {
+  static const char names[AYANA_NS_KINDS][5] = AYANA_NS_NAMES;
+  if (ayana_strncmp(p, "/ns/", 4u) != 0) return 0;
+  for (uint32_t i = 0u; i < AYANA_NS_KINDS; i++) if (ayana_strcmp(p + 4, names[i]) == 0) return 1;
+  return 0;
+}
+
 int ayana_vfd_is_generated_path(const char *p) {
   if (!p || p[0] != '/') return 0;
   if (ayana_strcmp(p, "/dev/kmsg") == 0) return 1;
@@ -40,10 +53,11 @@ int ayana_vfd_is_generated_path(const char *p) {
   if (ayana_strcmp(p, "/sys/devices/system/cpu/present") == 0) return 1;
   if (ayana_strncmp(p, "/proc/self/", 11u) == 0) {
     const char *s = p + 11;
+    if (is_ns_file(s - 1)) return 1;
     if (ayana_strcmp(s, "mounts") == 0 || ayana_strcmp(s, "mountinfo") == 0 ||
         ayana_strcmp(s, "status") == 0 || ayana_strcmp(s, "cmdline") == 0 ||
         ayana_strcmp(s, "stat") == 0 || ayana_strcmp(s, "limits") == 0 ||
-        ayana_strcmp(s, "maps") == 0 || ayana_strcmp(s, "cgroup") == 0) {
+        ayana_strcmp(s, "maps") == 0 || ayana_strcmp(s, "cgroup") == 0 || is_users_file(s - 1)) {
       return 1;
     }
     return 0;
@@ -55,7 +69,7 @@ int ayana_vfd_is_generated_path(const char *p) {
     if (ayana_strcmp(q, "/status") == 0 || ayana_strcmp(q, "/cmdline") == 0 ||
         ayana_strcmp(q, "/stat") == 0 || ayana_strcmp(q, "/limits") == 0 ||
         ayana_strcmp(q, "/maps") == 0 || ayana_strcmp(q, "/mounts") == 0 ||
-        ayana_strcmp(q, "/mountinfo") == 0 || ayana_strcmp(q, "/cgroup") == 0) {
+        ayana_strcmp(q, "/mountinfo") == 0 || ayana_strcmp(q, "/cgroup") == 0 || is_users_file(q) || is_ns_file(q)) {
       return 1;
     }
   }

@@ -251,6 +251,13 @@ static int pick_vfd(struct row_query *q, const void *row, const void *best) {
   return ((const struct ayana_sh_vfd *)row)->cookie == q->key ? PICK_DONE : PICK_NO;
 }
 
+int ayana_shstate_find_ns(const struct ayana_shstate_view *v, uint32_t ns_id, struct ayana_sh_ns *out) {
+  for (uint32_t i = 0u; ayana_shstate_read_cell(v, AYANA_TBL_NAMESPACES, i, out, sizeof(*out)) > 0; i++) {
+    if (out->ns_id == ns_id) return 1;
+  }
+  return 0;
+}
+
 int ayana_shstate_find_vfd(const struct ayana_shstate_view *v, uint64_t cookie,
                            struct ayana_sh_vfd *out) {
   struct ayana_sh_vfd row;

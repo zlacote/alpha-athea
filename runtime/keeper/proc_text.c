@@ -47,6 +47,11 @@ static int read_public(uint32_t rpid, struct ayana_proc_public *pub) {
   return 0;
 }
 
+uint64_t proc_text_caps(uint32_t rpid) {
+  struct ayana_proc_public pub;
+  return read_public(rpid, &pub) ? pub.cap_eff : 0ULL;
+}
+
 static void comm_of(uint32_t rpid, char out[32]) {
   ssize_t n = slurp(rpid, "comm", out, 32u);
   while (n > 0 && out[n - 1] == '\n') out[--n] = '\0';
@@ -67,8 +72,10 @@ static const char *state_text(char st) {
   }
 }
 
-static void ids(struct cg_buf *b, const char *key, const uint32_t *v) {
-  cg_printf(b, "%s\t%u\t%u\t%u\t%u\n", key, v[0], v[1], v[2], v[3]);
+static void ids(struct cg_buf *b, const struct proc_text_who *w, int gid) {
+  cg_printf(b, gid ? "Gid:" : "Uid:");
+  for (uint32_t i = 0u; i < 4u; i++) cg_printf(b, "\t%u", w->shown(w->ud, gid, (gid ? w->gids : w->uids)[i]));
+  cg_printf(b, "\n");
 }
 
 static void write_status(struct cg_buf *b, const struct proc_text_who *w) {
@@ -92,12 +99,12 @@ static void write_status(struct cg_buf *b, const struct proc_text_who *w) {
     NUMBER("Pid:", w->vpid)
     NUMBER("PPid:", w->ppid)
     NUMBER("TracerPid:", w->tracer)
-    if (KEY("Uid:")) { ids(b, "Uid:", w->uids); continue; }
-    if (KEY("Gid:")) { ids(b, "Gid:", w->gids); continue; }
+    if (KEY("Uid:")) { ids(b, w, 0); continue; }
+    if (KEY("Gid:")) { ids(b, w, 1); continue; }
     if (KEY("Groups:")) {
       cg_printf(b, "Groups:\t");
       for (uint32_t i = 0u; i < pub.ngroups && i < sizeof(pub.groups) / sizeof(pub.groups[0]); i++) {
-        cg_printf(b, "%u ", pub.groups[i]);
+        cg_printf(b, "%u ", w->shown(w->ud, 1, pub.groups[i]));
       }
       cg_printf(b, "\nNStgid:\t%u\nNSpid:\t%u\nNSpgid:\t%u\nNSsid:\t%u\n", w->vpid, w->vpid, w->pgid, w->sid);
       continue;

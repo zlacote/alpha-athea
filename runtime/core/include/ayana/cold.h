@@ -42,6 +42,7 @@ struct ayana_cold_trailer {
 
 /* Record types. Order inside the metadata: one CONTAINER, then for every
  * process one PROC followed by its own records, then PIPE and TTY records,
+ * NS and MOUNT (rows of the shared state: every namespace, what is mounted),
  * then one END. */
 enum ayana_cold_rec_type {
   AYANA_COLD_R_CONTAINER = 1,
@@ -59,6 +60,8 @@ enum ayana_cold_rec_type {
   AYANA_COLD_R_END       = 13,
   AYANA_COLD_R_LOCK      = 14, /* after the descriptors of its process */
   AYANA_COLD_R_SOCK      = 15, /* with the pipes, one for each socket */
+  AYANA_COLD_R_NS        = 16,
+  AYANA_COLD_R_MOUNT     = 17,
 };
 
 struct ayana_cold_rec {
@@ -84,7 +87,6 @@ enum ayana_cold_reason {
   AYANA_COLD_X_VFORK       = 12,
   AYANA_COLD_X_SECCOMP     = 13,
   AYANA_COLD_X_FEATURE     = 14, /* kernel state that cannot be read back */
-  AYANA_COLD_X_MOUNTS      = 15,
   AYANA_COLD_X_VMA_SHARED  = 16,
   AYANA_COLD_X_VMA_DELETED = 17,
   AYANA_COLD_X_VMA_FOREIGN = 18, /* maps a file outside the container root */
@@ -199,6 +201,8 @@ struct ayana_cold_proc {
   char     comm[16];
   char     nodename[68];
   char     domainname[68];
+  uint32_t ns[5];     /* struct ayana_ns_set */
+  uint32_t pad1;
 };
 
 struct ayana_cold_cred {
@@ -422,7 +426,7 @@ struct ayana_cold_end {
 _Static_assert(sizeof(struct ayana_cold_trailer) == 40, "cold trailer size");
 _Static_assert(sizeof(struct ayana_cold_rec) == 16, "cold record header size");
 _Static_assert(sizeof(struct ayana_cold_container) == 80, "cold container size");
-_Static_assert(sizeof(struct ayana_cold_proc) == 616, "cold proc size");
+_Static_assert(sizeof(struct ayana_cold_proc) == 640, "cold proc size");
 _Static_assert(sizeof(struct ayana_cold_cred) == 208, "cold cred size");
 _Static_assert(sizeof(struct ayana_cold_sig) == 2048, "cold sig size");
 _Static_assert(sizeof(struct ayana_cold_thread) == 88, "cold thread size");

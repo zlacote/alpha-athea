@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define AYANA_KEEPER_STATE_SIZE        98304u
+#define AYANA_KEEPER_STATE_SIZE        106496u
 #define AYANA_KEEPER_INIT_PROCS        128u
 #define AYANA_KEEPER_INIT_VFDS         64u
 #define AYANA_KEEPER_INIT_PORTS        64u

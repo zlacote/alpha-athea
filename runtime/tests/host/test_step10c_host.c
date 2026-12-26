@@ -300,7 +300,6 @@ static int child_main(const char *mode, const char *root) {
   if (!strcmp(mode, "block")) h->cold_block = 1u;
   if (!strcmp(mode, "deferred")) sl->sig.deferred_count = 1u;
   if (!strcmp(mode, "inside")) sl->sig.in_runtime = 1u;
-  if (!strcmp(mode, "mounts")) g_mnt.has_runtime_mounts = 1u;
   if (!strcmp(mode, "image")) g_src.image_end = 0ULL;
   if (!strcmp(mode, "floor")) g_fdp.reserved_floor = 0ULL;
   if (!strcmp(mode, "pending")) {
@@ -454,7 +453,7 @@ static void save_child(const char *mode, struct saved *s) {
   if (!g_hold) g_hold = hold_new(&henv);
   struct keeper_cold_ops ops = { NULL, op_hold, op_unhold, op_held, op_regs, NULL };
   struct keeper_cold *cs = keeper_cold_begin(g_root, -1, s->gen, &ops);
-  struct keeper_cold_row row = { (uint32_t)s->pid, 1u, 1u, 1u, 0u, 0u, 0u };
+  struct keeper_cold_row row = { (uint32_t)s->pid, 1u, 1u, 1u, 0u, 0u, 0u, { { 1u, 1u, 1u, 1u, 1u } } };
   pid_t pids[4];
   uint64_t starts[4];
   s->rc = keeper_cold_add(cs, &row);
@@ -646,7 +645,7 @@ static void test_save_refusals(void) {
     { "off", AYANA_COLD_X_DISABLED },       { "keys", AYANA_COLD_X_PAC },
     { "block", AYANA_COLD_X_FEATURE },      { "inside", AYANA_COLD_X_IN_RUNTIME },
     { "deferred", AYANA_COLD_X_SIGNAL },    { "pending", AYANA_COLD_X_SIGNAL },
-    { "mounts", AYANA_COLD_X_MOUNTS },      { "image", AYANA_COLD_X_MAPS },
+    { "image", AYANA_COLD_X_MAPS },
     { "floor", AYANA_COLD_X_RUNTIME },
   };
   int p[2];

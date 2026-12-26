@@ -12,6 +12,7 @@
 #include "ayana/brk.h"
 #include "ayana/engine.h"
 #include "ayana/shared_state.h"
+#include "ayana/ns_user.h"
 
 #define AYANA_LOCAL_CHILDREN_MAX 32u
 
@@ -98,7 +99,7 @@ long ayana_pid_kill(struct ayana_thread *t,
                     const struct ayana_pid_state *ps,
                     const struct ayana_shstate_view *sh,
                     int32_t pid_arg, int sig,
-                    uint32_t caller_ruid, uint32_t caller_euid, int has_cap_kill,
+                    const struct ayana_creds *caller,
                     long nr_kill);
 
 #endif /* AYANA_NS_PID_H */

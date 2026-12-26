@@ -57,13 +57,17 @@ if [ -f /ov/outside.sh ]; then
   echo "@@outside"
   setsid /ov/asuser /bin/sh /ov/outside.sh 2>&1
 else
-  mount --bind /proc $R/proc
-  mount --bind /dev $R/dev; mkdir -p $R/dev/pts; mount --bind /dev/pts $R/dev/pts
   echo "@@native"
   cp /ov/scenario.sh $R/root/
-  setsid chroot $R /bin/bash -c 'cd /root; . /root/scenario.sh' 2>&1
-  umount $R/proc; rm -rf $R/tmp/*
-  umount $R/dev/pts $R/dev; rm -rf $R/dev; mkdir $R/dev; chown 10000:10000 $R/dev
+  cat > $W/native.sh <<'X'
+# A system with $1 as its root, which is a mount as in any other.
+mount --bind $1 $1; cd $1
+mount --bind /proc proc; mount --bind /dev dev; mkdir -p dev/pts; mount --bind /dev/pts dev/pts
+mount --move . /; exec setsid chroot . /bin/bash -c 'cd /root; . /root/scenario.sh' 2>&1
+X
+  unshare -m sh $W/native.sh $R
+  rm -rf $R/tmp/* $R/run/*
+  rm -rf $R/dev; mkdir $R/dev; chown 10000:10000 $R/dev
   echo "@@ayana"
   setsid /ov/asuser /bin/sh $W/program.sh
 fi

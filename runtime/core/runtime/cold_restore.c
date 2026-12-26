@@ -133,6 +133,14 @@ static long file_id(struct ayana_cold_env *e, long fd, struct file_id *id) {
   return 0;
 }
 
+/* What e->path, a path below the root as it was saved, leads to. Paths of programs do not reach what
+ * the container keeps for itself: the files behind hard links, of /dev/shm and of every tmpfs. */
+static long open_place(struct ayana_cold_env *e) {
+  const uint64_t flags = O_PATH_V | O_NOFOLLOW_V | O_CLOEXEC_V;
+  if (ayana_strncmp(e->path, "/.ayana/", 8u) == 0) return G(e, NR_OPENAT, e->root_fd, P(e->path + 1), flags, 0, 0, 0);
+  return ayana_mount_open(e->mt, AT_FDCWD_V, e->path, flags, 0ULL, e->msc, e->gate, &g_mnrs);
+}
+
 /* Open a saved path inside the container and make sure that it is the saved
  * file. The first open cannot touch, block on or truncate anything; the real
  * one goes through that very descriptor, so the file cannot change between. */
@@ -142,8 +150,7 @@ static long open_saved(struct ayana_cold_env *e, const uint8_t *path, uint32_t l
   if (len >= AYANA_COLD_MAX_PATH) return -E_INVAL;
   ayana_memcpy(e->path, path, len);
   e->path[len] = '\0';
-  long p = ayana_mount_open(e->mt, AT_FDCWD_V, e->path, O_PATH_V | O_NOFOLLOW_V | O_CLOEXEC_V, 0ULL,
-                            e->msc, e->gate, &g_mnrs);
+  long p = open_place(e);
   if (p < 0) return p;
   long r = file_id(e, p, &is);
   if (r == 0 && !ayana_cold_same_file(want->dev, want->ino, want->size, want->cs, want->cns,
@@ -1193,8 +1200,7 @@ long set_attributes(struct ayana_cold_env *e, const struct ayana_cold_plan_proc 
   if (!cwd || n >= AYANA_COLD_MAX_PATH) return -E_INVAL;
   ayana_memcpy(e->path, cwd, n);
   e->path[n] = '\0';
-  long d = ayana_mount_open(e->mt, AT_FDCWD_V, e->path, O_PATH_V | O_NOFOLLOW_V | O_CLOEXEC_V, 0ULL,
-                            e->msc, e->gate, &g_mnrs);
+  long d = open_place(e);
   if (d < 0) return d;
   long r = G(e, NR_FCHDIR, d, 0, 0, 0, 0, 0);
   G(e, NR_CLOSE, d, 0, 0, 0, 0, 0);

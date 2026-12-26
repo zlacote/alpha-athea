@@ -179,6 +179,7 @@ int main(void) {
   snprintf(f_sym,  sizeof(f_sym),  "%s/tmp/link_host", rootdir);
   mkdir(d_etc, 0755);
   mkdir(d_tmp, 0755);
+  chmod(d_tmp, 01777);
   mkdir(d_ro,  0755);
   int fd0 = open(f_host, O_WRONLY | O_CREAT | O_TRUNC, 0644);
   if (fd0 >= 0) { ssize_t w = write(fd0, "debian-trixie\n", 14); (void)w; close(fd0); }
@@ -289,6 +290,8 @@ int main(void) {
     /* Dynamic read-only bind mount rejects O_WRONLY with -EROFS. */
     long a_mnt[6] = { (long)(uintptr_t)"/etc", (long)(uintptr_t)"/ro_src", 0, 0x1001L /* MS_BIND|MS_RDONLY */, 0, 0 };
     check("fs: mount(/etc, /ro_src, MS_BIND|MS_RDONLY) == 0", ayana_engine_syscall(&t, 40, a_mnt, 0) == 0);
+    long a_mnt_ro[6] = { 0, (long)(uintptr_t)"/ro_src", 0, 0x1021L /* MS_REMOUNT|MS_BIND|MS_RDONLY */, 0, 0 };
+    check("fs: the first bind ignores MS_RDONLY, a remount makes it so", ayana_engine_syscall(&t, 40, a_mnt_ro, 0) == 0);
     long a_w_ro[6] = { AT_FDCWD, (long)(uintptr_t)"/ro_src/hostname", O_WRONLY, 0, 0, 0 };
     check("fs: open(O_WRONLY) on ro bind mount -> -EROFS", ayana_engine_syscall(&t, 56, a_w_ro, 0) == -EROFS);
     long a_umnt[6] = { (long)(uintptr_t)"/ro_src", 0, 0, 0, 0, 0 };
@@ -398,6 +401,7 @@ int main(void) {
     long a_rt_umnt[6] = { (long)(uintptr_t)"/ro_src", 0, 0, 0, 0, 0 };
     check("fs: runtime mount + abs symlink stays confined AND symlink into RO mount gives -EROFS",
           ayana_engine_syscall(&t, 40, a_rt_mnt, 0) == 0 &&
+          ayana_engine_syscall(&t, 40, a_mnt_ro, 0) == 0 &&
           ayana_engine_syscall(&t, 36, a_rt_sym1, 0) == 0 &&
           ayana_engine_syscall(&t, 36, a_rt_sym2, 0) == 0 &&
           ayana_engine_syscall(&t, 34, a_rt_mk, 0) == 0 &&
@@ -728,6 +732,7 @@ int main(void) {
     mkdir(deep_a, 0755);
     snprintf(deep_b, sizeof(deep_b), "%s/sub_beta_0123456789_0123456789_0123456789_extra", deep_a);
     mkdir(deep_b, 0755);
+    chmod(deep_b, 0777); /* the program is not root by now */
     const char *v_sock = "/long_unix_dir_alpha_0123456789_0123456789/sub_beta_0123456789_0123456789_0123456789_extra/bus.sock";
     int lsrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int lcli = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

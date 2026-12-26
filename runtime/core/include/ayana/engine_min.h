@@ -9,6 +9,7 @@
 #include "ayana/dispatch.h"
 #include "ayana/engine.h"
 #include "ayana/keeper_ipc.h"
+#include "ayana/mount.h"
 #include "ayana/ns_pid.h"
 #include "ayana/ns_user.h"
 #include "ayana/prog_seccomp.h"
@@ -19,6 +20,10 @@
 struct ayana_vfork_ident {
   struct ayana_creds creds;
   struct ayana_pid_state pid_ns;
+  struct ayana_ns_set ns;
+  /* What it shares with its parent and may change: the parent gets it back. */
+  char root_before[AYANA_MOUNT_VPREFIX_MAX];
+  char cwd_before[AYANA_MOUNT_CWD_MAX];
 };
 
 struct ayana_stack_pool;
@@ -40,6 +45,7 @@ struct ayana_min_setup_cfg {
   const char *root_real;
   const char *root_kreal;
   const char *chroot_prefix;
+  const char *cwd_virt; /* NULL or "": not known */
   int32_t  root_fd;
   const char *uts_nodename;
   const char *uts_domainname;
@@ -57,6 +63,7 @@ struct ayana_min_setup_cfg {
   uint32_t ppid_virt;
   uint32_t pgid_virt;
   uint32_t sid_virt;
+  const struct ayana_ns_set *ns; /* NULL: those of the container */
   const char *keeper_sock_path;
   uint32_t keeper_sock_len;
   int32_t  shstate_fd;
@@ -93,6 +100,8 @@ void ayana_min_set_disp_rw(struct ayana_thread *t, uint64_t *disp_table_rw);
 /* AYANA_SHCG_F_* flags of the cgroup table, refreshed after a table growth. */
 uint32_t ayana_min_cgroup_flags(struct ayana_thread *t);
 
+/* What getuid, geteuid, getgid and getegid answer. */
+void ayana_min_program_ids(struct ayana_thread *t, uint64_t out[4]);
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
 /* Request and payload that register this process with the keeper
@@ -105,6 +114,13 @@ void ayana_min_sync_vfd_cond(struct ayana_thread *t);
 void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out,
                                  struct ayana_vfork_ident *ident);
 void ayana_min_vfork_child_ids(struct ayana_thread *t);
+/* The parent of a vfork child goes on: its root is what it was. */
+void ayana_min_vfork_done(struct ayana_thread *t, const struct ayana_vfork_ident *ident);
+/* The CLONE_NEW* of a clone(2). First the parent asks whether it may (apply = 0), then its child does it. */
+#define AYANA_CLONE_NEW_BITS 0x7e020000ULL
+long ayana_min_clone_ns(struct ayana_thread *t, uint64_t flags, int apply);
+/* A restored process is in the namespaces the keeper has put it in. */
+void ayana_min_cold_enlisted(struct ayana_thread *t, uint32_t vpid);
 int  ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_size);
 struct ayana_sig_table *ayana_min_get_sig_table(struct ayana_thread *t);
 const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_thread *t);

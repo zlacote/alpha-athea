@@ -8,6 +8,7 @@
  * stack frames <= 512 B, no recursion.
  */
 #include "ayana/cold.h"
+#include "ayana/shared_state.h"
 #include "ayana/util.h"
 #include "ayana/errno.h"
 
@@ -28,7 +29,6 @@ const char *ayana_cold_reason_str(uint32_t reason) {
     case AYANA_COLD_X_VFORK:       return "it was inside vfork";
     case AYANA_COLD_X_SECCOMP:     return "it has its own seccomp filter";
     case AYANA_COLD_X_FEATURE:     return "it uses a timer or kernel state that cannot be saved";
-    case AYANA_COLD_X_MOUNTS:      return "it has its own mounts";
     case AYANA_COLD_X_VMA_SHARED:  return "it maps shared writable memory";
     case AYANA_COLD_X_VMA_DELETED: return "it maps a deleted or replaced file";
     case AYANA_COLD_X_VMA_FOREIGN: return "it maps something outside the container";
@@ -149,7 +149,7 @@ static int range_ok(uint64_t start, uint64_t end) {
 }
 
 /* Absolute, no "..", no empty component, no NUL, and nothing in the runtime's
- * hidden directory except the store that holds the content of hard links. */
+ * hidden directory except what is behind hard links, a tmpfs and /dev/shm. */
 static int path_ok(const uint8_t *p, uint32_t len) {
   if (len == 0u || len >= AYANA_COLD_MAX_PATH || p[0] != '/') return 0;
   uint32_t i = 0u;
@@ -164,7 +164,9 @@ static int path_ok(const uint8_t *p, uint32_t len) {
     if (n == 0u && len != 1u) return 0;
     if (n == 2u && p[s] == '.' && p[s + 1u] == '.') return 0;
     if (first && n == 6u && ayana_strncmp((const char *)p + s, ".ayana", 6u) == 0 &&
-        (len < 12u || ayana_strncmp((const char *)p, "/.ayana/hl/", 11u) != 0)) {
+        (len < 12u || ayana_strncmp((const char *)p, "/.ayana/hl/", 11u) != 0) &&
+        (len < 15u || ayana_strncmp((const char *)p, "/.ayana/tmpfs/", 14u) != 0) &&
+        (len < 13u || ayana_strncmp((const char *)p, "/.ayana/shm/", 12u) != 0)) {
       return 0;
     }
     first = 0;
@@ -473,6 +475,9 @@ int ayana_cold_validate(const uint8_t *meta, uint64_t len, uint64_t rec_count,
       c.arch = arch;
       c.last_fd = -1;
       procs++;
+    } else if (r.type == AYANA_COLD_R_NS || r.type == AYANA_COLD_R_MOUNT) {
+      in_procs = 0;
+      if (r.len != (r.type == AYANA_COLD_R_NS ? sizeof(struct ayana_sh_ns) : sizeof(struct ayana_sh_mount))) return -E_IO;
     } else if (r.type == AYANA_COLD_R_SOCK) {
       in_procs = 0;
       if (check_sock(&r, pl, data_end) != 0) return -E_IO;
@@ -544,7 +549,8 @@ int ayana_cold_plan_init(struct ayana_cold_plan *pl, struct ayana_cold_plan_proc
       }
       pl->count++;
     } else if (r.type == AYANA_COLD_R_PIPE || r.type == AYANA_COLD_R_TTY ||
-               r.type == AYANA_COLD_R_SOCK || r.type == AYANA_COLD_R_END) {
+               r.type == AYANA_COLD_R_SOCK || r.type == AYANA_COLD_R_NS ||
+               r.type == AYANA_COLD_R_MOUNT || r.type == AYANA_COLD_R_END) {
       if (pl->count > 0u && arr[pl->count - 1u].rec_end == 0ULL) arr[pl->count - 1u].rec_end = at;
     }
   }

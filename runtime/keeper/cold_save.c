@@ -121,6 +121,9 @@ struct keeper_cold {
   struct sock_in *socks;
   uint32_t socks_n, socks_cap;
   struct timespec frozen_at;
+  const struct ayana_sh_ns *ns;
+  const struct ayana_sh_mount *mounts;
+  uint32_t ns_n, mounts_n;
 };
 
 /* ---- Small helpers ------------------------------------------------------- */
@@ -467,6 +470,14 @@ int keeper_cold_add(struct keeper_cold *cs, const struct keeper_cold_row *row) {
   else if (row->caller) p->reason = AYANA_COLD_X_CALLER;
   cs->n++;
   return 0;
+}
+
+void keeper_cold_set_spaces(struct keeper_cold *cs, const struct ayana_sh_ns *ns, uint32_t ns_n,
+                            const struct ayana_sh_mount *mounts, uint32_t mounts_n) {
+  cs->ns = ns;
+  cs->ns_n = ns_n;
+  cs->mounts = mounts;
+  cs->mounts_n = mounts_n;
 }
 
 static int in_stub_block(const struct ayana_patch_table *pt, uint64_t a) {
@@ -1840,7 +1851,6 @@ static uint32_t save_state(struct keeper_cold *cs, struct cproc *p, struct ayana
   }
   r->notes = p->hdr.cold_block & AYANA_COLD_NOTES;
   if ((p->hdr.cold_block & ~AYANA_COLD_NOTES) != 0ULL || fan != 0ULL || keyr != 0ULL) return AYANA_COLD_X_FEATURE;
-  if (e->mt.has_runtime_mounts) return AYANA_COLD_X_MOUNTS;
 
   struct ayana_cold_cred cr;
   memset(&cr, 0, sizeof(cr));
@@ -1951,6 +1961,8 @@ static void save_proc(struct keeper_cold *cs, struct cproc *p, struct buf *b, in
   r.ppid_virt = (p->parent == AYANA_COLD_NOBODY) ? 0u : cs->procs[p->parent].row.vpid;
   r.row_uid = p->row.uid; r.row_gid = p->row.gid;
   r.row_pgid = p->row.pgid; r.row_sid = p->row.sid;
+  _Static_assert(sizeof(r.ns) == sizeof(p->row.ns), "every kind of namespace");
+  memcpy(r.ns, &p->row.ns, sizeof(r.ns));
   r.kpgid = p->kpgid; r.ksid = p->ksid;
   r.ktpgid = (p->ktpgid > 0) ? (uint32_t)p->ktpgid : 0u;
   r.start_time = p->start;
@@ -2162,6 +2174,8 @@ int keeper_cold_write(struct keeper_cold *cs, int fd, struct ayana_snap_header *
   for (uint32_t i = 0u; i < cs->n && rc == 0; i++) {
     if (cs->procs[i].tree == i && cs->procs[i].tree_tty != 0u) put_tty(&cs->procs[i], &b);
   }
+  for (uint32_t i = 0u; i < cs->ns_n; i++) put(&b, AYANA_COLD_R_NS, 0u, &cs->ns[i], sizeof(cs->ns[i]), NULL, 0u);
+  for (uint32_t i = 0u; i < cs->mounts_n; i++) put(&b, AYANA_COLD_R_MOUNT, 0u, &cs->mounts[i], sizeof(cs->mounts[i]), NULL, 0u);
   struct ayana_cold_end e = { cs->n, 1u };
   put(&b, AYANA_COLD_R_END, 0u, &e, sizeof(e), NULL, 0u);
   if (rc == 0) rc = b.err;
@@ -2219,32 +2233,41 @@ static uint64_t start_of(uint32_t rpid) {
   return read_stat(&p) == 0 ? p.start : 0ULL;
 }
 
-uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]) {
+/* Metadata of the snapshot that may be resumed, NULL when there is none. */
+static uint8_t *load_current(const char *root_real, uint64_t *len) {
   char path[1280], num[64], boot[40] = "";
-  *out = NULL;
   int n = snprintf(path, sizeof(path), "%s/.ayana/snapshots/" AYANA_COLD_CURRENT_NAME, root_real);
-  if (n <= 0 || (size_t)n >= sizeof(path) || slurp(path, num, sizeof(num)) <= 0) return 0u;
+  if (n <= 0 || (size_t)n >= sizeof(path) || slurp(path, num, sizeof(num)) <= 0) return NULL;
   uint32_t gen = (uint32_t)strtoul(num, NULL, 10);
   n = snprintf(path, sizeof(path), "%s/.ayana/snapshots/snap_%u.aysn", root_real, gen);
-  if (gen == 0u || n <= 0 || (size_t)n >= sizeof(path)) return 0u;
+  if (gen == 0u || n <= 0 || (size_t)n >= sizeof(path)) return NULL;
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return 0u;
+  if (fd < 0) return NULL;
   uint8_t *meta = NULL;
-  uint64_t len = 0ULL, off = 0ULL;
-  int rc = keeper_cold_load(fd, (uint32_t)sysconf(_SC_PAGESIZE), &meta, &len);
+  int rc = keeper_cold_load(fd, (uint32_t)sysconf(_SC_PAGESIZE), &meta, len);
   close(fd);
-  if (rc != 0) return 0u;
+  if (rc != 0) return NULL;
   (void)slurp("/proc/sys/kernel/random/boot_id", boot, sizeof(boot));
   boot[strcspn(boot, "\n")] = '\0';
+  uint64_t off = 0ULL;
+  struct ayana_cold_rec r;
+  const uint8_t *p;
+  if (ayana_cold_next(meta, *len, &off, &r, &p) == 1 && r.type == AYANA_COLD_R_CONTAINER &&
+      strncmp(((const struct ayana_cold_container *)(const void *)p)->boot_id, boot, sizeof(boot)) == 0) return meta;
+  free(meta); /* gone with the last start of the phone */
+  return NULL;
+}
+
+uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]) {
+  uint64_t len = 0ULL, off = 0ULL;
+  *out = NULL;
+  uint8_t *meta = load_current(root_real, &len);
+  if (!meta) return 0u;
   uint32_t cnt = 0u, cap = 0u;
   uint32_t (*v)[2] = NULL;
   struct ayana_cold_rec r;
   const uint8_t *p;
   while (ayana_cold_next(meta, len, &off, &r, &p) == 1) {
-    if (r.type == AYANA_COLD_R_CONTAINER) {
-      const struct ayana_cold_container *c = (const struct ayana_cold_container *)(const void *)p;
-      if (strncmp(c->boot_id, boot, sizeof(boot)) != 0) break; /* gone with the last start of the phone */
-    }
     if (r.type != AYANA_COLD_R_PROC) continue;
     const struct ayana_cold_proc *c = (const struct ayana_cold_proc *)(const void *)p;
     if (start_of(c->rpid) == c->start_time) { cnt = 0u; break; } /* it still runs, only the keeper is new */
@@ -2260,6 +2283,42 @@ uint32_t keeper_cold_places(const char *root_real, uint32_t (**out)[2]) {
   if (cnt == 0u) { free(v); v = NULL; }
   *out = v;
   return cnt;
+}
+
+void keeper_cold_spaces_free(struct keeper_cold_spaces *s) {
+  free(s->ns);
+  free(s->mounts);
+  free(s->procs);
+  memset(s, 0, sizeof(*s));
+}
+
+void keeper_cold_spaces(const char *root_real, struct keeper_cold_spaces *out) {
+  uint64_t len = 0ULL, off = 0ULL;
+  struct ayana_cold_rec r;
+  const uint8_t *p;
+  uint32_t ncap = 0u, mcap = 0u, pcap = 0u;
+  memset(out, 0, sizeof(*out));
+  uint8_t *meta = load_current(root_real, &len);
+  if (!meta) return;
+  while (ayana_cold_next(meta, len, &off, &r, &p) == 1) {
+    void *more = NULL;
+    if (r.type == AYANA_COLD_R_NS) {
+      if (!(more = grow(out->ns, &ncap, out->ns_n + 1u, sizeof(*out->ns)))) break;
+      out->ns = (struct ayana_sh_ns *)more;
+      memcpy(&out->ns[out->ns_n++], p, sizeof(*out->ns));
+    } else if (r.type == AYANA_COLD_R_MOUNT) {
+      if (!(more = grow(out->mounts, &mcap, out->mounts_n + 1u, sizeof(*out->mounts)))) break;
+      out->mounts = (struct ayana_sh_mount *)more;
+      memcpy(&out->mounts[out->mounts_n++], p, sizeof(*out->mounts));
+    } else if (r.type == AYANA_COLD_R_PROC) {
+      const struct ayana_cold_proc *c = (const struct ayana_cold_proc *)(const void *)p;
+      if (!(more = grow(out->procs, &pcap, out->procs_n + 1u, sizeof(*out->procs)))) break;
+      out->procs = more;
+      out->procs[out->procs_n].vpid = c->vpid;
+      memcpy(&out->procs[out->procs_n++].ns, c->ns, sizeof(c->ns));
+    }
+  }
+  free(meta);
 }
 
 int keeper_cold_verify(int fd, uint32_t page_size, uint8_t *raw, uint8_t *tmp, uint64_t *pages) {

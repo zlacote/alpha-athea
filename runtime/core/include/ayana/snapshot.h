@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 #define AYANA_SNAP_MAGIC          0x4e535941u /* "AYSN" */
-#define AYANA_SNAP_VERSION        5u
+#define AYANA_SNAP_VERSION        6u
 
 #define AYANA_SNAP_F_CONSISTENT   (1u << 0) /* everything stood still */
 #define AYANA_SNAP_F_BY_APP       (1u << 1) /* nobody in the container asked for it */

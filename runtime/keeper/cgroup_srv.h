@@ -67,6 +67,9 @@ int  cgs_write(struct cgs *c, const struct cgs_file *h, uint32_t rpid, const cha
 int  cgs_mkdir(struct cgs *c, const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
 int  cgs_rmdir(struct cgs *c, const char *path);
 
+/* Removes a directory with all that is in it, or a file. */
+void cgs_rm_tree(int dfd, const char *name);
+
 /* cgroup namespaces. */
 int  cgs_unshare(struct cgs *c, uint32_t rpid);
 int  cgs_ns_path(struct cgs *c, uint32_t rpid, char *out, size_t cap);

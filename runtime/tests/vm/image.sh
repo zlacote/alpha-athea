@@ -27,6 +27,7 @@ grep -v '^#' "$HERE/packages.txt" | while read -r part path sum; do
               --exclude='*/sitecustomize.py' --exclude='./usr/share/doc*' --exclude='./usr/share/man*' --exclude='./usr/share/locale*' --exclude='./usr/share/info*' ;;
   esac
 done
+chmod -R u-s,g-s "$D/tree/rootfs/usr/bin" # they belong to the app's uid, not to root
 ln -sf python3.12 "$D/tree/rootfs/usr/bin/python3"
 ln -sf dash "$D/tree/rootfs/usr/bin/sh"
 echo root:x:0:0:root:/root:/bin/bash > "$D/tree/rootfs/etc/passwd"

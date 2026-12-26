@@ -75,7 +75,7 @@ fi
 "$CC" $TGT -std=c11 -O2 $HOSTED -pthread -Wall -Wextra -Werror $PAGE \
   -Iruntime/core/include -Iruntime/keeper \
   -o "$OUT/libayanakeeper.so" \
-  runtime/keeper/keeper.c runtime/keeper/cold_save.c runtime/keeper/keeper_main.c \
+  runtime/keeper/keeper.c runtime/keeper/mounts.c runtime/keeper/userns.c runtime/keeper/cold_save.c runtime/keeper/keeper_main.c \
   runtime/keeper/cgroup.c runtime/keeper/cgroup_srv.c runtime/keeper/hold.c runtime/keeper/proc_text.c \
   runtime/build/obj-arm64/shared_state.o runtime/build/obj-arm64/snapshot.o runtime/build/obj-arm64/cold.o \
   runtime/build/obj-arm64/patch.o runtime/build/obj-arm64/util.o

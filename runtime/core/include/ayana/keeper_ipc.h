@@ -59,7 +59,28 @@ enum ayana_keeper_op {
   AYANA_KOP_CG_DIR       = 33, /* arg0 = AYANA_CG_DIR_*, arg1 = mode, arg2 = uid | gid << 32 */
   AYANA_KOP_CG_NS        = 34, /* arg0 = AYANA_CG_NS_* */
   AYANA_KOP_CG_CLONE     = 35, /* room for a thread (arg0 = 1) or a vfork child (0)? */
+  /* Namespaces. Payload and answer: the caller's struct ayana_ns_set. */
+  AYANA_KOP_NS           = 36, /* arg0 = AYANA_NSOP_*, arg1 = its new kinds as bits, or one kind, arg2 = id */
+  /* Mounts of the namespace arg1, for all who are in it. arg0 = AYANA_MNTOP_* | flags << 32 (as in
+   * mount.h), arg2 = kind | mode << 32. Payload: two or three paths, each with its NUL. */
+  AYANA_KOP_MOUNT        = 37,
 };
+
+enum { AYANA_NSOP_NEW = 1, AYANA_NSOP_JOIN = 2 };
+enum {
+  AYANA_MNTOP_ADD = 1,     /* at, what it leads to; then, to have what is mounted below it too, its own path */
+  AYANA_MNTOP_TMPFS = 2,   /* at */
+  AYANA_MNTOP_REMOUNT = 3, /* at */
+  AYANA_MNTOP_MOVE = 4,    /* from, to */
+  AYANA_MNTOP_REMOVE = 5,  /* at; arg2 = 1: with all below it */
+  AYANA_MNTOP_PIVOT = 6,   /* new root, where the old one goes */
+};
+
+/* The namespaces a process is in, by the number the keeper gave each; 1 is the container itself.
+ * The process and cgroup namespaces are kept elsewhere. The order is that of struct ayana_sh_proc. */
+enum ayana_ns_kind { AYANA_NS_MNT = 0, AYANA_NS_USER, AYANA_NS_UTS, AYANA_NS_IPC, AYANA_NS_NET, AYANA_NS_KINDS };
+#define AYANA_NS_NAMES { "mnt", "user", "uts", "ipc", "net" }
+struct ayana_ns_set { uint32_t id[AYANA_NS_KINDS]; };
 
 #define AYANA_CG_DIR_MAKE   1u
 #define AYANA_CG_DIR_REMOVE 2u
@@ -104,6 +125,8 @@ struct ayana_keeper_ident {
   uint32_t gid, egid, sgid, fsgid;
   uint32_t pgid_virt;
   uint32_t sid_virt;
+  struct ayana_ns_set ns;
+  uint32_t pad;
 };
 
 struct ayana_keeper_rep {
@@ -137,7 +160,7 @@ struct ayana_keeper_msg_syscalls {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ayana_keeper_req) == 64, "keeper_req size");
 _Static_assert(sizeof(struct ayana_keeper_rep) == 40, "keeper_rep size");
-_Static_assert(sizeof(struct ayana_keeper_ident) == 40, "keeper_ident size");
+_Static_assert(sizeof(struct ayana_keeper_ident) == 64, "keeper_ident size");
 #endif
 
 void ayana_keeper_conn_init(struct ayana_keeper_conn *c);

@@ -136,7 +136,7 @@ static int shadow_path(struct cgs *c, uint32_t node, const char *leaf, char *out
   return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
 }
 
-static void rm_tree(int dfd, const char *name) {
+void cgs_rm_tree(int dfd, const char *name) {
   int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd >= 0) {
     DIR *d = fdopendir(fd);
@@ -144,7 +144,7 @@ static void rm_tree(int dfd, const char *name) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
       if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-      if (unlinkat(fd, de->d_name, 0) != 0) rm_tree(fd, de->d_name);
+      if (unlinkat(fd, de->d_name, 0) != 0) cgs_rm_tree(fd, de->d_name);
     }
     closedir(d);
   }
@@ -567,7 +567,7 @@ void cgs_start(struct cgs *c, const uint8_t *cells, uint32_t count) {
   *strrchr(top, '/') = '\0';
   int restored = (cells && cg_load(&c->t, cells, count, restore_member, c) == 0) ? 1 : 0;
   if (cells) c->stored = 1;
-  if (!restored) rm_tree(AT_FDCWD, c->base);
+  if (!restored) cgs_rm_tree(AT_FDCWD, c->base);
   (void)mkdir(top, 0700);
   if (mkdir(c->base, 0755) != 0 && errno != EEXIST) return;
   for (uint32_t i = 0u; i < c->t.cap; i++) {
@@ -969,7 +969,7 @@ int cgs_mkdir(struct cgs *c, const char *path, uint32_t mode, uint32_t uid, uint
     if (lsetxattr(p, AYANA_XATTR_META_NAME, &m, sizeof(m), 0) != 0 && uid != 0u) rc = -errno;
   }
   if (rc < 0) {
-    rm_tree(AT_FDCWD, p);
+    cgs_rm_tree(AT_FDCWD, p);
     (void)cg_rmdir(&c->t, node);
     return rc;
   }
@@ -998,7 +998,7 @@ int cgs_rmdir(struct cgs *c, const char *path) {
     }
   }
   rc = cg_rmdir(&c->t, node);
-  rm_tree(AT_FDCWD, p);
+  cgs_rm_tree(AT_FDCWD, p);
   c->dirty = 1;
   flush(c);
   return rc;

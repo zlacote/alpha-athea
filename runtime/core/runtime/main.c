@@ -1200,6 +1200,14 @@ static __attribute__((noinline))
 long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long args[6]) {
   struct ayana_thread *t = &slot->thread;
   uint64_t flags = (uint64_t)args[0];
+  const uint64_t new_ns = flags & AYANA_CLONE_NEW_BITS;
+  if (new_ns != 0ULL) {
+    long may = ayana_min_clone_ns(t, flags, 0);
+    if (may < 0) return may;
+    /* A process in other namespaces than its parent is one of its own; with CLONE_VFORK the parent
+     * still waits for it. */
+    flags &= ~(AYANA_CLONE_NEW_BITS | CLONE_VM_BIT);
+  }
 
   /* Case A: Thread creation (CLONE_VM) or vfork (CLONE_VM | CLONE_VFORK). */
   if ((flags & CLONE_VM_BIT) != 0ULL) {
@@ -1292,6 +1300,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
         ayana_rfd_pool_free(&g_rfd_pool, cslot->keeper_rfd);
         cslot->keeper_rfd = -1;
       }
+      if (is_vfork && r >= 0) ayana_min_vfork_done(t, &cslot->vfork_ident);
       ayana_stacks_free(&ayana_g_stack_pool, cslot);
     }
     return r;
@@ -1303,7 +1312,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     int rrc = rt_keeper_reserve_proc(slot, &reserve_tok);
     if (rrc < 0) return -E_AGAIN;
   }
-  long r = t->ops->gate(NR_CLONE, args[0], 0, args[2], args[3], args[4], 0);
+  long r = t->ops->gate(NR_CLONE, (long)flags, 0, args[2], args[3], args[4], 0);
   if (r < 0) {
     if (reserve_tok != 0ULL) rt_keeper_release_proc(slot, reserve_tok);
   } else if (r > 0) {
@@ -1317,6 +1326,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
       int krc = rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK, reserve_tok);
       if (krc < 0) rt_die("keeper fork registration failed");
     }
+    if (new_ns != 0ULL && ayana_min_clone_ns(t, new_ns, 1) < 0) rt_die("no new namespaces");
     rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], t->pid_virt, t->pid_real);
     t->clear_tid = ((flags & CLONE_CHILD_CLEARTID_BIT) != 0ULL) ? (uint64_t)args[4] : 0ULL;
     if (args[1] != 0L) {
@@ -1967,7 +1977,9 @@ static long rt_cold_enlist(struct ayana_cold_env *e, const struct ayana_cold_pro
   req.arg0 = p->ppid_virt;
   req.arg1 = (uint64_t)p->row_pgid | ((uint64_t)p->row_sid << 32);
   req.arg2 = (uint64_t)p->row_uid | ((uint64_t)p->row_gid << 32);
-  return ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+  long r = ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+  if (r >= 0) ayana_min_cold_enlisted(&slot->thread, p->vpid);
+  return r;
 }
 
 static long rt_cold_apply(struct ayana_cold_env *e, const struct ayana_cold_proc *p,
@@ -2534,7 +2546,10 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_init_scfg.root_real = g_init_root_real;
   g_init_scfg.root_kreal = g_init_root_kreal;
   g_init_scfg.chroot_prefix = from_token ? g_init_tok.chroot_prefix : "/";
+  g_init_scfg.cwd_virt = from_token ? g_init_tok.cwd_virt : NULL;
   g_init_scfg.root_fd = root_fd;
+  /* Android starts apps with 077: what root makes would be closed to all others. */
+  if (!from_token) (void)ayana_gate(166 /* umask */, 022L, 0, 0, 0, 0, 0);
   g_init_scfg.uts_nodename = from_token ? g_init_tok.uts_nodename : g_init_hostname;
   g_init_scfg.uts_domainname = from_token ? g_init_tok.uts_domainname : "(none)";
   g_init_scfg.time_mono_off_ns = from_token ? g_init_tok.time_mono_off_ns : 0;
@@ -2561,6 +2576,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_init_scfg.ppid_virt = from_token ? g_init_tok.ppid_virt : 0u;
   g_init_scfg.pgid_virt = from_token ? g_init_tok.pgid_virt : t->pid_virt;
   g_init_scfg.sid_virt = from_token ? g_init_tok.sid_virt : t->pid_virt;
+  g_init_scfg.ns = from_token ? &g_init_tok.ns : NULL;
   g_init_scfg.keeper_sock_path = g_init_keeper_sock;
   g_init_scfg.keeper_sock_len = keeper_len;
   g_init_scfg.shstate_fd = shstate_fd;
@@ -2619,6 +2635,11 @@ void ayana_rt_main(uint64_t *orig_sp) {
   uint64_t vec_bytes = 65536u;
   void *stack_slot = (void *)(uintptr_t)(((uint64_t)(uintptr_t)orig_sp - 16384u - vec_bytes) & ~15ULL);
   int set_sec = (from_token && (g_init_tok.flags & AYANA_TOK_F_SET_SECURE) != 0u) ? 1 : 0;
+  uint64_t ids[4];
+  ayana_min_program_ids(&slot0->thread, ids);
+  for (uint64_t *a = auxv; a[0] != AT_NULL_TAG; a += 2) {
+    if (a[0] >= 11u && a[0] <= 14u) a[1] = ids[a[0] - 11u]; /* AT_UID, AT_EUID, AT_GID, AT_EGID */
+  }
   void *new_sp = ayana_elf_build_stack(stack_slot, vec_bytes,
                                        argc - argi, argv + argi, envp, auxv,
                                        &g_init_elf_info, at_base, set_sec, 1);
