@@ -5,8 +5,8 @@ Android app bridge, live learned patching, and Step 8c persistent code cache)
 plus Rounds A-C hardening are implemented and verified in CI and on device
 (minSdk 31, Android 12+). Of Milestone 4, snapshots with cold restore (Step
 10), virtual ptrace (Step 11) and cgroup v2 (part of Step 12) are implemented
-and tested in CI on a real arm64 Linux kernel in an emulator (12a), not yet on
-the device; Step 9, the rest of Step 12 and Step 13 remain on the roadmap. This document supersedes the v1 "Full Execution
+and checked on a real kernel and on the device; the rest of the milestones is
+in section 13. This document supersedes the v1 "Full Execution
 Model". It is the single source of truth for how Ayana runs Linux programs.
 The reasons behind every decision, and the alternatives that were
 considered and rejected, are in `decisions.md`; read it before proposing a
@@ -369,7 +369,7 @@ time and are shared through the shared state file.
   So root inside the container is never refused by the real kernel where
   Linux would let it through (appending to a 0440 file, creating a file in
   a 0555 directory), and a real mode-0000 directory can only be a mount
-  tripwire (4.6). Image extraction and chmod follow the same rule.
+  closed mount point (4.6). Image extraction and chmod follow the same rule.
 - Symlinks, FIFOs and socket files cannot carry `user.*` xattrs (verified
   for symlinks, FIFOs and socket files on the device). They
   stay real kernel objects (path resolution depends on that). The few that
@@ -975,78 +975,67 @@ token never appears in them (4.5).
   the parent's return state in the parent's thread slot (4.8).
 
 ### 4.6 Path resolution
-All cases are resolved by the kernel; the runtime only steps in when the
-kernel says the path leaves its start point or enters another backend.
+The kernel resolves paths; the runtime steps in only where the kernel cannot
+know the answer, because a path enters a mount of the container.
 
-**The container's fixed mount points are tripwires.** The mounts every
-container starts with (`/proc`, `/sys`, `/dev`, `/sdcard` and the like)
-must be noticed however a path reaches them: absolute, relative, through
-`..`, or through a symlink such as `/etc/mtab -> /proc/self/mounts`. Their
-mount points are empty directories that never hold files of their own and
-are never unmounted, so each is made a real directory with mode 0000.
+**The container's fixed mount points are closed.** The mounts every container
+starts with (`/proc`, `/sys`, `/dev`, `/sdcard` and the like) must be noticed
+however a path reaches them: absolute, relative, through `..`, or through a
+symlink such as `/etc/mtab -> /proc/self/mounts`. Their mount points in the
+container's root are empty directories that never hold files of their own and
+are never unmounted, so the keeper makes each a directory with mode 0000. The
+app has no capability that overrides permissions, so the kernel stops there
+with EACCES, and ordinary files never cause EACCES: their real mode always
+gives the app full access (the program's modes live in xattrs, 3.2). A flag in
+the shared state says that all points are closed; without it (the keeper runs
+as root, or a point could not be closed) no answer of the kernel is trusted
+and every path is walked. What a program finds in `/dev/shm` lies in
+`/.ayana/shm`, because its mount point is one of the closed ones.
+
 Single files that Linux containers usually mount (`/etc/resolv.conf`,
-`/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are not mounts at all
-here: they have fixed content that changes only on events, so the keeper
-writes them as real files in the container when the time zone changes
-(the bridge reports the event; it never learns the container's layout),
-the way a Linux system's own network and time services write them.
-`/etc/localtime` is a symlink into `/usr/share/zoneinfo`, as Debian keeps
-it. A file the container has replaced by its own (a symlink to
-systemd-resolved's file, a hand-written `resolv.conf`) is left alone:
-the keeper marks what it wrote and rewrites only that. A mode-0000
-directory is never anything else than a tripwire, because real modes on
-disk always give the app full access (3.2). The app has no capability that
-overrides permissions, so the kernel stops any resolution there with
-EACCES (verified on the device through a symlink and by absolute path).
-Ordinary directories and files never cause EACCES: their real mode always
-gives the app full access (the program's modes live in xattrs, 3.2). On
-EACCES the runtime finds the tripwire and continues in the mounted backend.
-A stat or lstat of the mount point itself is recognised by its tripwire
-form and answered by the backend; rmdir, rename and unlink of a mount point
-are refused with EBUSY from the mount table, as Linux does. Resolution
-through ordinary paths costs nothing extra.
+`/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are not mounts at all here:
+they have fixed content that changes only on events, so the keeper writes them
+as real files in the container when the time zone changes (the bridge reports
+the event; it never learns the container's layout), the way a Linux system's
+own network and time services write them. `/etc/localtime` is a symlink into
+`/usr/share/zoneinfo`, as Debian keeps it. A file the container has replaced by
+its own (a symlink to systemd-resolved's file, a hand-written `resolv.conf`) is
+left alone: the keeper marks what it wrote and rewrites only that.
 
-**Mounts made at run time are not tripwires.** A mount a program makes
-(`mount`, a bind mount, a tmpfs, a mount inside a nested namespace for a
-sandboxed service or a container) usually lies over a live directory that
-other namespaces, and descriptors already open, still use; changing its
-permissions on disk would lock them out. Such a mount changes nothing on
-disk. The namespace that holds it is marked, and only processes of marked
-namespaces resolve paths differently:
-- a path without `..` that matches no run-time mount is resolved by the
-  kernel with `RESOLVE_NO_SYMLINKS` (verified on the device: a symlink
-  anywhere on the way fails with ELOOP); success proves no symlink could
-  have led into a mount;
-- otherwise (`..`, or ELOOP) the runtime walks the path itself, component
-  by component without following, checking the namespace's mount table at
-  each step; as soon as it enters a subtree with no run-time mount below
-  it (`/usr` while a mount sits on `/var/tmp`), it hands the rest to the
-  kernel with `RESOLVE_BENEATH`, which follows the symlinks inside the
-  subtree and reports with EXDEV any that would leave it.
-Processes in namespaces without run-time mounts (almost all) resolve as
-before, at the kernel's speed.
+**How a path is resolved**, for each call that names one:
+1. An open by a user whom no permission stops is the kernel's alone:
+   `openat2(root, path, RESOLVE_IN_ROOT)`, one call. EACCES means that the path
+   enters a mount; then, and for every other user and call, the place is
+   located first.
+2. By its letters, when they cannot lie: a path that names a passed-through
+   mount and has no `..` is looked up in the mount table.
+3. By the kernel: it opens the directory of the last component in the root,
+   and the real path of that descriptor is the answer. Three kinds of ending
+   are kept apart: calls that follow a last symlink, calls that act on the
+   link itself, and calls that need only the directory (creating, removing).
+4. By steps, when a mount is on the way: the runtime walks the components
+   itself, reads each link, and goes up from a link's target and not from its
+   letters, as Linux does.
+A relative path starts at the real place of the current directory or of the
+directory descriptor. The result always comes from the mount table, so a path
+that ends at a mount point is what is mounted there. A slash at the end asks
+for a directory, and the kernel is left to say if it is none.
 
-1. Absolute path, first component matches a row of another backend than the root `dir` -> that backend.
-2. Other absolute path -> `openat2(rootfd, path, RESOLVE_IN_ROOT)` for the
-   parent (or the object itself), then the `*at()` operation on the last
-   component.
-3. Relative path (to the current directory or to a dirfd) -> first the
-   kernel with `RESOLVE_BENEATH`. It succeeds for ordinary paths and returns
-   EXDEV exactly when the path would leave the start directory (`..` above
-   it, or an absolute symlink). Only then: real path of the start directory
-   (`/proc/self/fd/N` or getcwd) -> virtual path -> case 1 or 2.
-   (Verified on a host: plain path opened directly; absolute symlink and
-   `..` both EXDEV.)
-4. A final component that is an absolute symlink, for operations that follow
-   it (stat, open), is resolved the same way.
-5. Outbound paths: `getcwd`, `/proc/self/fd/*`, `mountinfo` by exact reverse
-   translation; `/proc/self/exe` and `/proc/<pid>/cmdline` from the runtime's
-   record (the real ones show the runtime binary).
-6. A current directory inside a `generated` or `external` backend has no
-   real directory behind it; the runtime records it (the one case where
-   the current directory is a record, not the kernel's).
-Measured: in-root resolution is not slower than opening the long real path
-(4.5 us vs 4.7 us on device).
+**Mounts made at run time** (`mount`, a bind mount) usually lie over a live
+directory that others still use, so nothing on disk is changed for them. A
+process that has any walks every path by steps.
+
+**Ayana's own folder** `/.ayana` is not there for programs: no path leads into
+it, and no symlink that names it can be made or unpacked. The one way in is
+the link that stands for a hard link, which is the file itself.
+
+Outbound paths: `getcwd`, `/proc/self/fd/*`, `mountinfo` by exact reverse
+translation; `/proc/self/exe` and `/proc/<pid>/cmdline` from the runtime's
+record (the real ones show the runtime binary).
+
+Measured on a real kernel in an emulated machine, against the version before:
+opening a file 3.5 to 5 times faster, creating one 3 times, a failed open 5
+times. The scenario `paths` compares odd paths with Linux.
 
 ### 4.7 Debuggers (virtual ptrace)
 ptrace from inside the container is trapped and forwarded to the keeper,
@@ -2270,7 +2259,7 @@ has (dispatch entries, the keeper, the shared state).
    connection to the keeper), process and thread creation by the engine,
    `brk`, program seccomp filters run by the runtime.
 3. Namespaces: mount (dir, passthrough and generated backends; the
-   fixed-mount tripwires and the resolution for run-time mounts), user
+   closed mount points and the resolution for run-time mounts), user
    with xattr metadata, capabilities and the virtual no-new-privileges
    flag, pid (identity mapping, process table, pid 1 as real subreaper,
    signals to many processes), UTS, time, IPC (keeper objects).
@@ -2302,48 +2291,57 @@ has (dispatch entries, the keeper, the shared state).
      pre-patched on first VMA touch), plus `svc #0` restoration before guest
      `mremap`/`mprotect`.
 
-**Milestone 4: the layers.**
-9. 32-bit (arm) build.
-10. Snapshots and restore (9). Memory snapshots and the cold restore of one
-    terminal's process tree are built.
-11. Virtual ptrace (4.7). Built, except for following new threads.
-12. cgroup v2 (built, 3.4), the network helper for nested namespaces, overlay, image
-    and FUSE owners; systemd as init.
-13. Display, GPU forwarding and Mesa, audio, desktop integration.
+   - **8d:** starting programs and calls that name a path. Built: paths are
+     the kernel's work (4.6); all known sites of a library are patched in one
+     go, with one copy per page; nothing that is empty already is cleared; the
+     tables of the runtime are looked through only as far as they are filled;
+     a thread finds its slot at once. In the emulated machine a program that
+     took 172 ms to start takes 66 ms. To come if measurements on the phone ask
+     for it: one patched copy of a library shared by all processes (4.8).
 
-### What the plan had not accounted for
+**Milestone 4: deep Linux.** The steps keep the numbers they have always had;
+they are built in the order given here.
+- **Step 10:** snapshots and restore (9). Memory snapshots and the cold
+  restore of one terminal's process tree are built. Next, big programs: one
+  with several threads or an open connection is saved but not started again
+  from there. Threads first (their registers are known when the program is
+  held), then connections between programs of the container; a connection to
+  the network cannot outlive the app, and the program is told so the way Linux
+  tells it.
+- **Step 12a:** isolation: the namespace operations listed below, mounts of
+  their own, the network helper for nested networks. cgroup v2 is built (3.4).
+- **Step 12b:** disk images, overlay and FUSE owners; then systemd as init.
+- **Step 11:** virtual ptrace (4.7). Built, except for following new threads.
+- **Step 9:** 32-bit (arm) build.
 
-The steps above build a Linux. These are things a user of it needs that none
-of them named; they are not faults of what is built (a fault is fixed when it
-is found, not listed). Each stands on its own and waits for no other step.
+**Milestone 5: Ayana and the phone.** Its screens are agreed with the user
+before they are built.
+- **Step 14:** the phone's own functions. Built: clipboard, notifications,
+  short messages on the screen, opening and sharing, choosing files,
+  vibration, the light, the battery (6). To come, each asking for its
+  permission at the first use and not before: camera, microphone and sound
+  recording, location, sensors, speech in both directions, Wi-Fi and network
+  details, volume and media keys, contacts and messages if ever wanted.
+- **Step 15:** Android starting things in the container: a home-screen
+  shortcut or widget that runs a command, a command at a set time, "share to
+  Ayana" and "open with Ayana" from other apps, and answers typed into a
+  notification.
 
-1. **The phone's own functions.** Built: clipboard, notifications, short
-   messages on the screen, opening and sharing, choosing files, vibration,
-   the light, the battery (6). To come, each asking for its permission at the
-   first use and not before: camera, microphone and sound recording,
-   location, sensors, speech in both directions, Wi-Fi and network details,
-   volume and media keys, contacts and messages if ever wanted.
-2. **Android starting things in the container.** A home-screen shortcut or
-   widget that runs a command, a command at a set time, "share to Ayana" and
-   "open with Ayana" from other apps, and answers typed into a notification.
-3. **Speed of starting programs and of path calls.** Measured on the phone:
-   `fork` with `exec` 9.8 ms against 8.2 ms natively, and calls that name a
-   path take 2 to 2.5 times as long. Shell scripts and builds consist of
-   both. Candidates: remembering resolved folders between calls, and a
-   prepared process image for `exec`.
-4. **Snapshots of big programs.** A program with several threads or an open
-   connection is saved but not started again from there. Threads first
-   (their registers are already known when the program is held), then
-   connections between programs of the container itself; a connection to the
-   network cannot outlive the app, and the program has to be told so the way
-   Linux tells it.
-5. **Documentation inside.** `man ayana`, and a first page for one who has
-   never seen a terminal. The help and the app in Russian besides English.
-6. **What comes with the image.** Debian's smallest image has no editor, no
-   `man`, no `less`, no `curl`. Either a few of them are put in, or the shell
-   offers to install what was typed and is not there.
-7. **Moving to another phone.** One file with the whole container, its chats
-   and settings, made and read by the app.
+**Milestone 6: comfortable from the first start.** Also agreed first.
+- **Step 16:** the help and the app in Russian besides English; `man ayana`,
+  and a first page for one who has never seen a terminal.
+- **Step 17:** what comes with the image. Debian's smallest image has no
+  editor, no `man`, no `less`, no `curl`. Either a few of them are put in, or
+  the shell offers to install what was typed and is not there.
+- **Step 18:** moving to another phone: one file with the whole container, its
+  chats and settings, made and read by the app.
+
+**Milestone 7: graphics and sound.**
+- **Step 13:** display, GPU forwarding and Mesa, audio, desktop integration.
+  Open: where Linux windows are shown (in place of the chat, in a tab, or in
+  an Android window of their own).
+
+The order: 3, 4, 7; milestones 5 and 6 when their design is agreed.
 
 ### Open namespace limitations (tracked to roadmap)
 
@@ -2354,13 +2352,9 @@ code changes are made before those steps):
 1. `unshare(2)` with `CLONE_NEWNS`, `CLONE_NEWNET`, or `CLONE_NEWIPC` returns
    `0` without creating isolated mount, network, or IPC namespaces (only
    `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWTIME`, and `CLONE_NEWPID` update
-   virtual namespace IDs). Closed by **Step 3** (virtual mount namespaces §3.1
-   and keeper IPC namespaces §3.6) and **Step 12** (nested network namespaces
-   §3.5).
+   virtual namespace IDs). Closed by **Step 12a**.
 2. `CLONE_NEW*` namespace flags passed to `clone(2)` are forwarded to the host
-   kernel without creating virtual Ayana namespaces. Closed by **Step 3**
-   (mount/IPC namespaces) and **Step 12** (nested network and cgroup v2
-   namespaces).
+   kernel without creating virtual Ayana namespaces. Closed by
+   **Step 12a**.
 3. `setns(2)` (aarch64 syscall `268`) is not handled by the engine and falls
-   through to the host kernel. Closed by **Step 3** (joining virtual namespace
-   objects) and **Step 12** (nested network and cgroup namespaces).
+   through to the host kernel. Closed by **Step 12a**.

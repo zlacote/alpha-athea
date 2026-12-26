@@ -131,7 +131,7 @@ map it - other cores would need synchronization the runtime cannot impose
 on them.
 
 **B4. SIGSYS is never blocked; the handler uses `SA_NODEFER`;
-`rt_sigprocmask`/`rt_sigaction` are trapped [4.5].** glibc's fork blocks all
+`rt_sigprocmask`/`rt_sigaction` are handled by the runtime [4.5].** glibc's fork blocks all
 signals and then calls `set_robust_list`, which the platform kills: forked
 children died (status 159) until SIGSYS could not be blocked.
 
@@ -559,27 +559,25 @@ descriptors, `inotify` and permissions of directories need no emulation; only
 the control files are virtual descriptors. *Rejected:* a fully virtual
 directory tree - every path call would need a second implementation.
 
-**C19. The container's fixed mount points are permission tripwires; mounts
-made at run time are handled by resolution in the namespaces that hold
-them [4.6].** A path can reach a mount through a symlink (`/etc/mtab ->
-/proc/self/mounts`), `..` or a relative path; checking only the first
-component of absolute paths (the earlier rule) would let the kernel
-resolve into the empty directory under the mount. For the fixed mount
-points (empty, never unmounted) a mode-0000 directory stops every route
-with EACCES (verified on the device); real modes elsewhere always give the
-app full access (C27), so EACCES means a tripwire. Mounts made at run
-time lie over live directories that other namespaces and open descriptors still
-use, so the disk is left alone: only processes of a namespace holding such
-a mount resolve with `RESOLVE_NO_SYMLINKS` (a symlink anywhere fails with
-ELOOP), falling back to a component walk that hands any subtree without
-mounts back to the kernel with `RESOLVE_BENEATH`. rmdir, rename and unlink
-of mount points answer EBUSY from the mount table. Proposed in an outside
-review, which first suggested tripwires for every mount and then found
-the flaw itself. *Rejected:* tripwires on run-time mounts - lock out other
-namespaces and open descriptors; a prefix check of the path string - a
-symlink elsewhere can point into the mount; resolving every path
-component by component for everyone - slow, and needed only in the rare
-namespaces with run-time mounts.
+**C19. The container's fixed mount points are closed directories; a process
+with mounts made at run time walks its paths itself [4.6].** A path can reach
+a mount through a symlink (`/etc/mtab -> /proc/self/mounts`), `..` or a
+relative path; checking only the first component of absolute paths (the
+earlier rule) would let the kernel resolve into the empty directory under the
+mount. For the fixed mount points (empty, never unmounted) a mode-0000
+directory stops every route with EACCES (verified on the device); real modes
+elsewhere always give the app full access (C27), so EACCES means a mount. That
+makes the kernel's answer to every other path trustworthy, and it costs one
+call where a walk costs one or two per component. Mounts made at run time lie
+over live directories that other namespaces and open descriptors still use, so
+the disk is left alone and only a process that has such mounts pays for a
+walk. rmdir, rename and unlink of mount points answer EBUSY from the mount
+table. *Rejected:* closing run-time mount points - locks out other namespaces
+and open descriptors; a prefix check of the path string - a symlink elsewhere
+can point into the mount; walking every path for everyone - what was built
+first, and 3 to 5 times slower; handing subtrees without mounts back to the
+kernel with `RESOLVE_BENEATH` during a walk - a second way to be right about,
+for the few processes that mount.
 
 **D9. The keeper has one tracer thread, one state-writer thread and
 worker threads [2.2].** ptrace belongs to the thread that attached, so all
@@ -1311,7 +1309,7 @@ does not maintain a second core implementation for pre-5.10 kernels (e.g.
 pre-4.17 `brk` fallback without `MAP_FIXED_NOREPLACE` is removed). Inside
 `mount.c`, `openat2(RESOLVE_IN_ROOT)` remains the fast path for the root
 directory mount, with a structured fallback to user-space normalized path
-resolution only when runtime mounts are active, a fixed-mount tripwire returns
+resolution only when runtime mounts are active, a closed mount point returns
 `EACCES`, cross-mount `EXDEV` occurs, or a legacy symlink carries a host prefix.
 *Rejected:* a second core implementation for old kernels; Android 17 only - no
 architectural gain.
