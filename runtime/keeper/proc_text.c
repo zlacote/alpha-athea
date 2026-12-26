@@ -78,6 +78,12 @@ static void ids(struct cg_buf *b, const struct proc_text_who *w, int gid) {
   cg_printf(b, "\n");
 }
 
+/* Its parent as the reader sees it. Another may have taken it in since it was started: the kernel knows. */
+static uint32_t parent_of(const struct proc_text_who *w, unsigned long real) {
+  uint32_t v = real ? w->virt(w->ud, (uint32_t)real) : 0u;
+  return w->number(w->ud, v ? v : w->ppid);
+}
+
 static void write_status(struct cg_buf *b, const struct proc_text_who *w) {
   char raw[8192];
   struct ayana_proc_public pub;
@@ -95,10 +101,10 @@ static void write_status(struct cg_buf *b, const struct proc_text_who *w) {
 #define MASK(name, v) if (KEY(name)) { cg_printf(b, name "\t%016llx\n", (unsigned long long)(v)); continue; }
 #define NUMBER(name, v) if (KEY(name)) { cg_printf(b, name "\t%u\n", (v)); continue; }
     if (KEY("State:")) { cg_printf(b, "State:\t%s\n", state_text(w->state)); continue; }
-    NUMBER("Tgid:", w->vpid)
-    NUMBER("Pid:", w->vpid)
-    NUMBER("PPid:", w->ppid)
-    NUMBER("TracerPid:", w->tracer)
+    NUMBER("Tgid:", w->number(w->ud, w->vpid))
+    NUMBER("Pid:", w->number(w->ud, w->vpid))
+    NUMBER("PPid:", parent_of(w, strtoul(l + 5, NULL, 10)))
+    NUMBER("TracerPid:", w->number(w->ud, w->tracer))
     if (KEY("Uid:")) { ids(b, w, 0); continue; }
     if (KEY("Gid:")) { ids(b, w, 1); continue; }
     if (KEY("Groups:")) {
@@ -106,7 +112,10 @@ static void write_status(struct cg_buf *b, const struct proc_text_who *w) {
       for (uint32_t i = 0u; i < pub.ngroups && i < sizeof(pub.groups) / sizeof(pub.groups[0]); i++) {
         cg_printf(b, "%u ", w->shown(w->ud, 1, pub.groups[i]));
       }
-      cg_printf(b, "\nNStgid:\t%u\nNSpid:\t%u\nNSpgid:\t%u\nNSsid:\t%u\n", w->vpid, w->vpid, w->pgid, w->sid);
+      static const char *const names[4] = { "\nNStgid:", "\nNSpid:", "\nNSpgid:", "\nNSsid:" };
+      const uint32_t of[4] = { w->vpid, w->vpid, w->pgid, w->sid };
+      for (int i = 0; i < 4; i++) { cg_printf(b, "%s", names[i]); w->numbers(w->ud, b, of[i]); }
+      cg_printf(b, "\n");
       continue;
     }
     if (strncmp(l, "NS", 2u) == 0) continue;
@@ -137,12 +146,15 @@ static void write_stat(struct cg_buf *b, const struct proc_text_who *w) {
   comm_of(w->rpid, comm);
   if (slurp(w->rpid, "stat", raw, sizeof(raw)) <= 0) raw[0] = '\0';
   char *at = strrchr(raw, ')'), *save = NULL;
-  cg_printf(b, "%u (%s) %c %u %u %u", w->vpid, comm, w->state ? w->state : '?', w->ppid, w->pgid, w->sid);
+  unsigned long parent = 0ul;
+  if (at) (void)sscanf(at + 1, " %*c %lu", &parent);
+  cg_printf(b, "%u (%s) %c %u %u %u", w->number(w->ud, w->vpid), comm, w->state ? w->state : '?', parent_of(w, parent),
+            w->number(w->ud, w->pgid), w->number(w->ud, w->sid));
   char *t = at ? strtok_r(at + 1, " \n", &save) : NULL;
   for (int f = 3; f <= 52; f++) {
     if (f > 6) {
       long long v = t ? strtoll(t, NULL, 10) : 0;
-      if (f == 8 && v > 0) v = (long long)w->virt(w->ud, (uint32_t)v);
+      if (f == 8 && v > 0) v = (long long)w->number(w->ud, w->virt(w->ud, (uint32_t)v));
       if (f == 22) v = (v > w->start_shift) ? v - w->start_shift : 0;
       if (own && f == 32) v = (long long)(pub.sig_mask & 0x7fffffffULL);
       if (own && f == 33) v = (long long)(pub.sig_ignored & 0x7fffffffULL);

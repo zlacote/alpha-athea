@@ -68,16 +68,18 @@ struct ayana_mount_row {
   uint32_t kind;
   uint32_t flags;
   int32_t  dir_fd;
+  uint32_t ns_pid; /* the process namespace a proc shows; 0: the container's own */
   char     vprefix[AYANA_MOUNT_VPREFIX_MAX];
   char     real_path[AYANA_MOUNT_RPATH_MAX];
 };
 
-/* Compact match descriptor returned by path resolution (16 bytes, stack-friendly). */
+/* Compact match descriptor returned by path resolution (20 bytes, stack-friendly). */
 struct ayana_mount_match {
   uint32_t kind;
   uint32_t flags;
   int32_t  dir_fd;
   uint32_t is_root;
+  uint32_t ns_pid; /* as in the row */
 };
 
 /* Caller-provided scratch buffer (allocated in per-thread arena) so full
@@ -96,9 +98,9 @@ struct ayana_mount_table {
   uint32_t active_ns;
   uint32_t has_runtime_mounts;
   int32_t  root_fd;
-  /* Processes have other numbers in the container than for the kernel: the other one of `pid`,
-   * or 0 when it has none. NULL: all are the same. */
-  uint32_t (*pid_map)(const struct ayana_mount_table *mt, uint32_t pid, int to_real);
+  /* Processes have other numbers in the container than for the kernel, and others again in a process
+   * namespace `ns`: the other one of `pid`, or 0 when it has none. NULL: all are the same. */
+  uint32_t (*pid_map)(const struct ayana_mount_table *mt, uint32_t ns, uint32_t pid, int to_real);
   uint32_t points_closed; /* the mount points in the root are closed: only a missing file is ENOENT */
   char     root_real[AYANA_MOUNT_RPATH_MAX];
   char     root_kreal[AYANA_MOUNT_RPATH_MAX];
@@ -151,7 +153,7 @@ long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,
  * Others wait meanwhile: only reading memory in between. */
 void ayana_mount_load_begin(struct ayana_mount_table *mt);
 void ayana_mount_load_row(struct ayana_mount_table *mt, const char *vprefix, const char *path,
-                          uint32_t kind, uint32_t flags);
+                          uint32_t kind, uint32_t flags, uint32_t ns_pid);
 void ayana_mount_load_end(struct ayana_mount_table *mt, int any);
 
 /* The path of `real` for such a row: `@` in place of the root. Negative when it is too long. */
@@ -189,6 +191,9 @@ long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
                             uint32_t real_len,
                             char *out_virt,
                             uint32_t out_cap);
+
+/* The process namespace that is seen in /proc by who has it open. */
+uint32_t ayana_mount_proc_ns(const struct ayana_mount_table *mt);
 
 /* What a call wants of the last component of a path. */
 enum ayana_path_end {

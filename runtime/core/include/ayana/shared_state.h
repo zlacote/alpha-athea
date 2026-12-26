@@ -52,16 +52,16 @@ struct ayana_sh_proc {
   uint32_t uid;
   uint32_t gid;
   uint32_t flags;
-  uint32_t ns_pid;
-  uint32_t ns_mnt;
+  uint32_t ns_mnt; /* from here on struct ayana_ns_set */
   uint32_t ns_user;
   uint32_t ns_uts;
   uint32_t ns_ipc;
   uint32_t ns_net;
+  uint32_t ns_pid;
+  uint32_t ns_pid_kids;
   uint32_t euid;
   uint32_t suid;
   uint32_t egid;
-  uint32_t pad;
 };
 
 /* A mount of the mount namespace `ns_mnt`, in the order they were made. A namespace without rows
@@ -71,6 +71,8 @@ struct ayana_sh_mount {
   uint32_t kind;
   uint32_t flags;
   uint32_t id;
+  uint32_t ns_pid; /* of a proc: the process namespace it shows; 0 is the container's own */
+  uint32_t pad;
   char     vprefix[128];
   char     real_path[256];
 };
@@ -89,6 +91,9 @@ struct ayana_id_range {
 
 #define AYANA_USERNS_F_NO_SETGROUPS (1u << 0) /* "deny" in /proc/<pid>/setgroups */
 #define AYANA_USERNS_F_SETFCAP      (1u << 1) /* who made it could have given files capabilities */
+#define AYANA_PIDNS_F_ENDED         (1u << 2) /* its first process has ended, and with it the namespace */
+
+#define AYANA_NS_DEPTH 32u /* so many can be one inside the other */
 
 /* A namespace. The first ones of the container are number 1 in every kind, and only the uts one of them
  * has a row. */
@@ -106,6 +111,10 @@ struct ayana_sh_ns {
       char domainname[68];
     } uts;
     struct ayana_id_range map[2][AYANA_ID_RANGES];
+    struct {
+      uint32_t init;   /* its first process, by the number it has in the container; 0: there was none yet */
+      uint32_t parent; /* the process namespace it was made in */
+    } pid;
   } u;
 };
 
@@ -228,10 +237,8 @@ int  ayana_shstate_read_cell(const struct ayana_shstate_view *v,
                              void *out_buf,
                              uint32_t expected_cell_size);
 
-/* The living process of `ns_pid` with the smallest number above `after_vpid`, in the group `pgid_virt`
- * unless that is 0. Going from one to the next visits each of them once, whatever changes meanwhile. */
-int  ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t ns_pid,
-                             uint32_t pgid_virt, uint32_t after_vpid,
+/* The living process with the smallest number above `after_vpid`, in the group `pgid_virt` unless that is 0. Going from one to the next visits each of them once, whatever changes meanwhile. */
+int  ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t pgid_virt, uint32_t after_vpid,
                              struct ayana_sh_proc *out_proc);
 
 int  ayana_shstate_find_vfd(const struct ayana_shstate_view *v, uint64_t cookie,

@@ -969,7 +969,7 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
                                        (const struct ayana_siginfo_raw *)si,
                                        uc, (uint64_t)(uintptr_t)ayana_sig_return_stub,
                                        NR_RT_SIGACTION);
-    if (dr == 1) return;
+    if (dr == 1 || (dr == 0 && si && si->si_code <= 0)) return; /* 0: ignored, which no real fault can be */
   }
   /* Default fatal fault: reset handler and return to faulting instruction. */
   struct ayana_ksigaction dfl;
@@ -1179,6 +1179,7 @@ long rt_keeper_child_born(struct ayana_thread_slot *slot, struct ayana_thread *w
   struct ayana_keeper_ident ident;
   ayana_memset(&rep, 0, sizeof(rep));
   ayana_min_build_proc_req(who, AYANA_KOP_PROC_FORKED, reserve_tok, &req, &ident);
+  if (who == &slot->thread) ident.ns.id[AYANA_NS_PID] = ident.ns.id[AYANA_NS_PID_KIDS];
   if (who == &slot->thread && (flags & CLONE_PARENT_BIT) == 0ULL) req.arg0 = (uint64_t)who->pid_virt;
   req.pid_real = slot->thread.pid_real;
   req.tid_real = slot->thread.tid_real;
@@ -1201,9 +1202,9 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
   struct ayana_thread *t = &slot->thread;
   uint64_t flags = (uint64_t)args[0];
   const uint64_t new_ns = flags & AYANA_CLONE_NEW_BITS;
+  long may = ayana_min_clone_ns(t, flags, 0);
+  if (may < 0) return may;
   if (new_ns != 0ULL) {
-    long may = ayana_min_clone_ns(t, flags, 0);
-    if (may < 0) return may;
     /* A process in other namespaces than its parent is one of its own; with CLONE_VFORK the parent
      * still waits for it. */
     flags &= ~(AYANA_CLONE_NEW_BITS | CLONE_VM_BIT);
@@ -1327,7 +1328,8 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
       if (krc < 0) rt_die("keeper fork registration failed");
     }
     if (new_ns != 0ULL && ayana_min_clone_ns(t, new_ns, 1) < 0) rt_die("no new namespaces");
-    rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], t->pid_virt, t->pid_real);
+    ayana_min_pid_ns_enter(t);
+    rt_fix_settid(flags, CLONE_CHILD_SETTID_BIT, args[4], t->tid_virt, t->pid_real);
     t->clear_tid = ((flags & CLONE_CHILD_CLEARTID_BIT) != 0ULL) ? (uint64_t)args[4] : 0ULL;
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
@@ -2615,6 +2617,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
     if (krc < 0) rt_die("keeper initial registration failed");
     if (from_token) ayana_min_sync_vfd_cond(t);
   }
+  if (!restoring) ayana_min_pid_ns_enter(t);
   uint64_t *own_tbl_rw = rt_setup_dispatch_ro_alias(
       own_tbl, (uint64_t *)(uintptr_t)AYANA_DISPATCH_RW_ADDR_64, page_size, NULL);
   ayana_min_set_disp_rw(t, own_tbl_rw);

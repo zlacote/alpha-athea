@@ -25,7 +25,7 @@ int  mnt_init(struct mnt_set *s, const struct ayana_sh_mount *rows, uint32_t n);
 uint32_t mnt_count(const struct mnt_set *s, uint32_t ns);
 
 /* Mounts `real` at `vp`. With `src` also what is mounted below that path comes along. */
-int mnt_add(struct mnt_set *s, uint32_t ns, uint32_t kind, uint32_t flags, const char *vp,
+int mnt_add(struct mnt_set *s, uint32_t ns, uint32_t kind, uint32_t flags, uint32_t ns_pid, const char *vp,
             const char *real, const char *src);
 /* Sets the flags of AYANA_MNT_F_SETTABLE of the mount at `vp`. */
 int mnt_remount(struct mnt_set *s, uint32_t ns, uint32_t flags, const char *vp);

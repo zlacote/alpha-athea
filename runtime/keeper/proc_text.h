@@ -11,7 +11,7 @@
 
 struct proc_text_who {
   uint32_t rpid;           /* 0: it is not there any more */
-  uint32_t vpid, ppid, pgid, sid;
+  uint32_t vpid, ppid, pgid, sid; /* the container's numbers */
   uint32_t tracer;
   char     state;          /* as the kernel's letter; '\0' when it cannot be told */
   const uint32_t *uids;    /* real, effective, saved, file system */
@@ -20,6 +20,9 @@ struct proc_text_who {
   const char *root;        /* where the container's root is outside it */
   uint32_t (*shown)(void *ud, int gid, uint32_t id); /* the number its reader sees for a user or a group */
   uint32_t (*virt)(void *ud, uint32_t rpid); /* the container's number of a process, 0 for none */
+  uint32_t (*number)(void *ud, uint32_t vpid); /* the number its reader sees for a process, 0 for none */
+  /* The numbers it has from the process namespace of the reader down to its own, each after a tab. */
+  void (*numbers)(void *ud, struct cg_buf *b, uint32_t vpid);
   void *ud;
 };
 

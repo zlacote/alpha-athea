@@ -120,6 +120,10 @@ void ayana_min_vfork_done(struct ayana_thread *t, const struct ayana_vfork_ident
 /* The CLONE_NEW* of a clone(2). First the parent asks whether it may (apply = 0), then its child does it. */
 #define AYANA_CLONE_NEW_BITS 0x7e020000ULL
 long ayana_min_clone_ns(struct ayana_thread *t, uint64_t flags, int apply);
+
+/* Which number the process has in the process namespace it is in. To be told after it has started, once
+ * the keeper knows it. */
+void ayana_min_pid_ns_enter(struct ayana_thread *t);
 /* A restored process is in the namespaces the keeper has put it in. */
 void ayana_min_cold_enlisted(struct ayana_thread *t, uint32_t vpid);
 int  ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_size);

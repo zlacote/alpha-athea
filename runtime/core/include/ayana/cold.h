@@ -201,7 +201,7 @@ struct ayana_cold_proc {
   char     comm[16];
   char     nodename[68];
   char     domainname[68];
-  uint32_t ns[5];     /* struct ayana_ns_set */
+  uint32_t ns[7];     /* struct ayana_ns_set */
   uint32_t pad1;
 };
 
@@ -447,7 +447,7 @@ struct ayana_cold_end {
 _Static_assert(sizeof(struct ayana_cold_trailer) == 40, "cold trailer size");
 _Static_assert(sizeof(struct ayana_cold_rec) == 16, "cold record header size");
 _Static_assert(sizeof(struct ayana_cold_container) == 80, "cold container size");
-_Static_assert(sizeof(struct ayana_cold_proc) == 640, "cold proc size");
+_Static_assert(sizeof(struct ayana_cold_proc) == 648, "cold proc size");
 _Static_assert(sizeof(struct ayana_cold_cred) == 208, "cold cred size");
 _Static_assert(sizeof(struct ayana_cold_sig) == 2048, "cold sig size");
 _Static_assert(sizeof(struct ayana_cold_thread) == 88, "cold thread size");

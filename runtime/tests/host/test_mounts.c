@@ -47,15 +47,15 @@ int main(void) {
   CHECK(!strstr(text(&s, 1u, 0), "/system"), "directories of Android are not");
 
   /* One on top of the other, and back. */
-  CHECK(mnt_add(&s, 1u, DIRK, TMP, "/mnt", "@/.ayana/tmpfs/7", NULL) == 0, "mount");
+  CHECK(mnt_add(&s, 1u, DIRK, TMP, 0u, "/mnt", "@/.ayana/tmpfs/7", NULL) == 0, "mount");
   AT(1u, "/mnt/a", "@/.ayana/tmpfs/7/a");
   AT(1u, "/mntx", "@/mntx");
   AT(1u, "/proc/1", "/proc/1");
   AT(1u, "/dev/shm/x", "@/.ayana/shm/x");
-  CHECK(mnt_add(&s, 1u, DIRK, TMP, "/mnt/sub", "@/srv", NULL) == 0, "mount below");
+  CHECK(mnt_add(&s, 1u, DIRK, TMP, 0u, "/mnt/sub", "@/srv", NULL) == 0, "mount below");
   AT(1u, "/mnt/sub/a", "@/srv/a");
   CHECK(mnt_remove(&s, 1u, "/mnt", 0) == -EBUSY, "busy with one below");
-  CHECK(mnt_add(&s, 1u, DIRK, TMP, "/mnt", "@/.ayana/tmpfs/8", NULL) == 0, "mount over both");
+  CHECK(mnt_add(&s, 1u, DIRK, TMP, 0u, "/mnt", "@/.ayana/tmpfs/8", NULL) == 0, "mount over both");
   AT(1u, "/mnt/sub/a", "@/.ayana/tmpfs/8/sub/a");
   CHECK(mnt_has_tmpfs(&s, "7") && mnt_has_tmpfs(&s, "8") && !mnt_has_tmpfs(&s, "9"), "which tmpfs are in use");
   CHECK(mnt_remove(&s, 1u, "/mnt/sub", 0) == -EINVAL, "a covered one is not there");
@@ -67,11 +67,11 @@ int main(void) {
   CHECK(mnt_remove(&s, 1u, "/usr", 0) == -EINVAL && s.n == 0u, "no mount point");
 
   /* With all below it. */
-  CHECK(mnt_add(&s, 1u, DIRK, AYANA_MNT_F_RUNTIME, "/r", "@", "/") == 0, "rbind of the root");
+  CHECK(mnt_add(&s, 1u, DIRK, AYANA_MNT_F_RUNTIME, 0u, "/r", "@", "/") == 0, "rbind of the root");
   AT(1u, "/r/proc/2", "/proc/2");
   AT(1u, "/r/dev/shm", "@/.ayana/shm");
   AT(1u, "/r/etc", "@/etc");
-  CHECK(mnt_add(&s, 1u, DIRK, AYANA_MNT_F_RUNTIME, "/q", "@/r", NULL) == 0, "bind without");
+  CHECK(mnt_add(&s, 1u, DIRK, AYANA_MNT_F_RUNTIME, 0u, "/q", "@/r", NULL) == 0, "bind without");
   AT(1u, "/q/proc/2", "@/r/proc/2");
 
   /* Another namespace is its own. */
@@ -98,8 +98,8 @@ int main(void) {
   CHECK(s.n == 0u, "nothing left");
 
   /* The way containers do it: the old root on top of the new one, then away. */
-  CHECK(mnt_add(&s, 3u, DIRK, TMP, "/new", "@/.ayana/tmpfs/9", NULL) == 0 &&
-        mnt_add(&s, 3u, AYANA_MNT_PASSTHROUGH, AYANA_MNT_FS(AYANA_FS_PROC), "/new/proc", "/proc", NULL) == 0 &&
+  CHECK(mnt_add(&s, 3u, DIRK, TMP, 0u, "/new", "@/.ayana/tmpfs/9", NULL) == 0 &&
+        mnt_add(&s, 3u, AYANA_MNT_PASSTHROUGH, AYANA_MNT_FS(AYANA_FS_PROC), 0u, "/new/proc", "/proc", NULL) == 0 &&
         mnt_pivot(&s, 3u, "/new", "/new") == 0, "pivot onto itself");
   AT(3u, "/bin/sh", "@/.ayana/tmpfs/9/bin/sh");
   CHECK(mnt_remove(&s, 3u, "/", 1) == 0, "the old root goes");
@@ -111,7 +111,7 @@ int main(void) {
   CHECK(strstr(text(&s, 3u, 1), " / / rw,relatime - tmpfs tmpfs rw\n"), "the root is a tmpfs: %s", text(&s, 3u, 1));
 
   /* Moving and flags. */
-  CHECK(mnt_add(&s, 4u, DIRK, TMP, "/a", "@/x", NULL) == 0 && mnt_add(&s, 4u, DIRK, TMP, "/a/b", "@/y", NULL) == 0, "two");
+  CHECK(mnt_add(&s, 4u, DIRK, TMP, 0u, "/a", "@/x", NULL) == 0 && mnt_add(&s, 4u, DIRK, TMP, 0u, "/a/b", "@/y", NULL) == 0, "two");
   CHECK(mnt_move(&s, 4u, "/a", "/a/b/c") == -ELOOP && mnt_move(&s, 4u, "/usr", "/c") == -EINVAL, "moves that cannot be");
   CHECK(mnt_move(&s, 4u, "/a", "/c") == 0, "move");
   AT(4u, "/c/b/f", "@/y/f");
@@ -125,11 +125,11 @@ int main(void) {
   char p[200];
   memset(p, 'l', sizeof(p));
   p[0] = '/'; p[199] = '\0';
-  CHECK(mnt_add(&s, 5u, DIRK, TMP, p, "@/x", NULL) == -ENAMETOOLONG && mnt_count(&s, 5u) == 0u, "too long a name");
+  CHECK(mnt_add(&s, 5u, DIRK, TMP, 0u, p, "@/x", NULL) == -ENAMETOOLONG && mnt_count(&s, 5u) == 0u, "too long a name");
   int rc = 0, n = 0;
-  for (; rc == 0 && n < 500; n++) { snprintf(p, sizeof(p), "/m%d", n); rc = mnt_add(&s, 5u, DIRK, TMP, p, "@/x", NULL); }
+  for (; rc == 0 && n < 500; n++) { snprintf(p, sizeof(p), "/m%d", n); rc = mnt_add(&s, 5u, DIRK, TMP, 0u, p, "@/x", NULL); }
   CHECK(rc == -ENOSPC && mnt_count(&s, 5u) == AYANA_MAX_MOUNTS, "a full table: %d after %d", rc, n);
-  CHECK(mnt_add(&s, 6u, DIRK, TMP, "/sp ace", "@/x", NULL) == 0 && strstr(text(&s, 6u, 0), "/sp\\040ace tmpfs"), "a space in a name");
+  CHECK(mnt_add(&s, 6u, DIRK, TMP, 0u, "/sp ace", "@/x", NULL) == 0 && strstr(text(&s, 6u, 0), "/sp\\040ace tmpfs"), "a space in a name");
   struct mnt_set again;
   CHECK(mnt_init(&again, s.rows, s.n) == 0 && again.next_id == s.next_id && again.n == s.n, "taken over from an earlier keeper");
   mnt_free(&again);

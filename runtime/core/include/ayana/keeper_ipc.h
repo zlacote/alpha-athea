@@ -62,7 +62,7 @@ enum ayana_keeper_op {
   /* Namespaces. Payload and answer: the caller's struct ayana_ns_set. */
   AYANA_KOP_NS           = 36, /* arg0 = AYANA_NSOP_*, arg1 = its new kinds as bits, or one kind, arg2 = id */
   /* Mounts of the namespace arg1, for all who are in it. arg0 = AYANA_MNTOP_* | flags << 32 (as in
-   * mount.h), arg2 = kind | mode << 32. Payload: two or three paths, each with its NUL. */
+   * mount.h), arg2 = kind | mode << 32, or for AYANA_MNTOP_ADD the process namespace a proc shows << 32. Payload: two or three paths, each with its NUL. */
   AYANA_KOP_MOUNT        = 37,
 };
 
@@ -77,9 +77,14 @@ enum {
 };
 
 /* The namespaces a process is in, by the number the keeper gave each; 1 is the container itself.
- * The process and cgroup namespaces are kept elsewhere. The order is that of struct ayana_sh_proc. */
-enum ayana_ns_kind { AYANA_NS_MNT = 0, AYANA_NS_USER, AYANA_NS_UTS, AYANA_NS_IPC, AYANA_NS_NET, AYANA_NS_KINDS };
-#define AYANA_NS_NAMES { "mnt", "user", "uts", "ipc", "net" }
+ * The cgroup namespaces are kept elsewhere. The order is that of struct ayana_sh_proc. AYANA_NS_PID_KIDS
+ * is the process namespace its children will be in; in all else a process namespace is AYANA_NS_PID. */
+enum ayana_ns_kind {
+  AYANA_NS_MNT = 0, AYANA_NS_USER, AYANA_NS_UTS, AYANA_NS_IPC, AYANA_NS_NET, AYANA_NS_PID, AYANA_NS_PID_KIDS,
+  AYANA_NS_KINDS
+};
+#define AYANA_NS_NAMES { "mnt", "user", "uts", "ipc", "net", "pid", "pid_for_children" }
+#define AYANA_NS_NAME_MAX 17u
 struct ayana_ns_set { uint32_t id[AYANA_NS_KINDS]; };
 
 #define AYANA_CG_DIR_MAKE   1u
@@ -160,7 +165,7 @@ struct ayana_keeper_msg_syscalls {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ayana_keeper_req) == 64, "keeper_req size");
 _Static_assert(sizeof(struct ayana_keeper_rep) == 40, "keeper_rep size");
-_Static_assert(sizeof(struct ayana_keeper_ident) == 64, "keeper_ident size");
+_Static_assert(sizeof(struct ayana_keeper_ident) == 72, "keeper_ident size");
 #endif
 
 void ayana_keeper_conn_init(struct ayana_keeper_conn *c);

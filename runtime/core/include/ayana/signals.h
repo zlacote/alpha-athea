@@ -124,6 +124,7 @@ struct ayana_siginfo_raw {
 /* Per-process virtual signal disposition table. */
 struct ayana_sig_table {
   uint32_t lock;
+  uint32_t ns_init; /* of the first process of a process namespace: nothing without a handler ends it */
   struct ayana_ksigaction actions[AYANA_NSIG]; /* index = sig - 1 */
 };
 
@@ -163,6 +164,9 @@ void ayana_sig_thread_init(struct ayana_thread_sig_state *ts);
 
 /* Returns 1 if default action for `sig` is to ignore (SIGCHLD, SIGURG, SIGWINCH). */
 int ayana_sig_default_ignored(int sig);
+
+/* From now on this process is the first one of a process namespace, or no longer (a child it has started). */
+void ayana_sig_set_ns_init(struct ayana_thread *t, struct ayana_sig_table *tbl, int on, long nr_rt_sigaction);
 
 /* Returns 1 if the keeper queued this signal; *out_low gets the low half of
  * its value. */

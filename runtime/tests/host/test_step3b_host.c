@@ -203,19 +203,27 @@ static void test_pid_ns_and_kill_scoping(void) {
   struct ayana_shstate_header *hdr = (struct ayana_shstate_header *)rw;
   ayana_shstate_writer_init(hdr, 1u, sz);
   ayana_shstate_writer_config_table(hdr, AYANA_TBL_PROCS, sizeof(struct ayana_sh_proc), 16u, 4096u, 8192u);
+  ayana_shstate_writer_config_table(hdr, AYANA_TBL_NAMESPACES, sizeof(struct ayana_sh_ns), 4u, 12288u, 14336u);
 
   uint32_t drf = 0;
+  struct ayana_sh_ns *n = (struct ayana_sh_ns *)ayana_shstate_writer_begin_draft(rw, sz, AYANA_TBL_NAMESPACES, &drf);
+  memset(n, 0, 2u * sizeof(*n));
+  n[0].ns_id = 2u; n[0].kind = AYANA_NS_PID; n[0].u.pid.init = 5030u; n[0].u.pid.parent = 1u;
+  n[1].ns_id = 3u; n[1].kind = AYANA_NS_PID; n[1].u.pid.init = 5040u; n[1].u.pid.parent = 2u;
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_NAMESPACES, drf, 2u);
   struct ayana_sh_proc *p = (struct ayana_sh_proc *)ayana_shstate_writer_begin_draft(rw, sz, AYANA_TBL_PROCS, &drf);
-  memset(p, 0, 4u * sizeof(*p));
+  memset(p, 0, 5u * sizeof(*p));
   /* 0: init (vpid 1, rpid 5000, ns 1) */
   p[0].pid_virt = 1u;   p[0].pid_real = 5000u; p[0].pgid_virt = 1u;   p[0].ns_pid = 1u; p[0].flags = AYANA_SHPROC_F_ALIVE;
   /* 1: caller (vpid 5010, rpid 5010, ns 1) */
   p[1].pid_virt = 5010u; p[1].pid_real = 5010u; p[1].pgid_virt = 5010u; p[1].ns_pid = 1u; p[1].flags = AYANA_SHPROC_F_ALIVE;
   /* 2: sibling in ns 1 (vpid 5020, rpid 5020, pgid 5010) */
   p[2].pid_virt = 5020u; p[2].pid_real = 5020u; p[2].pgid_virt = 5010u; p[2].ns_pid = 1u; p[2].flags = AYANA_SHPROC_F_ALIVE;
-  /* 3: process in ANOTHER container ns 2 (vpid 5030, rpid 5030) -- must NEVER be signalled! */
+  /* 3: the first process of the process namespace 2 (vpid 5030, rpid 5030) */
   p[3].pid_virt = 5030u; p[3].pid_real = 5030u; p[3].pgid_virt = 5010u; p[3].ns_pid = 2u; p[3].flags = AYANA_SHPROC_F_ALIVE;
-  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_PROCS, drf, 4u);
+  /* 4: the first process of namespace 3, which is inside 2 */
+  p[4].pid_virt = 5040u; p[4].pid_real = 5040u; p[4].pgid_virt = 5040u; p[4].ns_pid = 3u; p[4].flags = AYANA_SHPROC_F_ALIVE;
+  ayana_shstate_writer_commit_draft(hdr, AYANA_TBL_PROCS, drf, 5u);
 
   struct ayana_shstate_view view = { fd, 0, rw, sz, sz };
   struct ayana_pid_state ps;
@@ -231,17 +239,32 @@ static void test_pid_ns_and_kill_scoping(void) {
   ayana_creds_init(&root, 0u, 0u, 0u, 0u);
 
   g_kill_count = 0;
-  check("pid: kill(-1) signals ONLY sibling 5020 (skips init=1, self=5010, ns2=5030)",
-        ayana_pid_kill(&tk, &ps, &view, -1, 15, &root, 129) == 0 &&
-        g_kill_count == 1 && g_kill_targets[0] == 5020L);
+  check("pid: kill(-1) signals all but init=1 and self=5010, also those in namespaces below",
+        ayana_pid_kill(&tk, &ps, &view, -1, 15, 0u, &root, 129) == 0 &&
+        g_kill_count == 3 && g_kill_targets[0] == 5020L && g_kill_targets[1] == 5030L && g_kill_targets[2] == 5040L);
 
   g_kill_count = 0;
-  check("pid: kill(-5010) signals pgid 5010 in ns 1 only, the caller last",
-        ayana_pid_kill(&tk, &ps, &view, -5010, 15, &root, 129) == 0 &&
-        g_kill_count == 2 && g_kill_targets[0] == 5020L && g_kill_targets[1] == 5010L);
+  check("pid: kill(-5010) signals the whole group, the caller last",
+        ayana_pid_kill(&tk, &ps, &view, -5010, 15, 0u, &root, 129) == 0 &&
+        g_kill_count == 3 && g_kill_targets[0] == 5020L && g_kill_targets[1] == 5030L && g_kill_targets[2] == 5010L);
 
-  check("pid: kill(5030 in other ns) -> ESRCH",
-        ayana_pid_kill(&tk, &ps, &view, 5030, 15, &root, 129) == -ESRCH);
+  /* As the first process of namespace 2 has it. */
+  struct ayana_pid_state in2;
+  ayana_pid_init(&in2, 5030u, 5030u, 0u, 5010u, 5010u);
+  in2.ns_id = 2u;
+  in2.nr = 1u;
+  check("pid: 1 is the first process of the namespace", ayana_pid_v2r(&in2, &view, 1u) == 5030u && ayana_pid_r2v(&in2, &view, 5030u) == 1u);
+  check("pid: who is outside is not there", ayana_pid_v2r(&in2, &view, 5020u) == 0u && ayana_pid_r2v(&in2, &view, 5020u) == 0u &&
+        ayana_pid_kill(&tk, &in2, &view, 5020, 15, 0u, &root, 129) == -ESRCH);
+  check("pid: nor by the number the first one has outside", ayana_pid_v2r(&in2, &view, 5030u) == 0u);
+  check("pid: who is further in is", ayana_pid_v2r(&in2, &view, 5040u) == 5040u && ayana_pid_in_ns(&view, 3u, 5040u) == 1u &&
+        ayana_pid_in_ns(&view, 3u, 5030u) == 0u && ayana_pid_of_ns(&view, 3u, 1u) == 5040u);
+  g_kill_count = 0;
+  check("pid: kill(-1) stays inside",
+        ayana_pid_kill(&tk, &in2, &view, -1, 15, 0u, &root, 129) == 0 && g_kill_count == 1 && g_kill_targets[0] == 5040L);
+  g_kill_count = 0;
+  check("pid: a spared process gets nothing",
+        ayana_pid_kill(&tk, &ps, &view, 5020, 9, 5020u, &root, 129) == 0 && g_kill_count == 0);
 
   /* Group 5555: its leader is gone and has no row, member 5021 is left. */
   p = (struct ayana_sh_proc *)ayana_shstate_writer_begin_draft(rw, sz, AYANA_TBL_PROCS, &drf);
@@ -371,13 +394,13 @@ static void test_step3b_anomalies_ab(void) {
   ayana_creds_init(&root, 0u, 0u, 0u, 0u);
   g_kill_count = 0;
   check("fixA: standalone kill(foreign pid 99999) -> ESRCH (0 gate calls)",
-        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, &root, 129) == -ESRCH && g_kill_count == 0);
+        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, 0u, &root, 129) == -ESRCH && g_kill_count == 0);
   check("fixA: standalone kill(local child 1001) -> 0",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, &root, 129) == 0 &&
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, &root, 129) == 0 &&
         g_kill_count == 1 && g_kill_targets[0] == 1001L);
   ayana_pid_forget_local_child(&ps, 1001u);
   check("fixA: forgotten child kill -> ESRCH",
-        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, &root, 129) == -ESRCH);
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, &root, 129) == -ESRCH);
 
   /* Anomaly B: xattr write failures must NOT return silent 0, and mknodat must unlink. */
   static uint8_t pbuf[262144] __attribute__((aligned(16)));

@@ -296,7 +296,12 @@ static int may_look_into(const struct ayana_creds *me, const struct ayana_sh_pro
   return (p->uid == me->fsuid && p->euid == me->fsuid) || ayana_creds_has_cap_in(me, p->ns_user, AYANA_CAP_SYS_PTRACE);
 }
 static uint32_t ns_link_text(uint32_t kind, uint32_t id, char *out);
-static uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t pid, int to_real);
+static uint32_t pidfd_process(struct ayana_thread *t, long fd);
+static uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t ns, uint32_t pid, int to_real);
+struct ayana_user_iovec {
+  uint64_t iov_base;
+  uint64_t iov_len;
+};
 static void ofd_record_new(struct ayana_min_ctx *ctx, long fd);
 static void ofd_record_scm_rights(struct ayana_thread *t, struct ayana_min_ctx *ctx, long umsg_ptr);
 
@@ -452,7 +457,7 @@ void mounts_sync(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
     for (uint32_t i = 0u; ayana_shstate_read_cell(&ctx->shstate, AYANA_TBL_MOUNTS, i, c, sizeof(*c)) > 0; i++) {
       if (c->ns_mnt != ns) continue;
       any = 1;
-      if ((c->flags & AYANA_MNT_F_HIDDEN) == 0u) ayana_mount_load_row(&ctx->mount, c->vprefix, c->real_path, c->kind, c->flags);
+      if ((c->flags & AYANA_MNT_F_HIDDEN) == 0u) ayana_mount_load_row(&ctx->mount, c->vprefix, c->real_path, c->kind, c->flags, c->ns_pid);
     }
     ayana_mount_load_end(&ctx->mount, any);
     __atomic_store_n(&ctx->mount_seen, seq, __ATOMIC_RELEASE);
@@ -621,6 +626,7 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
   }
   t->is_vfork_child = 0u;
   t->vfork.ident = NULL;
+  ctx->ns.id[AYANA_NS_PID] = ctx->ns.id[AYANA_NS_PID_KIDS];
   ayana_creds_post_fork(&ctx->creds);
   if (ctx->keyrings) __atomic_store_n(&ctx->keyrings->lock, 0u, __ATOMIC_RELEASE);
   if (ctx->ofds) __atomic_store_n(&ctx->ofds->lock, 0u, __ATOMIC_RELEASE);
@@ -699,6 +705,14 @@ void keeper_sync_proc(struct ayana_thread *t, uint32_t op, uint64_t arg0, uint64
                                  NULL, 0u, NULL, NULL, t->ops->gate, &mnrs);
 }
 
+/* From now on process numbers are not the kernel's. */
+static void translate_pids(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
+  uint32_t old_c = t->cond_flags;
+  if ((old_c & AYANA_COND_PID_TRANS) != 0u) return;
+  t->cond_flags = old_c | AYANA_COND_PID_TRANS;
+  if (t->dispatch_table) update_dispatch_protected(t, ctx, old_c, t->cond_flags);
+}
+
 void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt) {
   if (!t || !t->engine_ctx || new_pid_virt == 0u) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
@@ -708,15 +722,39 @@ void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt) {
   ctx->pid_ns.pid_virt = new_pid_virt;
   if (ctx->pid_ns.pgid_virt == old_pid) ctx->pid_ns.pgid_virt = new_pid_virt;
   if (ctx->pid_ns.sid_virt == old_pid) ctx->pid_ns.sid_virt = new_pid_virt;
+  ctx->pid_ns.nr = new_pid_virt;
   ctx->pid_ns.is_init = (new_pid_virt == 1u) ? 1u : 0u;
   ctx->pid_ns.is_translated = (new_pid_virt != ctx->pid_ns.pid_real) ? 1u : 0u;
-  if (ctx->pid_ns.is_translated && (t->cond_flags & AYANA_COND_PID_TRANS) == 0u) {
-    uint32_t old_c = t->cond_flags;
-    t->cond_flags = old_c | AYANA_COND_PID_TRANS;
-    if (t->dispatch_table) {
-      update_dispatch_protected(t, ctx, old_c, t->cond_flags);
-    }
-  }
+  if (ctx->pid_ns.is_translated) translate_pids(t, ctx);
+}
+
+/* `*parent`: the process namespace it was made in, `*init`: its first process. 0 without such a namespace. */
+static __attribute__((noinline))
+int pid_ns_row(const struct ayana_min_ctx *ctx, uint32_t ns, uint32_t *init, uint32_t *flags) {
+  struct ayana_sh_ns row;
+  *init = *flags = 0u;
+  if (ns <= 1u || !ctx->shstate.base || !ayana_shstate_find_ns(&ctx->shstate, ns, &row)) return 0;
+  *init = row.u.pid.init;
+  *flags = row.flags;
+  return 1;
+}
+
+void ayana_min_pid_ns_enter(struct ayana_thread *t) {
+  if (!t || !t->engine_ctx) return;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  struct ayana_pid_state *ps = cur_pid(t, ctx);
+  const struct ayana_ns_set *ns = cur_ns(t, ctx);
+  const uint32_t id = ns->id[AYANA_NS_PID];
+  uint32_t init = 0u, flags = 0u;
+  if (id <= 1u && ps->ns_id <= 1u && ns->id[AYANA_NS_PID_KIDS] <= 1u && !ctx->sig_table.ns_init) return;
+  /* No first process yet: a vfork child, which the keeper gets to know with its exec, is going to be it. */
+  const int first = pid_ns_row(ctx, id, &init, &flags) ? (init == 0u || init == ps->pid_virt) : (id > 1u && id != ps->ns_id);
+  ps->ns_id = id ? id : 1u;
+  ps->nr = first ? 1u : ps->pid_virt;
+  if (t->tid_real == t->pid_real) t->tid_virt = ps->nr;
+  ayana_sig_set_ns_init(t, &ctx->sig_table, first && ps->ns_id > 1u, NR_RT_SIGACTION);
+  if (first && !t->is_vfork_child) ayana_pid_enable_subreaper(t->ops->gate, NR_PRCTL);
+  translate_pids(t, ctx);
 }
 
 void ayana_min_set_vfd_active(struct ayana_thread *t) {
@@ -759,6 +797,7 @@ void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shad
     ident->creds = *cur_creds(t, ctx);
     ident->pid_ns = *cur_pid(t, ctx);
     ident->ns = *cur_ns(t, ctx);
+    ident->ns.id[AYANA_NS_PID] = ident->ns.id[AYANA_NS_PID_KIDS];
     ayana_memcpy(ident->root_before, ctx->mount.chroot_prefix, sizeof(ident->root_before));
     ayana_memcpy(ident->cwd_before, ctx->mount.cwd_virt, sizeof(ident->cwd_before));
     ident->creds.lock = 0u;
@@ -778,6 +817,7 @@ void ayana_min_vfork_done(struct ayana_thread *t, const struct ayana_vfork_ident
 void ayana_min_vfork_child_ids(struct ayana_thread *t) {
   if (!t || !t->is_vfork_child || !t->vfork.ident) return;
   ayana_pid_post_fork(&t->vfork.ident->pid_ns, t->pid_real, t->pid_virt);
+  ayana_min_pid_ns_enter(t);
 }
 
 int ayana_min_attach_shstate(struct ayana_thread *t, int fd, uint64_t initial_size) {
@@ -1133,6 +1173,7 @@ void ayana_min_cold_enlisted(struct ayana_thread *t, uint32_t vpid) {
   ayana_memcpy(&ctx->ns, &row.ns_mnt, sizeof(ctx->ns));
   ctx->creds.ns_id = row.ns_user;
   ctx->mount_seen = ~0ULL;
+  ayana_min_pid_ns_enter(t);
 }
 
 /* Restore: put the saved per-process runtime state in place of the state this
@@ -1184,11 +1225,8 @@ long ayana_min_cold_apply(struct ayana_thread *t, const struct ayana_cold_proc *
   ctx->pid_ns.ppid_virt = p->seen_ppid;
   ctx->pid_ns.pgid_virt = p->pgid_virt;
   ctx->pid_ns.sid_virt = p->sid_virt;
-  if ((t->cond_flags & AYANA_COND_PID_TRANS) == 0u) {
-    uint32_t old_c = t->cond_flags;
-    t->cond_flags = old_c | AYANA_COND_PID_TRANS;
-    update_dispatch_protected(t, ctx, old_c, t->cond_flags);
-  }
+  translate_pids(t, ctx);
+  ayana_min_pid_ns_enter(t);
 
   /* Dispositions: through the same path a program's own call takes. */
   for (int s = 1; s <= (int)AYANA_NSIG; s++) {
@@ -1387,7 +1425,7 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     }
     return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
   }
-  if ((args[0] == 0 || (uint32_t)args[0] == t->pid_virt) && args[1] == RLIMIT_NOFILE_NUM) {
+  if ((args[0] == 0 || (uint32_t)args[0] == cur_pid(t, ctx)->nr) && args[1] == RLIMIT_NOFILE_NUM) {
     struct ayana_rlimit64 old_rl = {cur_v, max_v};
     struct ayana_rlimit64 new_rl;
     int has_new = (args[2] != 0);
@@ -1417,7 +1455,7 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     int32_t vpid = (int32_t)args[0];
     long rpid = (long)vpid;
     if (vpid > 0) {
-      if ((uint32_t)vpid == cur_pid(t, ctx)->pid_virt || (uint32_t)vpid == t->pid_virt) {
+      if ((uint32_t)vpid == cur_pid(t, ctx)->nr) {
         rpid = 0L;
       } else {
         uint32_t tr = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, (uint32_t)vpid);
@@ -1493,9 +1531,22 @@ long handle_setpgid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const lon
   return r;
 }
 
+/* The first process of a process namespace is not killed or stopped from within it. Returns its number in
+ * the container if that holds for `sig`, else 0. The other signals it ignores itself (ayana_sig_set_ns_init). */
+static __attribute__((noinline))
+uint32_t init_spared(struct ayana_thread *t, struct ayana_min_ctx *ctx, int sig) {
+  struct ayana_pid_state *ps = cur_pid(t, ctx);
+  uint32_t init = 0u, flags = 0u;
+  if (ps->ns_id <= 1u || (sig != AYANA_SIGKILL && sig != AYANA_SIGSTOP)) return 0u;
+  if (ps->nr == 1u) return ps->pid_virt;
+  (void)pid_ns_row(ctx, ps->ns_id, &init, &flags);
+  return init;
+}
+
 /* The real number of a thread of this process; 0: no thread goes by this one. */
 static uint32_t own_tid_v2r(const struct ayana_thread *t, const struct ayana_min_ctx *ctx, uint32_t tid) {
   if (tid == t->tid_virt) return t->tid_real;
+  if (tid == ctx->pid_ns.nr && !t->is_vfork_child) return t->pid_real;
   return ctx->stacks ? ayana_stacks_tid_v2r(ctx->stacks, tid) : tid;
 }
 
@@ -1506,16 +1557,27 @@ long handle_setsid(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
   return r;
 }
 
+/* Who has started it, or who has taken it in since that one ended. */
+static __attribute__((noinline))
+long parent_number(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
+  const struct ayana_pid_state *ps = cur_pid(t, ctx);
+  struct ayana_sh_proc p;
+  long r = t->ops->gate(NR_GETPPID, 0, 0, 0, 0, 0, 0);
+  if (r > 0 && ctx->shstate.base && ayana_shstate_find_proc_by_rpid(&ctx->shstate, (uint32_t)r, &p) > 0) {
+    return (long)ayana_pid_shown(ps, &ctx->shstate, p.pid_virt);
+  }
+  if (ps->ppid_virt != 0u) return (long)ayana_pid_shown(ps, &ctx->shstate, ps->ppid_virt);
+  return ps->is_init ? 0 : r;
+}
+
 static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                                    long nr, const long args[6], int *handled) {
   *handled = 1;
   switch (nr) {
     case NR_GETPID:
-      return (long)cur_pid(t, ctx)->pid_virt;
+      return (long)cur_pid(t, ctx)->nr;
     case NR_GETPPID:
-      if (cur_pid(t, ctx)->ppid_virt != 0u) return (long)cur_pid(t, ctx)->ppid_virt;
-      if (cur_pid(t, ctx)->is_init) return 0;
-      return t->ops->gate(NR_GETPPID, 0, 0, 0, 0, 0, 0);
+      return parent_number(t, ctx);
     case NR_GETTID:
       return (long)t->tid_virt;
     case NR_SET_TID_ADDRESS:
@@ -1533,12 +1595,13 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
     case NR_SETSID:
       return handle_setsid(t, ctx);
     case NR_KILL:
-      return ayana_pid_kill(t, cur_pid(t, ctx), &ctx->shstate, (int32_t)args[0], (int)args[1],
+      return ayana_pid_kill(t, cur_pid(t, ctx), &ctx->shstate, (int32_t)args[0], (int)args[1], init_spared(t, ctx, (int)args[1]),
                             cur_creds(t, ctx), NR_KILL);
     case NR_TKILL: {
       int32_t tid32 = (int32_t)args[0];
       if (tid32 <= 0) return -E_INVAL;
       uint32_t vtid = (uint32_t)tid32;
+      if (vtid == 1u && init_spared(t, ctx, (int)args[1]) != 0u) return 0;
       /* Try own process thread group first (kernel rejects non-member tids safely). */
       uint32_t own = own_tid_v2r(t, ctx, vtid);
       if (own != 0u) {
@@ -1553,6 +1616,7 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       int32_t tgid32 = (int32_t)args[0];
       int32_t tid32 = (int32_t)args[1];
       if (tgid32 <= 0 || tid32 <= 0) return -E_INVAL;
+      if (tgid32 == 1 && init_spared(t, ctx, (int)args[2]) != 0u) return 0;
       uint32_t rtgid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, (uint32_t)tgid32);
       if (rtgid == 0u) return -3 /* -ESRCH */;
       uint32_t rtid;
@@ -1600,7 +1664,7 @@ static int translate_vpid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     *out_rpid = (long)t->tid_real;
     return 0;
   }
-  if (u == cur_pid(t, ctx)->pid_virt || u == t->pid_virt) {
+  if (u == cur_pid(t, ctx)->nr) {
     *out_rpid = (long)cur_pid(t, ctx)->pid_real;
     return 0;
   }
@@ -1618,9 +1682,11 @@ static int translate_vpid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return 0;
 }
 
-static uint32_t vpgid_to_real(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t vpgid) {
+/* The process group a program names, as the kernel has it. */
+static uint32_t vpgid_to_real(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t nr) {
   sync_shstate_if_grown(t, ctx);
-  return ayana_pid_pgid_v2r(cur_pid(t, ctx), &ctx->shstate, vpgid, t->ops->gate, NR_GETPGID);
+  return ayana_pid_pgid_v2r(cur_pid(t, ctx), &ctx->shstate, ayana_pid_meant(cur_pid(t, ctx), &ctx->shstate, nr),
+                            t->ops->gate, NR_GETPGID);
 }
 
 static int translate_vpgid_arg(struct ayana_thread *t, struct ayana_min_ctx *ctx,
@@ -1642,6 +1708,7 @@ enum ayana_pid_rule_kind {
   PID_RULE_PRIO = 4,
   PID_RULE_IOPRIO = 5,
   PID_RULE_PTRACE = 6,
+  PID_RULE_PIDFD_SIGNAL = 7,
 };
 
 struct ayana_pid_arg_rule {
@@ -1671,6 +1738,7 @@ static const struct ayana_pid_arg_rule g_pid_arg_rules[] = {
   { NR_SCHED_SETATTR,         PID_RULE_A0_PID,         0u },
   { NR_SCHED_GETATTR,         PID_RULE_A0_PID,         0u },
   { NR_PIDFD_OPEN,            PID_RULE_A0_PID,         1u },
+  { NR_PIDFD_SEND_SIGNAL,     PID_RULE_PIDFD_SIGNAL,   0u },
 };
 
 static __attribute__((noinline))
@@ -1691,7 +1759,12 @@ long handle_pid_arg_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   long x[6];
   for (int i = 0; i < 6; i++) x[i] = args[i];
 
-  if (rule->kind == PID_RULE_A0_PID) {
+  if ((nr == NR_RT_SIGQUEUEINFO || nr == NR_RT_TGSIGQUEUEINFO) && (int32_t)x[0] == 1 &&
+      init_spared(t, ctx, (int)x[nr == NR_RT_SIGQUEUEINFO ? 1 : 2]) != 0u) return 0;
+  if (rule->kind == PID_RULE_PIDFD_SIGNAL) {
+    uint32_t init = init_spared(t, ctx, (int)x[1]);
+    if (init != 0u && pidfd_process(t, x[0]) == ayana_pid_real(cur_pid(t, ctx), &ctx->shstate, init)) return 0;
+  } else if (rule->kind == PID_RULE_A0_PID) {
     int tr = translate_vpid_arg(t, ctx, (int32_t)x[0], &x[0]);
     if (tr < 0) return tr;
   } else if (rule->kind == PID_RULE_A0_A1_PID) {
@@ -2468,29 +2541,34 @@ static int parse_nonneg_fd_name(const char *s, uint64_t *out) {
   return 1;
 }
 
+#define NOBODY 999999999u /* a number that no process has */
+
 enum { DIR_IS_ROOT = 1, DIR_IS_PROC_FD = 2, DIR_IS_PIDS = 3, DIR_IS_THREADS = 4 };
 
 /* See ayana_mount_table. The first process of a container is always there on Linux. Here every
  * terminal has a first one of its own, and that of the oldest stands for it when number 1 has ended. */
 static __attribute__((noinline))
-uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t pid, int to_real) {
+uint32_t map_pid(const struct ayana_mount_table *mt, uint32_t ns, uint32_t pid, int to_real) {
   const struct ayana_min_ctx *ctx =
       (const struct ayana_min_ctx *)(const void *)((const char *)mt - offsetof(struct ayana_min_ctx, mount));
   struct ayana_sh_proc p;
   if (!ctx->shstate.base) return 0u;
-  if (!to_real) return ayana_shstate_find_proc_by_rpid(&ctx->shstate, pid, &p) > 0 ? p.pid_virt : 0u;
+  if (!to_real) {
+    return ayana_shstate_find_proc_by_rpid(&ctx->shstate, pid, &p) > 0 ? ayana_pid_in_ns(&ctx->shstate, ns, p.pid_virt) : 0u;
+  }
+  if (ns > 1u && (pid = ayana_pid_of_ns(&ctx->shstate, ns, pid)) == 0u) return NOBODY;
   if (ayana_shstate_find_proc_by_vpid(&ctx->shstate, pid, &p) > 0 &&
       (pid != 1u || (p.flags & AYANA_SHPROC_F_ALIVE) != 0u)) {
     return p.pid_real;
   }
-  return (pid == 1u && ayana_shstate_next_proc(&ctx->shstate, ctx->pid_ns.ns_id, 0u, 0u, &p) > 0) ? p.pid_real : 0u;
+  return (pid == 1u && ayana_shstate_next_proc(&ctx->shstate, 0u, 0u, &p) > 0) ? p.pid_real : 0u;
 }
 
 /* Gives the entry of a process the number it has in the container; 0 if it is not one of its processes. */
 static __attribute__((noinline))
-int own_pid_entry(const struct ayana_min_ctx *ctx, char *name, uint32_t room, int *modified) {
+int own_pid_entry(const struct ayana_min_ctx *ctx, uint32_t ns, char *name, uint32_t room, int *modified) {
   uint32_t pid = ayana_mount_pid_name(name, (uint32_t)ayana_strnlen(name, room));
-  uint32_t v = map_pid(&ctx->mount, pid, 0), n = 0u;
+  uint32_t v = map_pid(&ctx->mount, ns, pid, 0), n = 0u;
   if (v == 0u) return 0;
   char d[12];
   for (uint32_t u = v; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
@@ -2525,6 +2603,7 @@ long handle_getdents64(struct ayana_thread *t, struct ayana_min_ctx *ctx, const 
   long fd = (long)(int32_t)args[0];
   if (ayana_fd_is_reserved(&ctx->fd_policy, fd)) return -E_BADF;
   int kind = -1; /* not asked yet */
+  uint32_t view = 0u;
   uint64_t floor = ctx->fd_policy.reserved_floor;
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
@@ -2556,7 +2635,8 @@ long handle_getdents64(struct ayana_thread *t, struct ayana_min_ctx *ctx, const 
       if (!hide && kind != DIR_IS_PROC_FD && d_name[0] >= '1' && d_name[0] <= '9' && d_type == 4u /* DT_DIR */) {
         if (kind < 0) kind = dir_kind(t, ctx, fd);
         if (kind == DIR_IS_PIDS || kind == DIR_IS_THREADS) {
-          hide = !own_pid_entry(ctx, (char *)buf + in_pos + 19u, reclen - 19u, &modified) && kind == DIR_IS_PIDS;
+          if (view == 0u && (view = ayana_mount_proc_ns(&ctx->mount)) == 0u) view = 1u;
+          hide = !own_pid_entry(ctx, view, (char *)buf + in_pos + 19u, reclen - 19u, &modified) && kind == DIR_IS_PIDS;
         }
       }
       if (!hide) {
@@ -2591,11 +2671,6 @@ long handle_getdents64(struct ayana_thread *t, struct ayana_min_ctx *ctx, const 
   return 0;
 }
 
-struct ayana_user_iovec {
-  uint64_t iov_base;
-  uint64_t iov_len;
-};
-
 /* The program of a process of the container, from what its runtime publishes: to the kernel every
  * one of them is the runtime. 0 when `path` is no such link or the process cannot be asked. */
 static __attribute__((noinline))
@@ -2610,7 +2685,7 @@ long read_exe_link(struct ayana_thread *t, struct ayana_min_ctx *ctx, const char
     while (*q >= '0' && *q <= '9') v = v * 10u + (uint32_t)(*q++ - '0');
   }
   if (v == 0u || ayana_strcmp(q, "/exe") != 0) return 0;
-  uint32_t rpid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, v);
+  uint32_t rpid = ayana_pid_real(cur_pid(t, ctx), &ctx->shstate, v);
   if (rpid == t->pid_real || v == cur_pid(t, ctx)->pid_virt) {
     size_t n = ayana_strnlen(ctx->vexec_path, cap - 1u);
     ayana_memcpy(out, ctx->vexec_path, n);
@@ -2619,8 +2694,7 @@ long read_exe_link(struct ayana_thread *t, struct ayana_min_ctx *ctx, const char
   if (rpid == 0u) return 0;
   struct ayana_sh_proc row;
   const struct ayana_creds *me = cur_creds(t, ctx);
-  if (ayana_shstate_find_proc_by_vpid(&ctx->shstate, v, &row) > 0 && row.ns_pid == cur_pid(t, ctx)->ns_id &&
-      !may_look_into(me, &row)) return -E_ACCES;
+  if (ayana_shstate_find_proc_by_vpid(&ctx->shstate, v, &row) > 0 && !may_look_into(me, &row)) return -E_ACCES;
   uint64_t at = 0ULL;
   struct ayana_user_iovec to = { (uint64_t)(uintptr_t)&at, sizeof(at) };
   struct ayana_user_iovec from = { AYANA_PUBLIC_STATE_ADDR_64 + offsetof(struct ayana_proc_public, exe), sizeof(at) };
@@ -2647,7 +2721,7 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 
   long dirfd = (long)(int32_t)args[0];
   const char *rpath = sc->tmp;
-  int own_number = 0;
+  uint32_t own_number = 0u;
   if (ctx->mount.active_ns) {
     struct ayana_mount_match m;
     int rc = ayana_mount_locate(&ctx->mount, dirfd, sc->tmp, AYANA_PATH_NOFOLLOW, sc, &m, t->ops->gate, &g_mnt_nrs);
@@ -2656,7 +2730,10 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     dirfd = AT_FDCWD_VAL;
     rpath = sc->real;
     if (m.kind == AYANA_MNT_PASSTHROUGH) ayana_mount_kernel_name(&ctx->mount, sc);
-    own_number = ayana_strcmp(rpath, "/proc/self") == 0;
+    if (ayana_strcmp(rpath, "/proc/self") == 0) {
+      own_number = ayana_pid_in_ns(&ctx->shstate, m.ns_pid, cur_pid(t, ctx)->pid_virt);
+      if (own_number == 0u) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_NOENT; } /* it shows others */
+    }
   }
   long vlen = read_exe_link(t, ctx, ctx->mount.active_ns ? sc->virt : sc->tmp, sc->cwd, sizeof(sc->cwd));
   if (vlen != 0) {
@@ -2673,10 +2750,10 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     rn = is_ns;
   } else if (is_ns && ns_id != 1u) {
     rn = (long)ns_link_text(ns_kind, ns_id, sc->tmp);
-  } else if (own_number) {
+  } else if (own_number != 0u) {
     char d[12];
     uint32_t n = 0u;
-    for (uint32_t u = cur_pid(t, ctx)->pid_virt; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
+    for (uint32_t u = own_number; u != 0u; u /= 10u) d[n++] = (char)('0' + u % 10u);
     while (n > 0u) sc->tmp[rn++] = d[--n];
   } else {
     rn = t->ops->gate(NR_READLINKAT, dirfd, (long)(uintptr_t)rpath,
@@ -3008,15 +3085,15 @@ static int keeps_mounts(const struct ayana_thread *t, const struct ayana_min_ctx
 }
 
 /* Mounts at sc->virt what sc->tmp leads to for the kernel; sc->cwd is written over. `src`: the path
- * in the container whose mounts come along. Without a keeper the process keeps its mounts itself. */
+ * in the container whose mounts come along, `ns_pid` the process namespace a proc shows. Without a keeper the process keeps its mounts itself. */
 static long mount_add(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct ayana_mount_scratch *sc,
-                      uint32_t kind, uint32_t flags, const char *src) {
+                      uint32_t kind, uint32_t flags, uint32_t ns_pid, const char *src) {
   flags |= AYANA_MNT_F_RUNTIME;
   if (!keeps_mounts(t, ctx)) return ayana_mount_add(&ctx->mount, sc->virt, sc->tmp, kind, flags, -1);
   long n = ayana_mount_stored_path(&ctx->mount, sc->tmp, sc->cwd, sizeof(sc->cwd));
   if (n < 0) return n;
   const char *p[3] = { sc->virt, sc->cwd, src };
-  return mount_rpc(t, ctx, AYANA_MNTOP_ADD, flags, kind, p, NULL);
+  return mount_rpc(t, ctx, AYANA_MNTOP_ADD, flags, (uint64_t)kind | ((uint64_t)ns_pid << 32), p, NULL);
 }
 
 /* mount -t cgroup2: another view of the hierarchy, rooted at the root of the
@@ -3038,7 +3115,7 @@ long mount_cgroup2(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   /* Linux refuses the same file system on the same mount point. */
   (void)drop_last_slash(sc->real);
   if (ayana_mount_is_mountpoint(&ctx->mount, sc->virt) && ayana_strcmp(sc->real, sc->tmp) == 0) return -E_BUSY;
-  return mount_add(t, ctx, sc, AYANA_MNT_DIR, rflags, NULL);
+  return mount_add(t, ctx, sc, AYANA_MNT_DIR, rflags, 0u, NULL);
 }
 
 /* The number after `name` among the options of a mount ("size=1g,mode=755"); `none` without it. */
@@ -3062,7 +3139,7 @@ long mount_tmpfs(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct ayana
                  uint32_t rflags, long data) {
   if (!keeps_mounts(t, ctx)) {
     ayana_memmove(sc->tmp, sc->real, sizeof(sc->tmp));
-    return mount_add(t, ctx, sc, AYANA_MNT_DIR, rflags, NULL);
+    return mount_add(t, ctx, sc, AYANA_MNT_DIR, rflags, 0u, NULL);
   }
   sc->cwd[0] = '\0';
   if (data != 0 && t->ops->copy_str_from_user(sc->cwd, (const char *)(uintptr_t)data, sizeof(sc->cwd)) < 0) return -E_FAULT;
@@ -3135,7 +3212,8 @@ long mount_new(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct ayana_m
   for (uint32_t i = 0u; i < sizeof(g_mount_types) / sizeof(g_mount_types[0]); i++) {
     if (ayana_strcmp(type, g_mount_types[i].type) != 0) continue;
     ayana_memcpy(sc->tmp, g_mount_types[i].path, sizeof(g_mount_types[i].path));
-    return mount_add(t, ctx, sc, AYANA_MNT_PASSTHROUGH, flags | AYANA_MNT_FS(g_mount_types[i].fs), NULL);
+    return mount_add(t, ctx, sc, AYANA_MNT_PASSTHROUGH, flags | AYANA_MNT_FS(g_mount_types[i].fs),
+                     cur_ns(t, ctx)->id[AYANA_NS_PID], NULL);
   }
   return -E_NODEV;
 }
@@ -3155,7 +3233,7 @@ long mount_from(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct ayana_
     ayana_memmove(sc->tmp, src->real, sizeof(sc->tmp));
     /* What is mounted already keeps how it is mounted. */
     r = mount_add(t, ctx, sc, m.kind,
-                  m.flags & (AYANA_MNT_FS_MASK | AYANA_MNT_F_SETTABLE | AYANA_MNT_F_SHARED_STORAGE),
+                  m.flags & (AYANA_MNT_FS_MASK | AYANA_MNT_F_SETTABLE | AYANA_MNT_F_SHARED_STORAGE), m.ns_pid,
                   (f & MS_REC_BIT) ? src->virt : NULL);
   } else if (r >= 0) {
     const char *p[3] = { src->virt, sc->virt, NULL };
@@ -3261,9 +3339,10 @@ static long handle_chroot(struct ayana_thread *t, struct ayana_min_ctx *ctx, con
 
 /* ---- namespaces ----------------------------------------------------------- */
 
-static const char g_ns_names[AYANA_NS_KINDS][5] = AYANA_NS_NAMES;
+static const char g_ns_names[AYANA_NS_KINDS][AYANA_NS_NAME_MAX] = AYANA_NS_NAMES;
 static const uint64_t g_ns_bits[AYANA_NS_KINDS] = {
-  CLONE_NEWNS_BIT, CLONE_NEWUSER_BIT, CLONE_NEWUTS_BIT, CLONE_NEWIPC_BIT, CLONE_NEWNET_BIT
+  CLONE_NEWNS_BIT, CLONE_NEWUSER_BIT, CLONE_NEWUTS_BIT, CLONE_NEWIPC_BIT, CLONE_NEWNET_BIT,
+  CLONE_NEWPID_BIT, CLONE_NEWPID_BIT
 };
 /* The number by which programs tell namespaces apart. Those of the container have the one the kernel gives. */
 #define NS_INO(id) (4026600000ULL + (uint64_t)(id))
@@ -3272,6 +3351,7 @@ static long ns_rpc(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t o
   struct ayana_ns_set *set = cur_ns(t, ctx), next;
   if (!keeps_mounts(t, ctx)) { /* nobody to be told apart from */
     for (uint32_t i = 0u; op == AYANA_NSOP_NEW && i < AYANA_NS_KINDS; i++) if (arg1 & (1ULL << i)) set->id[i]++;
+    if (op == AYANA_NSOP_NEW && (arg1 & (1ULL << AYANA_NS_PID)) != 0ULL) set->id[AYANA_NS_PID] = set->id[AYANA_NS_PID_KIDS];
     return op == AYANA_NSOP_NEW ? 0 : -E_INVAL;
   }
   struct ayana_keeper_req req;
@@ -3302,11 +3382,13 @@ static void ns_user_entered(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
   if (!t->is_vfork_child) sync_public_state(t, ctx);
 }
 
-/* Into new namespaces, for each CLONE_NEW* in `flags`. */
-static long ns_new(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint64_t flags) {
+/* Into new namespaces, for each CLONE_NEW* in `flags`. A process that was there before (not `born` for it)
+ * keeps its number: only its children will be in the new process namespace. */
+static long ns_new(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint64_t flags, int born) {
   const struct ayana_creds *c = cur_creds(t, ctx);
   uint64_t kinds = 0ULL;
   for (uint32_t i = 0u; i < AYANA_NS_KINDS; i++) if (flags & g_ns_bits[i]) kinds |= 1ULL << i;
+  if (!born) kinds &= ~(1ULL << AYANA_NS_PID);
   if (flags & CLONE_NEWCGROUP_BIT) {
     uint64_t a[3] = { AYANA_CG_NS_UNSHARE, 0ULL, 0ULL };
     long r = cgroup_rpc(t, ctx, AYANA_KOP_CG_NS, a, NULL, NULL, 0u, NULL);
@@ -3317,11 +3399,14 @@ static long ns_new(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint64_t f
     if (r < 0) return r;
   }
   if (flags & CLONE_NEWUSER_BIT) ns_user_entered(t, ctx);
+  if (flags & CLONE_NEWPID_BIT) ayana_min_pid_ns_enter(t);
   return 0;
 }
 
 static long ns_may(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint64_t flags) {
   const struct ayana_creds *c = cur_creds(t, ctx);
+  const struct ayana_ns_set *ns = cur_ns(t, ctx);
+  if ((flags & CLONE_NEWPID_BIT) != 0ULL && ns->id[AYANA_NS_PID] != ns->id[AYANA_NS_PID_KIDS]) return -E_INVAL;
   if ((flags & CLONE_NEWUSER_BIT) == 0ULL) return ayana_creds_has_cap(c, AYANA_CAP_SYS_ADMIN) ? 0 : -E_PERM;
   /* Neither may a changed root become a way out, nor a user nobody knows an owner. */
   return (ctx->mount.chroot_prefix[1] == '\0' && ayana_creds_knows(c, c->euid, c->egid)) ? 0 : -E_PERM;
@@ -3336,20 +3421,25 @@ static long handle_unshare(struct ayana_thread *t, struct ayana_min_ctx *ctx, ui
   if ((flags & ~(supported | own)) != 0ULL) return -E_INVAL;
   if ((flags & supported) == 0ULL) return t->ops->gate(NR_UNSHARE, (long)(flags & 0x600ULL), 0, 0, 0, 0, 0);
   long r = ns_may(t, ctx, flags);
-  if (r == 0) r = ns_new(t, ctx, flags);
+  if (r == 0) r = ns_new(t, ctx, flags, 0);
   if (r < 0) return r;
   if (flags & CLONE_NEWTIME_BIT) ctx->time_ns.ns_id++;
-  if (flags & CLONE_NEWPID_BIT) cur_pid(t, ctx)->ns_id++;
   return 0;
 }
 
 long ayana_min_clone_ns(struct ayana_thread *t, uint64_t flags, int apply) {
   if (!t || !t->engine_ctx) return -E_INVAL;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
-  if (apply) return ns_new(t, ctx, flags);
-  /* As a kernel without process namespaces has it. Threads of one process are in the same ones. */
-  if ((flags & CLONE_NEWPID_BIT) != 0ULL || (flags & 0x10000ULL /* CLONE_THREAD */) != 0ULL) return -E_INVAL;
-  return ns_may(t, ctx, flags);
+  if (apply) return ns_new(t, ctx, flags, 1);
+  const uint32_t kids = cur_ns(t, ctx)->id[AYANA_NS_PID_KIDS];
+  const int thread = (flags & 0x10000ULL /* CLONE_THREAD */) != 0ULL;
+  if (kids > 1u) {
+    uint32_t init = 0u, ended = 0u;
+    if (thread && kids != cur_ns(t, ctx)->id[AYANA_NS_PID]) return -E_INVAL;
+    if (!thread && pid_ns_row(ctx, kids, &init, &ended) && (ended & AYANA_PIDNS_F_ENDED) != 0u) return -E_NOMEM;
+  }
+  if ((flags & AYANA_CLONE_NEW_BITS) == 0ULL) return 0;
+  return thread ? -E_INVAL : ns_may(t, ctx, flags); /* threads of one process are in the same ones */
 }
 
 /* The namespace an open file of /proc/<pid>/ns stands for: its name in the shared state is ns:<kind>:<id>. */
@@ -3390,6 +3480,7 @@ int ns_of_path(struct ayana_thread *t, struct ayana_min_ctx *ctx, const char *vi
 
 /* What the link says: "mnt:[4026531841]". Returns its length. */
 static uint32_t ns_link_text(uint32_t kind, uint32_t id, char *out) {
+  if (kind == AYANA_NS_PID_KIDS) kind = AYANA_NS_PID;
   uint32_t n = (uint32_t)ayana_strlen(g_ns_names[kind]), k = 0u;
   ayana_memcpy(out, g_ns_names[kind], n);
   out[n++] = ':';
@@ -3403,7 +3494,7 @@ static uint32_t ns_link_text(uint32_t kind, uint32_t id, char *out) {
 }
 
 static long ns_stat(struct ayana_thread *t, uint32_t kind, uint32_t id, uint8_t *st) {
-  char path[24] = "/proc/self/ns/";
+  char path[14u + AYANA_NS_NAME_MAX] = "/proc/self/ns/";
   ayana_memcpy(path + 14, g_ns_names[kind], sizeof(g_ns_names[kind]));
   long r = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)path, (long)(uintptr_t)st, 0, 0, 0);
   uint64_t ino = NS_INO(id);
@@ -3436,6 +3527,7 @@ static __attribute__((noinline))
 long ns_join(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t kind, uint32_t id) {
   const struct ayana_creds *c = cur_creds(t, ctx);
   uint32_t owner = 1u;
+  if (kind == AYANA_NS_PID) kind = AYANA_NS_PID_KIDS; /* the process itself keeps its number */
   if (kind == AYANA_NS_USER) {
     if (id == cur_ns(t, ctx)->id[AYANA_NS_USER]) return -E_INVAL;
     owner = id;
@@ -3446,8 +3538,10 @@ long ns_join(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t kind, u
     if (kind == AYANA_NS_MNT && !ayana_creds_has_cap(c, AYANA_CAP_SYS_CHROOT)) return -E_PERM;
   }
   if (!ayana_creds_has_cap_in(c, owner, AYANA_CAP_SYS_ADMIN)) return -E_PERM;
+  if (kind == AYANA_NS_PID_KIDS && !ayana_pid_ns_sees(&ctx->shstate, cur_ns(t, ctx)->id[AYANA_NS_PID], id)) return -E_INVAL;
   long r = ns_rpc(t, ctx, AYANA_NSOP_JOIN, kind, id);
   if (r < 0) return r;
+  if (kind == AYANA_NS_PID_KIDS) translate_pids(t, ctx);
   if (kind == AYANA_NS_USER) ns_user_entered(t, ctx);
   if (kind != AYANA_NS_MNT) return 0;
   ctx->mount.chroot_prefix[0] = '/';
@@ -3482,7 +3576,7 @@ long handle_setns(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
   /* The users first, for the right to the others; the mounts last: they change the directory. */
   long r = (want & CLONE_NEWUSER_BIT) ? ns_join(t, ctx, AYANA_NS_USER, row.ns_user) : 0;
   for (uint32_t i = AYANA_NS_KINDS; i-- > 0u && r == 0;) {
-    if (i != AYANA_NS_USER && (want & g_ns_bits[i]) != 0ULL) r = ns_join(t, ctx, i, (&row.ns_mnt)[i]);
+    if (i != AYANA_NS_USER && i != AYANA_NS_PID_KIDS && (want & g_ns_bits[i]) != 0ULL) r = ns_join(t, ctx, i, (&row.ns_mnt)[i]);
   }
   return r;
 }
@@ -4272,7 +4366,7 @@ long handle_open(struct ayana_thread *t, struct ayana_min_ctx *ctx, long nr, con
     }
     uint32_t ns_kind = 0u, ns_id = 0u;
     if (ctx->mount.active_ns && ns_of_path(t, ctx, vp, &ns_kind, &ns_id) < 0) return -E_ACCES;
-    long vfd = ayana_vfd_open(kc, cur_pid(t, ctx)->pid_real, cur_pid(t, ctx)->pid_virt, vp, oflags,
+    long vfd = ayana_vfd_open(kc, cur_pid(t, ctx)->pid_real, cur_pid(t, ctx)->pid_virt, m.ns_pid, vp, oflags,
                               t->ops->gate, &g_vfd_nrs);
     if (vfd < 0) return vfd;
     if (ayana_fd_check_new(&ctx->fd_policy, vfd) < 0) {
@@ -4762,6 +4856,13 @@ long handle_process_vm_rw(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return r;
 }
 
+/* Does this news say which process it is about? */
+static int from_process(const struct ayana_siginfo_raw *info) {
+  return info->si_code == 0 /* SI_USER */ || info->si_code == -1 /* SI_QUEUE */ ||
+         info->si_code == -3 /* SI_MESGQ */ || info->si_code == -6 /* SI_TKILL */ ||
+         (info->si_signo == AYANA_SIGCHLD && info->si_code >= 1 && info->si_code <= 6);
+}
+
 static __attribute__((noinline))
 long handle_ptrace(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   long req_op = args[0];
@@ -4788,6 +4889,7 @@ long handle_ptrace(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
   ayana_memset(&rep, 0, sizeof(rep));
   req.op = AYANA_KOP_PTRACE_OP;
   struct ayana_sh_proc row;
+  if (target_vpid > 0 && (target_vpid = (int32_t)ayana_pid_meant(cur_pid(t, ctx), &ctx->shstate, (uint32_t)target_vpid)) == 0) return -E_SRCH;
   uint32_t of = (target_vpid > 0 && ayana_shstate_find_proc_by_vpid(&ctx->shstate, (uint32_t)target_vpid, &row) > 0) ? row.ns_user : 1u;
   req.flags = ayana_creds_has_cap_in(cur_creds(t, ctx), of, AYANA_CAP_SYS_PTRACE) ? 1u : 0u;
   req.pid_real = t->pid_real;
@@ -4810,6 +4912,13 @@ long handle_ptrace(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
                                       NULL, t->ops->gate, &mnrs);
     if (r == 0) {
       if (got < 128u) ayana_memset((uint8_t *)sbuf + got, 0, 128u - got);
+      struct ayana_siginfo_raw *si = (struct ayana_siginfo_raw *)sbuf;
+      if (from_process(si)) {
+        uint32_t who = 0u;
+        ayana_memcpy(&who, &si->fields[0], sizeof(who));
+        who = ayana_pid_shown(cur_pid(t, ctx), &ctx->shstate, who);
+        ayana_memcpy(&si->fields[0], &who, sizeof(who));
+      }
       long cr = t->ops->copy_to_user((void *)(uintptr_t)data, sbuf, 128ULL);
       if (cr < 0) r = cr;
     }
@@ -4998,10 +5107,7 @@ __attribute__((noinline))
 void ayana_min_siginfo_to_virt(struct ayana_thread *t, struct ayana_siginfo_raw *info) {
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
   if (!ctx || !info) return;
-  int from_process = (info->si_code == 0 /* SI_USER */ || info->si_code == -1 /* SI_QUEUE */ ||
-                      info->si_code == -3 /* SI_MESGQ */ || info->si_code == -6 /* SI_TKILL */ ||
-                      (info->si_signo == AYANA_SIGCHLD && info->si_code >= 1 && info->si_code <= 6)) ? 1 : 0;
-  if (!from_process) return;
+  if (!from_process(info)) return;
   uint32_t pid = 0u, uid = 0u;
   ayana_memcpy(&pid, &info->fields[0], sizeof(pid));
   ayana_memcpy(&uid, &info->fields[4], sizeof(uid));
@@ -5111,8 +5217,16 @@ long wait_for_child(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct wa
 static __attribute__((noinline))
 long finish_waitid(struct ayana_thread *t, long uinfop, long vpid, uint32_t wstatus) {
   if (uinfop == 0L) return 0;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  vpid = (long)ayana_pid_shown(cur_pid(t, ctx), &ctx->shstate, (uint32_t)vpid);
   long cr = vptrace_fill_waitid_siginfo(t, (void *)(uintptr_t)uinfop, (int32_t)vpid, wstatus);
   return (cr < 0) ? cr : 0;
+}
+
+/* Which of the traced processes a wait is for, as the keeper numbers them. */
+static int32_t wait_number(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t nr) {
+  uint32_t v = ayana_pid_meant(cur_pid(t, ctx), &ctx->shstate, nr);
+  return (int32_t)(v != 0u ? v : NOBODY);
 }
 
 static __attribute__((noinline))
@@ -5133,10 +5247,11 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
   if (idtype == 1 /* P_PID */ && id32 > 0) {
     uint32_t rpid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, (uint32_t)id32);
     if (rpid != 0u) w.a[1] = (long)rpid;
-    w.qpid = id32;
+    w.qpid = wait_number(t, ctx, (uint32_t)id32);
   } else if (idtype == 2 /* P_PGID */) {
-    uint32_t vpgid = (id32 <= 0) ? ayana_pid_own_pgid(cur_pid(t, ctx), &ctx->shstate) : (uint32_t)id32;
-    uint32_t rpgid = vpgid_to_real(t, ctx, vpgid);
+    uint32_t vpgid = (id32 <= 0) ? ayana_pid_own_pgid(cur_pid(t, ctx), &ctx->shstate)
+                                 : ayana_pid_meant(cur_pid(t, ctx), &ctx->shstate, (uint32_t)id32);
+    uint32_t rpgid = ayana_pid_pgid_v2r(cur_pid(t, ctx), &ctx->shstate, vpgid, t->ops->gate, NR_GETPGID);
     if (rpgid == 0u) return -E_CHILD;
     w.a[1] = (long)rpgid;
     w.qpid = -(int32_t)vpgid;
@@ -5177,11 +5292,13 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
   if (pid32 > 0) {
     uint32_t rpid = ayana_pid_v2r(cur_pid(t, ctx), &ctx->shstate, (uint32_t)pid32);
     if (rpid != 0u) w.a[0] = (long)rpid;
+    w.qpid = wait_number(t, ctx, (uint32_t)pid32);
   } else if (pid32 < -1) {
     uint32_t vpgid = (uint32_t)(-(int64_t)pid32);
     uint32_t rpgid = vpgid_to_real(t, ctx, vpgid);
     if (rpgid == 0u) return -E_CHILD;
     w.a[0] = -(long)rpgid;
+    w.qpid = -wait_number(t, ctx, vpgid);
   }
   int can_trace = (t->keeper_conn && ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0) ? 1 : 0;
 
@@ -5190,14 +5307,14 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
     r = wait_for_child(t, ctx, &w);
     if (w.is_virt) vr = r;
   } else {
-    if (can_trace) vr = vptrace_poll_wait(t, ctx, pid32, w.opts, 0u, &w.wstatus);
+    if (can_trace) vr = vptrace_poll_wait(t, ctx, w.qpid, w.opts, 0u, &w.wstatus);
     r = (vr > 0) ? 0 : t->ops->gate(NR_WAIT4, w.a[0], w.a[1], w.a[2], w.a[3], 0, 0);
     if (r == -E_CHILD && vr == 0) return 0;
   }
   if (vr > 0) {
     int32_t ws = (int32_t)w.wstatus;
     long cr = (args[1] != 0) ? t->ops->copy_to_user((void *)(uintptr_t)args[1], &ws, sizeof(ws)) : 0;
-    return (cr < 0) ? cr : vr;
+    return (cr < 0) ? cr : (long)ayana_pid_shown(cur_pid(t, ctx), &ctx->shstate, (uint32_t)vr);
   }
   if (r > 0) {
     sync_reaped_child(t, ctx, (uint32_t)r);
@@ -5742,7 +5859,7 @@ long creds_given(struct ayana_thread *t, struct ayana_min_ctx *ctx, struct msg_w
   const struct ayana_creds *c = cur_creds(t, ctx);
   uint32_t uid = ayana_creds_meant(c, 0, w->uid), gid = ayana_creds_meant(c, 1, w->gid);
   if (uid == AYANA_NO_ID || gid == AYANA_NO_ID) return -E_INVAL;
-  if (w->pid != cur_pid(t, ctx)->pid_virt) return -E_PERM;
+  if (w->pid != cur_pid(t, ctx)->nr) return -E_PERM;
   if (uid != c->ruid && uid != c->euid && uid != c->suid && !ayana_creds_has_cap(c, AYANA_CAP_SETUID)) return -E_PERM;
   if (gid != c->rgid && gid != c->egid && gid != c->sgid && !ayana_creds_has_cap(c, AYANA_CAP_SETGID)) return -E_PERM;
   w->pid = t->pid_real;
@@ -6405,7 +6522,7 @@ long handle_fanotify_read(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       m->metadata_len = (uint16_t)sizeof(*m);
       m->mask = fmask_out;
       m->fd = ev_fd;
-      m->pid = (int32_t)(t->pid_virt ? t->pid_virt : t->pid_real);
+      m->pid = (int32_t)cur_pid(t, ctx)->nr;
     }
     if (out_n > 0u) {
       uint64_t bytes = (uint64_t)out_n * sizeof(struct ayana_fanotify_event_metadata);
@@ -7412,7 +7529,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     int32_t qpid = (int32_t)args[0];
     if (qpid < 0) return -E_INVAL;
     uint64_t rhead = 0ULL, rlen = 24ULL;
-    if (qpid == 0 || (uint32_t)qpid == t->tid_virt || (uint32_t)qpid == t->pid_virt) {
+    if (qpid == 0 || (uint32_t)qpid == t->tid_virt || (ctx && (uint32_t)qpid == cur_pid(t, ctx)->nr)) {
       rhead = t->robust_list_head;
       rlen = 24ULL;
     } else {

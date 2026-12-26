@@ -39,6 +39,11 @@ int ayana_sig_default_ignored(int sig) {
           sig == AYANA_SIGWINCH || sig == AYANA_SIGCONT) ? 1 : 0;
 }
 
+/* What the kernel is told of a signal the program has left at its default. */
+static uint64_t kernel_default(const struct ayana_thread *t, const struct ayana_sig_table *tbl, int sig) {
+  return (tbl->ns_init && !t->is_vfork_child && !ayana_sig_default_ignored(sig)) ? AYANA_SIG_IGN : AYANA_SIG_DFL;
+}
+
 int ayana_sig_from_keeper(const struct ayana_siginfo_raw *info, uint32_t *out_low) {
   uint64_t v = 0ULL;
   if (!info || info->si_code != -1 /* SI_QUEUE */) return 0;
@@ -89,6 +94,19 @@ static void sync_pub_signals(struct ayana_thread *t,
     p->sig_ignored = ignored;
   }
   __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_RELEASE);
+}
+
+void ayana_sig_set_ns_init(struct ayana_thread *t, struct ayana_sig_table *tbl, int on, long nr_rt_sigaction) {
+  if (!t || !tbl || tbl->ns_init == (on ? 1u : 0u)) return;
+  struct ayana_ksigaction act;
+  ayana_memset(&act, 0, sizeof(act));
+  if (!t->is_vfork_child) tbl->ns_init = on ? 1u : 0u; /* else the table is its parent's */
+  act.handler = on ? AYANA_SIG_IGN : AYANA_SIG_DFL;
+  for (int s = 1; s <= (int)AYANA_NSIG; s++) {
+    if (s == AYANA_SIGKILL || s == AYANA_SIGSTOP || is_protected_sig(s) || ayana_sig_default_ignored(s) ||
+        tbl->actions[s - 1].handler != AYANA_SIG_DFL) continue;
+    (void)t->ops->gate(nr_rt_sigaction, s, (long)(uintptr_t)&act, 0, 8, 0, 0);
+  }
 }
 
 long ayana_sig_rt_sigaction(struct ayana_thread *t,
@@ -153,7 +171,7 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
       struct ayana_ksigaction real_act;
       ayana_memset(&real_act, 0, sizeof(real_act));
       if (new_act.handler == AYANA_SIG_DFL || new_act.handler == AYANA_SIG_IGN) {
-        real_act.handler = new_act.handler;
+        real_act.handler = (new_act.handler == AYANA_SIG_IGN) ? AYANA_SIG_IGN : kernel_default(t, tbl, sig);
         real_act.flags = new_act.flags & (AYANA_SA_NOCLDSTOP | AYANA_SA_NOCLDWAIT);
       } else if (t->is_vfork_child) {
         /* A vfork child shares VM with parent; do not install a caught handler. */
@@ -509,12 +527,13 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
 
   if (act.handler == AYANA_SIG_IGN) return 0;
   if (act.handler == AYANA_SIG_DFL) {
-    return ayana_sig_default_ignored(sig) ? 0 : -1;
+    return (ayana_sig_default_ignored(sig) || (tbl->ns_init && info && info->si_code <= 0)) ? 0 : -1;
   }
 
   if ((act.flags & AYANA_SA_RESETHAND) != 0ULL && !is_protected_sig(sig) && t->ops && t->ops->gate) {
     struct ayana_ksigaction dfl;
     ayana_memset(&dfl, 0, sizeof(dfl));
+    dfl.handler = kernel_default(t, tbl, sig);
     t->ops->gate(nr_rt_sigaction, sig, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
   }
 

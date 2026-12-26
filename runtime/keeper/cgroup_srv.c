@@ -729,7 +729,7 @@ int cgs_clone_check(struct cgs *c, uint32_t rpid, int is_thread) {
 /* ---- files -------------------------------------------------------------- */
 
 int cgs_open(struct cgs *c, const char *path, uint32_t oflags, uint32_t rpid,
-             uint32_t euid, int privileged, struct cgs_file *out) {
+             uint32_t euid, int privileged, uint32_t ns_pid, struct cgs_file *out) {
   if (!c) return -ENOENT;
   uint32_t node = CG_ROOT;
   const struct cg_fdef *f = NULL;
@@ -750,15 +750,20 @@ int cgs_open(struct cgs *c, const char *path, uint32_t oflags, uint32_t rpid,
   out->ns_id = m ? m->ns_id : c->t.nodes[CG_ROOT].id;
   out->euid = euid;
   out->privileged = privileged ? 1u : 0u;
+  out->ns_pid = ns_pid;
   out->f = f;
   return 0;
 }
 
-static void read_pids(struct cgs *c, uint32_t node, int threads, struct cg_buf *b) {
+static uint32_t number(struct cgs *c, uint32_t ns_pid, uint32_t pid, int to_container) {
+  return c->ops.number ? c->ops.number(c->ops.ud, ns_pid, pid, to_container) : pid;
+}
+
+static void read_pids(struct cgs *c, uint32_t node, uint32_t ns_pid, int threads, struct cg_buf *b) {
   for (uint32_t i = 0u; i < c->t.members_cap; i++) {
     const struct cg_member *m = &c->t.members[i];
     if (m->rpid == 0u || m->node != node) continue;
-    cg_printf(b, "%u\n", m->vpid);
+    cg_printf(b, "%u\n", number(c, ns_pid, m->vpid, 0));
     if (!threads) continue;
     char path[64];
     snprintf(path, sizeof(path), "/proc/%u/task", m->rpid);
@@ -792,8 +797,8 @@ int cgs_read(struct cgs *c, const struct cgs_file *h, struct cg_buf *b) {
   uint32_t node = h->node;
   int rc = 0;
   switch (h->f->file) {
-    case CG_F_PROCS:    read_pids(c, node, 0, b); break;
-    case CG_F_THREADS:  read_pids(c, node, 1, b); break;
+    case CG_F_PROCS:    read_pids(c, node, h->ns_pid, 0, b); break;
+    case CG_F_THREADS:  read_pids(c, node, h->ns_pid, 1, b); break;
     case CG_F_CPU_STAT: read_cpu_stat(c, node, b); break;
     case CG_F_PIDS_CURRENT:
     case CG_F_PIDS_PEAK:
@@ -836,6 +841,7 @@ static uint32_t common_ancestor(const struct cg_tree *t, uint32_t a, uint32_t b)
 
 static int move_proc(struct cgs *c, const struct cgs_file *h, uint32_t rpid, uint32_t vpid) {
   uint32_t dst = h->node;
+  if (vpid != 0u && (vpid = number(c, h->ns_pid, vpid, 1)) == 0u) return -ESRCH;
   struct cg_member *m = (vpid == 0u) ? cg_member_by_rpid(&c->t, rpid) : cg_member_by_vpid(&c->t, vpid);
   if (!m) return -ESRCH;
   int rc = cg_can_host(&c->t, dst);

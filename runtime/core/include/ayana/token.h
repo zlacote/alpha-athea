@@ -17,7 +17,7 @@
 #include "ayana/ns_user.h"
 
 #define AYANA_TOKEN_MAGIC      0x4159544bu /* "AYTK" */
-#define AYANA_TOKEN_VERSION    4u
+#define AYANA_TOKEN_VERSION    5u
 
 #define AYANA_TOKEN_PATH_MAX   512u
 #define AYANA_TOKEN_SOCK_MAX   108u

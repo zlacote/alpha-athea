@@ -323,11 +323,10 @@ struct keeper_proc_slot {
   uint32_t uid, euid, suid, fsuid;
   uint32_t gid, egid, sgid, fsgid;
   uint32_t flags;
-  uint32_t ns_pid;
   struct ayana_ns_set ns;
 };
 
-static const struct ayana_ns_set g_ns_first = { { 1u, 1u, 1u, 1u, 1u } };
+static const struct ayana_ns_set g_ns_first = { { 1u, 1u, 1u, 1u, 1u, 1u, 1u } };
 
 /* A process in namespaces it made, which has no row yet: a vfork child has one only from its exec. */
 struct keeper_ns_guest {
@@ -341,6 +340,7 @@ struct keeper_vfd_slot {
   uint64_t cookie;
   uint32_t owner_vpid;
   uint32_t owner_rpid;
+  uint32_t ns_pid; /* the process namespace whose numbers are in its text */
   uint32_t open_flags;
   uint64_t offset;
   char     path[128];
@@ -1800,7 +1800,6 @@ static uint32_t proc_rows(const struct keeper_ctx *k, struct ayana_sh_proc *cell
     c->egid = k->procs[i].egid;
     c->gid = k->procs[i].gid;
     c->flags = k->procs[i].flags;
-    c->ns_pid = k->procs[i].ns_pid;
     memcpy(&c->ns_mnt, &k->procs[i].ns, sizeof(k->procs[i].ns));
   }
   return cnt;
@@ -2843,6 +2842,8 @@ static int register_or_update_proc(struct keeper_ctx *k, uint32_t pid_real, uint
 
 /* A forked child has registered before its first stop. A vfork child does so only at exec,
  * but its tracer reads its memory, signals it and opens its /proc entry before that. */
+static void pid_ns_joined(struct keeper_ctx *k, const struct keeper_proc_slot *ps);
+
 static void vptrace_register_vfork_child(struct keeper_ctx *k, uint32_t parent_rpid, uint32_t child_rpid) {
   const struct keeper_proc_slot *pps = find_proc_by_rpid(k, parent_rpid);
   if (!pps || find_proc_by_rpid(k, child_rpid) != NULL) return;
@@ -2854,8 +2855,9 @@ static void vptrace_register_vfork_child(struct keeper_ctx *k, uint32_t parent_r
   ps->sid_virt = parent.sid_virt;
   ps->euid = parent.euid; ps->suid = parent.suid; ps->fsuid = parent.fsuid;
   ps->egid = parent.egid; ps->sgid = parent.sgid; ps->fsgid = parent.fsgid;
-  ps->ns_pid = parent.ns_pid;
   ps->ns = parent.ns;
+  ps->ns.id[AYANA_NS_PID] = parent.ns.id[AYANA_NS_PID_KIDS];
+  pid_ns_joined(k, ps);
   publish_procs_table(k);
 }
 
@@ -3652,6 +3654,7 @@ static int vptrace_handle_event(struct keeper_ctx *k, const struct ayana_keeper_
 }
 
 static void ns_collect(struct keeper_ctx *k);
+static void pid_ns_end(struct keeper_ctx *k, uint32_t init);
 static void ns_restore(struct keeper_ctx *k, struct keeper_proc_slot *ps);
 static void saved_spaces(struct keeper_ctx *k, int from_disk);
 static void tmpfs_collect(struct keeper_ctx *k, int at_start);
@@ -3672,6 +3675,7 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
     }
     vptrace_on_proc_death(k, pid_real, dead_vpid);
     cgs_proc_del(k->cg, pid_real);
+    pid_ns_end(k, dead_vpid);
     ns_collect(k);
     publish_procs_table(k);
     remove_ports_for_pid(k, pid_real);
@@ -3684,10 +3688,10 @@ static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, 
   vptrace_on_proc_death(k, pid_real, 0u);
 }
 
-static int vpid_in_use(const struct keeper_ctx *k, uint32_t vpid, uint32_t ns_pid) {
+static int vpid_in_use(const struct keeper_ctx *k, uint32_t vpid) {
   for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (k->procs[i].in_use && (k->procs[i].flags & AYANA_SHPROC_F_ALIVE) != 0u &&
-        k->procs[i].ns_pid == ns_pid && k->procs[i].pid_virt == vpid) {
+        k->procs[i].pid_virt == vpid) {
       return 1;
     }
   }
@@ -3710,10 +3714,10 @@ static void vpid_give_place(struct keeper_ctx *k, uint32_t vpid, int whole_tree)
   k->kept_n = n;
 }
 
-static uint32_t alloc_unique_vpid(const struct keeper_ctx *k, uint32_t want, uint32_t ns_pid) {
-  if (want != 0u && !vpid_in_use(k, want, ns_pid) && !vpid_kept(k, want)) return want;
+static uint32_t alloc_unique_vpid(const struct keeper_ctx *k, uint32_t want) {
+  if (want != 0u && !vpid_in_use(k, want) && !vpid_kept(k, want)) return want;
   for (uint32_t cand = 2u; cand < 65536u; cand++) {
-    if (!vpid_in_use(k, cand, ns_pid) && !vpid_kept(k, cand)) return cand;
+    if (!vpid_in_use(k, cand) && !vpid_kept(k, cand)) return cand;
   }
   return want ? want : 2u;
 }
@@ -3782,7 +3786,7 @@ static void proc_sync_groups(struct keeper_ctx *k, struct keeper_proc_slot *ps) 
   uint32_t vpg = 0u, vsid = 0u;
   for (uint32_t i = 0; i < k->procs_cap; i++) {
     const struct keeper_proc_slot *q = &k->procs[i];
-    if (!q->in_use || q->ns_pid != ps->ns_pid) continue;
+    if (!q->in_use) continue;
     if (rpg > 0 && q->pid_real == (uint32_t)rpg && (vpg == 0u || q->pidfd >= 0)) vpg = q->pid_virt;
     if (rsid > 0 && q->pid_real == (uint32_t)rsid && (vsid == 0u || q->pidfd >= 0)) vsid = q->pid_virt;
   }
@@ -3853,7 +3857,7 @@ static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, u
 
   struct keeper_proc_slot *ps = &k->procs[slot];
   if (!ps->in_use) {
-    uint32_t vpid = alloc_unique_vpid(k, pid_virt_req ? pid_virt_req : pid_real, 1u);
+    uint32_t vpid = alloc_unique_vpid(k, pid_virt_req ? pid_virt_req : pid_real);
     /* Whoever had the number before has ended, and must not be found under it any more. */
     for (uint32_t i = 0u; i < k->procs_cap; i++) if (k->procs[i].in_use && k->procs[i].pid_virt == vpid) k->procs[i].pid_virt = 0u;
     memset(ps, 0, sizeof(*ps));
@@ -3867,7 +3871,6 @@ static int register_or_update_proc_ex(struct keeper_ctx *k, uint32_t pid_real, u
     ps->sid_virt = vpid;
     ps->uid = ps->euid = ps->suid = ps->fsuid = uid;
     ps->gid = ps->egid = ps->sgid = ps->fsgid = gid;
-    ps->ns_pid = 1u;
     ps->ns = g_ns_first;
     ps->flags = AYANA_SHPROC_F_ALIVE | ((ps->pid_virt != ps->pid_real) ? AYANA_SHPROC_F_TRANSLATED : 0u);
 
@@ -3907,6 +3910,7 @@ static void register_proc_ident(struct keeper_ctx *k, int slot, const void *pay,
   if (id.pgid_virt != 0u) ps->pgid_virt = id.pgid_virt;
   if (id.sid_virt != 0u) ps->sid_virt = id.sid_virt;
   proc_sync_groups(k, ps);
+  pid_ns_joined(k, ps);
   publish_procs_table(k);
 }
 
@@ -3923,7 +3927,7 @@ static int keeper_proc_restore(struct keeper_ctx *k, const struct ayana_keeper_r
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
     if (k->procs[i].in_use && k->procs[i].pid_real == req->pid_real) return -EEXIST;
   }
-  if (vpid_in_use(k, req->pid_virt, 1u)) return -EEXIST;
+  if (vpid_in_use(k, req->pid_virt)) return -EEXIST;
   vpid_give_place(k, req->pid_virt, 0);
   int s = register_or_update_proc(k, req->pid_real, req->pid_virt, (uint32_t)req->arg0,
                                   (uint32_t)req->arg2, (uint32_t)(req->arg2 >> 32));
@@ -5201,21 +5205,90 @@ static const char *const g_ns_names[AYANA_NS_KINDS] = AYANA_NS_NAMES;
 
 /* An open file of /proc/<pid>/ns is known by such a name, which says what it stands for. */
 static int ns_file_name(char *out, size_t cap, uint32_t kind, uint32_t id) {
-  return snprintf(out, cap, "ns:%s:%u", g_ns_names[kind], id);
+  return snprintf(out, cap, "ns:%s:%u", g_ns_names[kind == AYANA_NS_PID_KIDS ? AYANA_NS_PID : kind], id);
+}
+
+/* The numbers of processes in a process namespace, as ayana_pid_in_ns and its like have them. */
+static int pid_ns_sees(struct keeper_ctx *k, uint32_t from, uint32_t ns) {
+  for (uint32_t i = 0u; from > 1u && ns != from; i++) {
+    const struct ayana_sh_ns *n = (ns > 1u && i <= AYANA_NS_DEPTH) ? ns_row(k, ns) : NULL;
+    if (!n) return 0;
+    ns = n->u.pid.parent;
+  }
+  return 1;
+}
+
+static uint32_t pid_in_ns(struct keeper_ctx *k, uint32_t ns, uint32_t vpid) {
+  if (ns <= 1u || vpid == 0u) return vpid;
+  const struct ayana_sh_ns *n = ns_row(k, ns);
+  if (!n || n->u.pid.init == 0u) return 0u;
+  if (vpid == n->u.pid.init) return 1u;
+  if (vpid == 1u) return 0u;
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    if (k->procs[i].in_use && k->procs[i].pid_virt == vpid) return pid_ns_sees(k, ns, k->procs[i].ns.id[AYANA_NS_PID]) ? vpid : 0u;
+  }
+  return vpid; /* a thread */
+}
+
+static uint32_t cg_op_number(void *ud, uint32_t ns, uint32_t pid, int to_container) {
+  struct keeper_ctx *k = (struct keeper_ctx *)ud;
+  if (ns <= 1u || !to_container) return pid_in_ns(k, ns, pid);
+  if (pid != 1u) return pid_in_ns(k, ns, pid) == pid ? pid : 0u;
+  const struct ayana_sh_ns *n = ns_row(k, ns);
+  return n ? n->u.pid.init : 0u;
+}
+
+static void kill_slot(const struct keeper_proc_slot *ps) {
+  if (ps->pidfd >= 0) (void)syscall(__NR_pidfd_send_signal, ps->pidfd, SIGKILL, NULL, 0);
+}
+
+/* A process is known to be in a process namespace: the first one there is its init. None can get into
+ * one that has ended. */
+static void pid_ns_joined(struct keeper_ctx *k, const struct keeper_proc_slot *ps) {
+  struct ayana_sh_ns *n = ps->ns.id[AYANA_NS_PID] > 1u ? ns_row(k, ps->ns.id[AYANA_NS_PID]) : NULL;
+  if (!n) return;
+  if ((n->flags & AYANA_PIDNS_F_ENDED) != 0u) { kill_slot(ps); return; }
+  if (n->u.pid.init != 0u) return;
+  n->u.pid.init = ps->pid_virt;
+  publish_ns_table(k);
+}
+
+/* With its first process a process namespace ends, and all who are in it or in one below it. */
+static void pid_ns_end(struct keeper_ctx *k, uint32_t init) {
+  for (uint32_t i = 1u; i < k->ns_n; i++) {
+    struct ayana_sh_ns *n = &k->ns[i];
+    if (n->kind != AYANA_NS_PID || n->u.pid.init != init || init == 0u) continue;
+    n->flags |= AYANA_PIDNS_F_ENDED;
+    for (uint32_t j = 0u; j < k->procs_cap; j++) {
+      const struct keeper_proc_slot *ps = &k->procs[j];
+      if (ps->in_use && (ps->flags & AYANA_SHPROC_F_ALIVE) != 0u && pid_ns_sees(k, n->ns_id, ps->ns.id[AYANA_NS_PID])) kill_slot(ps);
+    }
+    for (uint32_t j = 0u; j < k->guests_n; j++) {
+      if (pid_ns_sees(k, n->ns_id, k->guests[j].ns.id[AYANA_NS_PID])) (void)kill((pid_t)k->guests[j].pid_real, SIGKILL);
+    }
+    n->u.pid.init = 0u; /* another process may get its number */
+    publish_ns_table(k);
+  }
+}
+
+static int in_ns(const struct ayana_ns_set *s, uint32_t kind, uint32_t id) {
+  return s->id[kind] == id || (kind == AYANA_NS_PID && s->id[AYANA_NS_PID_KIDS] == id);
 }
 
 static int ns_in_use(const struct keeper_ctx *k, uint32_t kind, uint32_t id) {
   if (id == 1u) return 1;
+  if (kind == AYANA_NS_PID_KIDS) kind = AYANA_NS_PID;
   for (uint32_t i = 0u; i < k->procs_cap; i++) {
     const struct keeper_proc_slot *ps = &k->procs[i];
-    if (ps->in_use && (ps->flags & AYANA_SHPROC_F_ALIVE) != 0u && ps->ns.id[kind] == id) return 1;
+    if (ps->in_use && (ps->flags & AYANA_SHPROC_F_ALIVE) != 0u && in_ns(&ps->ns, kind, id)) return 1;
   }
-  for (uint32_t i = 0u; i < k->guests_n; i++) if (k->guests[i].ns.id[kind] == id) return 1;
+  for (uint32_t i = 0u; i < k->guests_n; i++) if (in_ns(&k->guests[i].ns, kind, id)) return 1;
   char name[48];
   (void)ns_file_name(name, sizeof(name), kind, id);
   for (uint32_t i = 0u; i < k->vfds_cap; i++) if (k->vfds[i].in_use && strcmp(k->vfds[i].path, name) == 0) return 1;
   /* What was made in a user namespace belongs to it for as long as it is there. */
   for (uint32_t i = 0u; kind == AYANA_NS_USER && i < k->ns_n; i++) if (k->ns[i].parent_id == id) return 1;
+  for (uint32_t i = 0u; kind == AYANA_NS_PID && i < k->ns_n; i++) if (k->ns[i].kind == kind && k->ns[i].u.pid.parent == id) return 1;
   return 0;
 }
 
@@ -5320,7 +5393,13 @@ static int ns_add(struct keeper_ctx *k, uint32_t kind, uint32_t id, const struct
     n.parent_id = set->id[kind];
     n.flags = (old ? old->flags & AYANA_USERNS_F_NO_SETGROUPS : 0u) | ((maker >> 32) ? AYANA_USERNS_F_SETFCAP : 0u);
     for (const struct ayana_sh_ns *p = old; p; p = p->parent_id > 1u ? ns_row(k, p->parent_id) : NULL) depth++;
-    if (depth > 32u) return -ENOSPC;
+    if (depth > AYANA_NS_DEPTH) return -ENOSPC;
+  }
+  if (kind == AYANA_NS_PID) {
+    uint32_t depth = 0u;
+    n.u.pid.parent = set->id[kind];
+    for (const struct ayana_sh_ns *p = old; p; p = p->u.pid.parent > 1u ? ns_row(k, p->u.pid.parent) : NULL) depth++;
+    if (depth > AYANA_NS_DEPTH) return -ENOSPC;
   }
   if (kind == AYANA_NS_MNT) {
     int rc = mnt_copy_ns(&k->mounts, set->id[kind], id);
@@ -5337,10 +5416,15 @@ static int ns_change(struct keeper_ctx *k, const struct ayana_keeper_req *req, s
     if (req->arg1 >= AYANA_NS_KINDS || !ns_in_use(k, (uint32_t)req->arg1, (uint32_t)req->arg2)) return -EINVAL;
     next.id[req->arg1] = (uint32_t)req->arg2;
   } else if (req->arg0 == AYANA_NSOP_NEW) {
-    for (uint32_t i = 0u; i < AYANA_NS_KINDS; i++) if (req->arg1 & (1ULL << i)) next.id[i] = k->next_ns++;
+    uint64_t kinds = req->arg1 & ((1ULL << AYANA_NS_KINDS) - 1ULL);
+    const int enter = (kinds & (1ULL << AYANA_NS_PID)) != 0ULL; /* it has just been started for it */
+    if ((kinds & (3ULL << AYANA_NS_PID)) != 0ULL) kinds = (kinds & ~(3ULL << AYANA_NS_PID)) | (1ULL << AYANA_NS_PID);
+    for (uint32_t i = 0u; i < AYANA_NS_KINDS; i++) if (kinds & (1ULL << i)) next.id[i] = k->next_ns++;
     for (uint32_t i = 0u; i < AYANA_NS_KINDS && rc == 0; i++) {
-      if (req->arg1 & (1ULL << i)) rc = ns_add(k, i, next.id[i], set, next.id[AYANA_NS_USER], req->arg2);
+      if (kinds & (1ULL << i)) rc = ns_add(k, i, next.id[i], set, next.id[AYANA_NS_USER], req->arg2);
     }
+    if ((kinds & (1ULL << AYANA_NS_PID)) != 0ULL) next.id[AYANA_NS_PID_KIDS] = next.id[AYANA_NS_PID];
+    if (!enter) next.id[AYANA_NS_PID] = set->id[AYANA_NS_PID];
   } else {
     return -EINVAL;
   }
@@ -5350,6 +5434,7 @@ static int ns_change(struct keeper_ctx *k, const struct ayana_keeper_req *req, s
   }
   if (rc == 0 && ps) {
     ps->ns = next;
+    pid_ns_joined(k, ps);
     publish_procs_table(k);
   } else if (rc == 0) {
     uint32_t g = 0u;
@@ -5398,14 +5483,25 @@ static void saved_spaces(struct keeper_ctx *k, int from_disk) {
   tmpfs_collect(k, 0);
 }
 
+static uint32_t ns_back(struct keeper_ctx *k, uint32_t id, uint32_t depth);
+
+/* The proc mounts of a mount namespace that is back show the process namespaces they showed. */
+static void proc_mounts_back(struct keeper_ctx *k, uint32_t ns, uint32_t depth) {
+  for (uint32_t i = 0u; i < k->mounts.n; i++) {
+    struct ayana_sh_mount *r = &k->mounts.rows[i];
+    if (r->ns_mnt == ns && r->ns_pid > 1u) r->ns_pid = ns_back(k, r->ns_pid, depth + 1u);
+  }
+}
+
 /* A saved namespace is there again: its number now. The container's own keeps its number. */
 static uint32_t ns_back(struct keeper_ctx *k, uint32_t id, uint32_t depth) {
   uint32_t i = 0u;
   while (i < k->saved.ns_n && (k->saved.ns[i].ns_id != id || id <= 1u)) i++;
-  if (i == k->saved.ns_n || depth > 32u) return 1u;
+  if (i == k->saved.ns_n || depth > 2u * AYANA_NS_DEPTH) return 1u;
   if (k->saved_now[i] != 0u && ns_row(k, k->saved_now[i])) return k->saved_now[i];
   struct ayana_sh_ns n = k->saved.ns[i];
   n.parent_id = ns_back(k, n.parent_id, depth + 1u);
+  if (n.kind == AYANA_NS_PID) n.u.pid.parent = ns_back(k, n.u.pid.parent, depth + 1u);
   struct ayana_sh_ns *all = (struct ayana_sh_ns *)realloc(k->ns, ((size_t)k->ns_n + 1u) * sizeof(*all));
   if (!all) return 1u;
   k->ns = all;
@@ -5413,6 +5509,7 @@ static uint32_t ns_back(struct keeper_ctx *k, uint32_t id, uint32_t depth) {
   if (n.kind == AYANA_NS_MNT) (void)mnt_take_ns(&k->mounts, k->saved.mounts, k->saved.mounts_n, id, n.ns_id);
   k->ns[k->ns_n++] = n;
   k->saved_now[i] = n.ns_id;
+  if (n.kind == AYANA_NS_MNT) proc_mounts_back(k, n.ns_id, depth);
   return n.ns_id;
 }
 
@@ -5424,7 +5521,7 @@ static void ns_restore(struct keeper_ctx *k, struct keeper_proc_slot *ps) {
   while (i < s->procs_n && s->procs[i].vpid != ps->pid_virt) i++;
   if (i == s->procs_n) return;
   const uint32_t mounts = k->mounts.n;
-  if (mnt_count(&k->mounts, 1u) == 0u) (void)mnt_take_ns(&k->mounts, s->mounts, s->mounts_n, 1u, 1u);
+  if (mnt_count(&k->mounts, 1u) == 0u && mnt_take_ns(&k->mounts, s->mounts, s->mounts_n, 1u, 1u) == 0) proc_mounts_back(k, 1u, 0u);
   uint32_t alive = 0u;
   for (uint32_t j = 0u; j < k->procs_cap; j++) if (k->procs[j].in_use && (k->procs[j].flags & AYANA_SHPROC_F_ALIVE) != 0u) alive++;
   if (alive == 1u && s->ns_n != 0u && s->ns[0].ns_id == 1u) k->ns[0].u.uts = s->ns[0].u.uts;
@@ -5452,7 +5549,7 @@ static int mount_change(struct keeper_ctx *k, const struct ayana_keeper_req *req
   int n = split_paths(pay, len, p), rc = -EINVAL;
   if (n < 1 || (n < 2 && (op == AYANA_MNTOP_ADD || op == AYANA_MNTOP_MOVE || op == AYANA_MNTOP_PIVOT))) return -EINVAL;
   if (op == AYANA_MNTOP_ADD) {
-    rc = mnt_add(&k->mounts, ns, (uint32_t)req->arg2, flags, p[0], p[1], p[2]);
+    rc = mnt_add(&k->mounts, ns, (uint32_t)req->arg2, flags, (uint32_t)(req->arg2 >> 32), p[0], p[1], p[2]);
   } else if (op == AYANA_MNTOP_TMPFS) {
     char real[64], dir[600];
     if (k->root_real[0] == '\0') return -ENODEV;
@@ -5464,7 +5561,7 @@ static int mount_change(struct keeper_ctx *k, const struct ayana_keeper_req *req
     if (mkdir(dir, 0700) != 0) return -errno;
     /* Without the rights of its owner Ayana itself could not go in. */
     rc = (chmod(dir, ((mode_t)(req->arg2 >> 32) & 07777u) | 0700u) == 0)
-             ? mnt_add(&k->mounts, ns, AYANA_MNT_DIR, flags, p[0], real, NULL) : -errno;
+             ? mnt_add(&k->mounts, ns, AYANA_MNT_DIR, flags, 0u, p[0], real, NULL) : -errno;
     if (rc < 0) (void)rmdir(dir);
   } else if (op == AYANA_MNTOP_REMOUNT) {
     rc = mnt_remount(&k->mounts, ns, flags, p[0]);
@@ -5573,6 +5670,8 @@ static int path_ends_with(const char *path, const char *tail) {
 struct proc_reader {
   struct keeper_ctx *k;
   uint32_t user_ns;
+  uint32_t ns_pid;  /* whose numbers it sees */
+  uint32_t of_ns;   /* the process namespace of the process the text is about */
 };
 
 static uint32_t virt_of_real(void *ud, uint32_t rpid) {
@@ -5581,6 +5680,23 @@ static uint32_t virt_of_real(void *ud, uint32_t rpid) {
     if (k->procs[i].in_use && k->procs[i].pid_real == rpid) return k->procs[i].pid_virt;
   }
   return 0u;
+}
+
+static uint32_t number_shown(void *ud, uint32_t vpid) {
+  const struct proc_reader *r = (const struct proc_reader *)ud;
+  return pid_in_ns(r->k, r->ns_pid, vpid);
+}
+
+static void numbers_shown(void *ud, struct cg_buf *b, uint32_t vpid) {
+  const struct proc_reader *r = (const struct proc_reader *)ud;
+  uint32_t way[AYANA_NS_DEPTH + 2u], n = 0u, ns = r->of_ns;
+  for (; ns > 1u && ns != r->ns_pid && n <= AYANA_NS_DEPTH; n++) {
+    const struct ayana_sh_ns *row = ns_row(r->k, ns);
+    way[n] = ns;
+    ns = row ? row->u.pid.parent : 1u;
+  }
+  cg_printf(b, "\t%u", pid_in_ns(r->k, r->ns_pid, vpid));
+  while (n > 0u) cg_printf(b, "\t%u", pid_in_ns(r->k, way[--n], vpid));
 }
 
 /* The number in /proc/<number>/..., 0 for any other path. */
@@ -5640,7 +5756,8 @@ static int proc_text_of(struct keeper_ctx *k, struct keeper_vfd_slot *vs, uint32
   uint32_t rpid = ps ? ps->pid_real : (vpid == vs->owner_vpid || is_thread_of(vs->owner_rpid, vpid)) ? vs->owner_rpid : 0u;
   if (!ps && rpid != 0u) ps = proc_slot_of(k, vs->owner_vpid);
   struct proc_text_who w = { rpid, vpid, 0u, vpid, vpid, 0u, '\0', NULL, NULL,
-                             (int64_t)(since_boot * (double)sysconf(_SC_CLK_TCK)), k->root_real, shown_id, virt_of_real, NULL };
+                             (int64_t)(since_boot * (double)sysconf(_SC_CLK_TCK)), k->root_real, shown_id, virt_of_real,
+                             number_shown, numbers_shown, NULL };
   uint32_t uids[4] = { 0u, 0u, 0u, 0u }, gids[4] = { 0u, 0u, 0u, 0u };
   w.uids = uids;
   w.gids = gids;
@@ -5651,7 +5768,7 @@ static int proc_text_of(struct keeper_ctx *k, struct keeper_vfd_slot *vs, uint32
     uids[0] = ps->uid; uids[1] = ps->euid; uids[2] = ps->suid; uids[3] = ps->fsuid;
     gids[0] = ps->gid; gids[1] = ps->egid; gids[2] = ps->sgid; gids[3] = ps->fsgid;
   }
-  struct proc_reader reader = { k, ns_set_of(k, vs->owner_vpid)->id[AYANA_NS_USER] };
+  struct proc_reader reader = { k, ns_set_of(k, vs->owner_vpid)->id[AYANA_NS_USER], vs->ns_pid, ps ? ps->ns.id[AYANA_NS_PID] : 1u };
   w.ud = &reader;
   const struct vptrace_entry *vp = vptrace_find_by_tracee(k, vpid);
   if (vp) w.tracer = vp->tracer_vpid;
@@ -5708,7 +5825,7 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
     double one = 65536.0;
     if (sysinfo(&si) != 0) memset(&si, 0, sizeof(si));
     n = snprintf(vs->content, sizeof(vs->content), "%.2f %.2f %.2f 1/%u %u\n", (double)si.loads[0] / one,
-                 (double)si.loads[1] / one, (double)si.loads[2] / one, alive, vs->owner_vpid);
+                 (double)si.loads[1] / one, (double)si.loads[2] / one, alive, pid_in_ns(k, vs->ns_pid, vs->owner_vpid));
   } else if (strcmp(vs->path, "/proc/stat") == 0) {
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpu < 1) ncpu = 1;
@@ -5855,7 +5972,7 @@ static void cg_op_kill(void *ud, uint32_t rpid) {
   if (rpid <= 1u || rpid == (uint32_t)getpid() || rpid == (uint32_t)getppid()) return;
   for (uint32_t i = 0; i < k->procs_cap; i++) {
     if (!k->procs[i].in_use || k->procs[i].pid_real != rpid) continue;
-    if (k->procs[i].pidfd >= 0) (void)syscall(__NR_pidfd_send_signal, k->procs[i].pidfd, SIGKILL, NULL, 0);
+    if (k->procs[i].pidfd >= 0) kill_slot(&k->procs[i]);
     else (void)kill((pid_t)rpid, SIGKILL);
     return;
   }
@@ -5916,7 +6033,7 @@ static void handle_cgroup_msg(struct keeper_ctx *k, int cfd, const struct ayana_
   if (req->op == AYANA_KOP_CG_OPEN) {
     struct cgs_file h;
     rep->status = cgs_open(k->cg, path, (uint32_t)req->arg0, req->pid_real, (uint32_t)req->arg1,
-                           (req->arg1 >> 32) != 0ULL, &h);
+                           (req->arg1 >> 32) != 0ULL, ns_set_of(k, req->pid_virt)->id[AYANA_NS_PID], &h);
     if (rep->status == 0) {
       snprintf(text, sizeof(text), "/sys/fs/cgroup:%s", h.f->name);
       int slot = new_vfd_slot(k, req, text, &peer);
@@ -6334,6 +6451,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
                            ns_set_of(k, named ? named : k->vfds[slot].owner_vpid)->id[ns_kind]);
         k->vfds[slot].ctl_reply_ready = 1u; /* it has no text */
       } else {
+        k->vfds[slot].ns_pid = (uint32_t)req.arg1;
         generate_vfd_content(k, &k->vfds[slot]);
       }
       publish_vfds_table(k);
@@ -6942,7 +7060,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.ep_fd = epoll_create1(EPOLL_CLOEXEC);
   if (k.ep_fd < 0) { rc = -errno; goto out; }
 
-  struct cgs_ops cg_ops = { &k, cg_op_hold, cg_op_unhold, cg_op_kill, cg_op_publish };
+  struct cgs_ops cg_ops = { &k, cg_op_hold, cg_op_unhold, cg_op_kill, cg_op_publish, cg_op_number };
   k.cg = cgs_new(k.root_real, &cg_ops);
   k.ns = (struct ayana_sh_ns *)calloc(1u, sizeof(*k.ns));
   if (!k.ns) { rc = -ENOMEM; goto out; }

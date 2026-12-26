@@ -233,16 +233,15 @@ static int find_proc_scan(const struct ayana_shstate_view *v,
 
 static int pick_next_proc(struct row_query *q, const void *row, const void *best) {
   const struct ayana_sh_proc *p = (const struct ayana_sh_proc *)row, *b = (const struct ayana_sh_proc *)best;
-  if ((p->flags & AYANA_SHPROC_F_ALIVE) == 0u || p->ns_pid != q->ns || p->pid_virt <= q->key) return PICK_NO;
+  if ((p->flags & AYANA_SHPROC_F_ALIVE) == 0u || p->pid_virt <= q->key) return PICK_NO;
   if (q->key2 != 0ULL && p->pgid_virt != q->key2) return PICK_NO;
   return (!b || p->pid_virt < b->pid_virt) ? PICK_BETTER : PICK_NO;
 }
 
-int ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t ns_pid,
-                            uint32_t pgid_virt, uint32_t after_vpid,
+int ayana_shstate_next_proc(const struct ayana_shstate_view *v, uint32_t pgid_virt, uint32_t after_vpid,
                             struct ayana_sh_proc *out_proc) {
   struct ayana_sh_proc row;
-  struct row_query q = { AYANA_TBL_PROCS, (uint32_t)sizeof(row), pick_next_proc, after_vpid, pgid_virt, ns_pid };
+  struct row_query q = { AYANA_TBL_PROCS, (uint32_t)sizeof(row), pick_next_proc, after_vpid, pgid_virt, 0u };
   return find_row(v, &q, &row, out_proc);
 }
 

@@ -82,7 +82,7 @@ static uint32_t rows_end(const struct ayana_mount_table *mt) {
 }
 
 void ayana_mount_load_row(struct ayana_mount_table *mt, const char *vprefix, const char *path,
-                          uint32_t kind, uint32_t flags) {
+                          uint32_t kind, uint32_t flags, uint32_t ns_pid) {
   uint32_t i = mt->rows_end;
   if (i >= AYANA_MAX_MOUNTS) return;
   struct ayana_mount_row *r = &mt->rows[i];
@@ -96,6 +96,7 @@ void ayana_mount_load_row(struct ayana_mount_table *mt, const char *vprefix, con
   copy_trim_slash(r->vprefix, sizeof(r->vprefix), vprefix);
   r->kind = kind;
   r->flags = flags;
+  r->ns_pid = ns_pid;
   r->dir_fd = ayana_strcmp(r->real_path, mt->root_real) == 0 ? mt->root_fd : -1;
   __atomic_store_n(&r->active, 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&mt->rows_end, i + 1u, __ATOMIC_RELEASE);
@@ -103,11 +104,11 @@ void ayana_mount_load_row(struct ayana_mount_table *mt, const char *vprefix, con
 
 /* The default mounts of a container (execution-model 3.1, 4.6). */
 static void load_defaults(struct ayana_mount_table *mt) {
-  ayana_mount_load_row(mt, "/", "@", AYANA_MNT_DIR, 0u);
-#define ADD_ANDROID(path, flags) ayana_mount_load_row(mt, path, path, AYANA_MNT_PASSTHROUGH, flags);
+  ayana_mount_load_row(mt, "/", "@", AYANA_MNT_DIR, 0u, 0u);
+#define ADD_ANDROID(path, flags) ayana_mount_load_row(mt, path, path, AYANA_MNT_PASSTHROUGH, flags, 0u);
   AYANA_ANDROID_MOUNTS(ADD_ANDROID)
 #undef ADD_ANDROID
-#define ADD_OWN(path, dir, flags) ayana_mount_load_row(mt, path, "@" dir, AYANA_MNT_DIR, flags);
+#define ADD_OWN(path, dir, flags) ayana_mount_load_row(mt, path, "@" dir, AYANA_MNT_DIR, flags, 0u);
   AYANA_OWN_MOUNTS(ADD_OWN)
 #undef ADD_OWN
 }
@@ -208,6 +209,7 @@ long ayana_mount_add(struct ayana_mount_table *mt,
   r->kind = kind;
   r->flags = flags;
   r->dir_fd = dir_fd;
+  r->ns_pid = 0u;
   copy_trim_slash(r->vprefix, sizeof(r->vprefix), vprefix);
   copy_trim_slash(r->real_path, sizeof(r->real_path), real_path);
   __atomic_store_n(&r->active, 1u, __ATOMIC_RELEASE);
@@ -359,13 +361,13 @@ uint32_t ayana_mount_pid_name(const char *name, uint32_t len) {
 
 /* Puts the number the other side knows into <pid> and <pid>/task/<pid>; `path` is what follows /proc/. */
 static __attribute__((noinline))
-long map_pid_tail(const struct ayana_mount_table *mt, char *path, uint32_t cap, int to_real) {
+long map_pid_tail(const struct ayana_mount_table *mt, uint32_t ns, char *path, uint32_t cap, int to_real) {
   uint32_t len = (uint32_t)ayana_strlen(path), at = 0u, e = 0u, pid = 0u, other = 0u;
   for (int round = 0; round < 2; round++, at = e = e + 6u) {
     while (path[e] && path[e] != '/') e++;
     uint32_t v = ayana_mount_pid_name(path + at, e - at);
     if (round == 0) {
-      if (v == 0u || (other = mt->pid_map(mt, v, to_real)) == 0u || other == v) break;
+      if (v == 0u || (other = mt->pid_map(mt, ns, v, to_real)) == 0u || other == v) break;
       pid = v;
     } else if (v != pid) {
       break;
@@ -383,8 +385,8 @@ long map_pid_tail(const struct ayana_mount_table *mt, char *path, uint32_t cap, 
   return (long)len;
 }
 
-static long map_proc_pid(const struct ayana_mount_table *mt, char *path, uint32_t cap, int to_real) {
-  long n = map_pid_tail(mt, path + 6, cap - 6u, to_real);
+static long map_proc_pid(const struct ayana_mount_table *mt, uint32_t ns, char *path, uint32_t cap, int to_real) {
+  long n = map_pid_tail(mt, ns, path + 6, cap - 6u, to_real);
   return n < 0 ? n : n + 6;
 }
 
@@ -409,14 +411,16 @@ static int resolve_row(const struct ayana_mount_table *mt, const char *norm_vpat
 
 int ayana_mount_resolve_abs(const struct ayana_mount_table *mt, const char *norm_vpath, char *out_real,
                             uint32_t out_cap, struct ayana_mount_match *out_match) {
+  struct ayana_mount_match own = { 0u, 0u, -1, 0u, 0u };
   uint32_t g;
   int r;
+  if (!out_match) out_match = &own;
   do {
     g = mt ? read_begin(mt) : 0u;
     r = resolve_row(mt, norm_vpath, out_real, out_cap, out_match);
   } while (mt && read_again(mt, g));
   if (r > 0 && mt->pid_map && ayana_strncmp(out_real, "/proc/", 6u) == 0) {
-    long n = map_proc_pid(mt, out_real, out_cap, 1);
+    long n = map_proc_pid(mt, out_match->ns_pid, out_real, out_cap, 1);
     if (n < 0) return (int)n;
   }
   return r;
@@ -457,6 +461,7 @@ static int resolve_row(const struct ayana_mount_table *mt, const char *norm_vpat
     out_match->kind = r->kind;
     out_match->flags = r->flags;
     out_match->dir_fd = r->dir_fd;
+    out_match->ns_pid = r->ns_pid;
     out_match->is_root = (best_len == 1u && r->vprefix[0] == '/') ? 1u : 0u;
   }
 
@@ -497,9 +502,10 @@ static int on_the_way(const char *p, const char *head, size_t hl, const char *ta
   return n == hl + tl || (n < hl ? head[n] : tail[n - hl]) == '/';
 }
 
-/* As the row with the longest path has it under which one meets the file; -1 when no row does. */
+/* As the row with the longest path has it under which one meets the file, one below the root of the
+ * caller if there is any; -1 when no row does. */
 static long unmap_row(const struct ayana_mount_table *mt, const char *real_path, uint32_t real_len,
-                      char *out_virt, uint32_t out_cap) {
+                      char *out_virt, uint32_t out_cap, uint32_t *ns_pid) {
   /* The kernel may have another path for the root than the rows. */
   size_t rl = ayana_strlen(mt->root_real), kl = ayana_strlen(mt->root_kreal), skip = 0u;
   if (kl > 1u && ayana_strcmp(mt->root_real, mt->root_kreal) != 0 && real_len >= kl &&
@@ -510,10 +516,12 @@ static long unmap_row(const struct ayana_mount_table *mt, const char *real_path,
   const struct ayana_mount_row *best = NULL;
   const char *best_tail = NULL;
   size_t best_len = 0u;
+  const int chrooted = mt->chroot_prefix[0] == '/' && mt->chroot_prefix[1] != '\0';
+  int best_near = 0;
   for (uint32_t i = 0; i < end; i++) {
     const struct ayana_mount_row *r = &mt->rows[i];
     size_t n = ayana_strlen(r->real_path);
-    if (!r->active || n <= best_len) continue;
+    if (!r->active || (n <= best_len && (!chrooted || best_near))) continue;
     const char *want = r->real_path;
     size_t len = n, at = 0u;
     if (skip != 0u && n >= rl && ayana_memcmp(want, mt->root_real, rl) == 0 && (n == rl || want[rl] == '/')) {
@@ -533,12 +541,15 @@ static long unmap_row(const struct ayana_mount_table *mt, const char *real_path,
       size_t ol = ayana_strlen(o->vprefix);
       covered = o->active && (ol > vl || (ol == vl && j > i)) && on_the_way(o->vprefix, r->vprefix, vl, tail, tl);
     }
-    if (covered) continue;
+    int near = !chrooted || on_the_way(mt->chroot_prefix, r->vprefix, vl, tail, tl);
+    if (covered || near < best_near || (near == best_near && n <= best_len)) continue;
     best = r;
+    best_near = near;
     best_tail = tail;
     best_len = n;
   }
   if (!best) return -1;
+  *ns_pid = best->ns_pid;
   size_t vl = ayana_strlen(best->vprefix), tl = real_len - (size_t)(best_tail - real_path);
   if (vl == 1u && tl != 0u) vl = 0u;
   if (vl + tl + 1u > out_cap) return -E_NAMETOOLONG;
@@ -549,12 +560,12 @@ static long unmap_row(const struct ayana_mount_table *mt, const char *real_path,
 }
 
 static long unmap_visible(const struct ayana_mount_table *mt, const char *real_path, uint32_t real_len,
-                          char *out_virt, uint32_t out_cap) {
+                          char *out_virt, uint32_t out_cap, uint32_t *ns_pid) {
   long res;
   uint32_t g;
   do {
     g = read_begin(mt);
-    res = unmap_row(mt, real_path, real_len, out_virt, out_cap);
+    res = unmap_row(mt, real_path, real_len, out_virt, out_cap, ns_pid);
   } while (read_again(mt, g));
   return res;
 }
@@ -572,11 +583,12 @@ static size_t below_root(const struct ayana_mount_table *mt, const char *real_pa
 /* -1 when no path leads there. */
 static long unmap_to_path(const struct ayana_mount_table *mt, const char *real_path, uint32_t real_len,
                           char *out_virt, uint32_t out_cap) {
-  long res = unmap_visible(mt, real_path, real_len, out_virt, out_cap);
+  uint32_t ns = 0u;
+  long res = unmap_visible(mt, real_path, real_len, out_virt, out_cap, &ns);
   if (res > 0 && mt->pid_map && real_len > 6u && ayana_memcmp(real_path, "/proc/", 6u) == 0) {
     long at = res - (long)(real_len - 6u);
     if (at > 0 && ayana_memcmp(out_virt + at, real_path + 6, real_len - 6u) == 0) {
-      long n = map_pid_tail(mt, out_virt + at, out_cap - (uint32_t)at, 0);
+      long n = map_pid_tail(mt, ns, out_virt + at, out_cap - (uint32_t)at, 0);
       return n < 0 ? n : at + n;
     }
   }
@@ -614,15 +626,22 @@ long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
     ayana_memcpy(out_virt, real_path, real_len);
     out_virt[real_len] = '\0';
     res = (long)real_len;
-    if (active && n == 0u && mt->pid_map && ayana_strncmp(out_virt, "/proc/", 6u) == 0) res = map_proc_pid(mt, out_virt, out_cap, 0);
+    if (active && n == 0u && mt->pid_map && ayana_strncmp(out_virt, "/proc/", 6u) == 0) res = map_proc_pid(mt, 0u, out_virt, out_cap, 0);
   }
   return active ? from_chroot(mt, out_virt, res) : res;
+}
+
+uint32_t ayana_mount_proc_ns(const struct ayana_mount_table *mt) {
+  char virt[AYANA_MOUNT_VPREFIX_MAX + 8u];
+  uint32_t ns = 0u;
+  if (mt->has_runtime_mounts) (void)unmap_visible(mt, "/proc", 5u, virt, sizeof(virt), &ns);
+  return ns;
 }
 
 void ayana_mount_kernel_name(const struct ayana_mount_table *mt, struct ayana_mount_scratch *sc) {
   if (!mt->has_runtime_mounts || ayana_strncmp(sc->real, "/proc/", 6u) != 0) return;
   ayana_memcpy(sc->virt, sc->real, ayana_strlen(sc->real) + 1u);
-  if (mt->pid_map) (void)map_proc_pid(mt, sc->virt, sizeof(sc->virt), 0);
+  if (mt->pid_map) (void)map_proc_pid(mt, 0u, sc->virt, sizeof(sc->virt), 0);
 }
 
 void ayana_mount_entered(struct ayana_mount_table *mt, const char *virt) {
@@ -654,7 +673,7 @@ static long directory_path(const struct ayana_mount_table *mt, int is_cwd, uint3
   if (n < 0) return n;
   ayana_memcpy(sc->cwd, NOWHERE, NOWHERE_LEN);
   if (mt->pid_map && ayana_strncmp(sc->cwd + NOWHERE_LEN, "/proc/", 6u) == 0) {
-    n = map_proc_pid(mt, sc->cwd + NOWHERE_LEN, sizeof(sc->cwd) - NOWHERE_LEN, 0);
+    n = map_proc_pid(mt, 0u, sc->cwd + NOWHERE_LEN, sizeof(sc->cwd) - NOWHERE_LEN, 0);
   }
   return n < 0 ? n : (long)NOWHERE_LEN + n;
 }

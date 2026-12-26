@@ -326,7 +326,7 @@ int main(void) {
   }
 
   /* 5. Generated /proc virtual descriptors (4.9): VFD_OPEN, cookie lookup, read, lseek, dup, EPOLLHUP. */
-  long vfd = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, "/proc/uptime", O_RDONLY, host_gate, &vnrs);
+  long vfd = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, 0u, "/proc/uptime", O_RDONLY, host_gate, &vnrs);
   check("vfd: open /proc/uptime returns placeholder fd", vfd >= 0);
 
   struct ayana_sh_vfd vcell;
@@ -445,7 +445,7 @@ int main(void) {
   int obs_ok = 1;
   for (size_t oi = 0; oi < sizeof(obs_paths) / sizeof(obs_paths[0]); oi++) {
     if (!ayana_vfd_is_generated_path(obs_paths[oi])) { obs_ok = 0; break; }
-    long fd_o = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, obs_paths[oi], O_RDONLY, host_gate, &vnrs);
+    long fd_o = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, 0u, obs_paths[oi], O_RDONLY, host_gate, &vnrs);
     if (fd_o < 0) { fprintf(stderr, "  %s: open %ld\n", obs_paths[oi], fd_o); obs_ok = 0; break; }
     struct ayana_sh_vfd sv;
     int lu = ayana_vfd_lookup(&view, (int)fd_o, &sv, host_gate, __NR_getsockopt, __NR_fstat);

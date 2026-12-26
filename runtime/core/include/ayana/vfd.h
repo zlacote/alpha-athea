@@ -29,8 +29,10 @@ int ayana_vfd_lookup(const struct ayana_shstate_view *sh, int fd,
                      struct ayana_sh_vfd *out, ayana_gate_fn gate,
                      long nr_getsockopt, long nr_fstat);
 
+/* `ns_pid`: the process namespace whose numbers are in the text; 0 is the container's own. The numbers in
+ * the path are always those of the container. */
 long ayana_vfd_open(struct ayana_keeper_conn *kc, uint32_t pid_real, uint32_t pid_virt,
-                    const char *norm_vpath, uint64_t open_flags,
+                    uint32_t ns_pid, const char *norm_vpath, uint64_t open_flags,
                     ayana_gate_fn gate, const struct ayana_vfd_syscalls *nrs);
 
 long ayana_vfd_read(struct ayana_keeper_conn *kc, uint64_t cookie,

@@ -29,6 +29,8 @@ struct cgs_ops {
   void (*kill)(void *ud, uint32_t rpid);
   /* Store count cells of CG_CELL_SIZE bytes, written by cg_store. */
   int  (*publish)(void *ud, const struct cg_tree *t, uint32_t count);
+  /* A process of the container as it is called in the process namespace `ns`, or the other way round; 0: nobody. */
+  uint32_t (*number)(void *ud, uint32_t ns, uint32_t pid, int to_container);
 };
 
 /* An open control file, kept in the virtual descriptor of the keeper. */
@@ -40,6 +42,7 @@ struct cgs_file {
   uint32_t ns_id;
   uint32_t euid;           /* credentials of the opener decide, as on Linux */
   uint32_t privileged;
+  uint32_t ns_pid;         /* its text has the numbers of this process namespace */
   const struct cg_fdef *f;
 };
 
@@ -61,7 +64,7 @@ int  cgs_clone_check(struct cgs *c, uint32_t rpid, int is_thread);
 
 /* Files and directories. Paths are relative to the root of the hierarchy. */
 int  cgs_open(struct cgs *c, const char *path, uint32_t oflags, uint32_t rpid,
-              uint32_t euid, int privileged, struct cgs_file *out);
+              uint32_t euid, int privileged, uint32_t ns_pid, struct cgs_file *out);
 int  cgs_read(struct cgs *c, const struct cgs_file *h, struct cg_buf *b);
 int  cgs_write(struct cgs *c, const struct cgs_file *h, uint32_t rpid, const char *text, size_t len);
 int  cgs_mkdir(struct cgs *c, const char *path, uint32_t mode, uint32_t uid, uint32_t gid);

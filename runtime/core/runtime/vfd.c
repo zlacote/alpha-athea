@@ -28,7 +28,7 @@ static int is_users_file(const char *q) {
 }
 
 static int is_ns_file(const char *p) {
-  static const char names[AYANA_NS_KINDS][5] = AYANA_NS_NAMES;
+  static const char names[AYANA_NS_KINDS][AYANA_NS_NAME_MAX] = AYANA_NS_NAMES;
   if (ayana_strncmp(p, "/ns/", 4u) != 0) return 0;
   for (uint32_t i = 0u; i < AYANA_NS_KINDS; i++) if (ayana_strcmp(p + 4, names[i]) == 0) return 1;
   return 0;
@@ -108,7 +108,7 @@ int ayana_vfd_lookup(const struct ayana_shstate_view *sh, int fd,
 }
 
 long ayana_vfd_open(struct ayana_keeper_conn *kc, uint32_t pid_real, uint32_t pid_virt,
-                    const char *norm_vpath, uint64_t open_flags,
+                    uint32_t ns_pid, const char *norm_vpath, uint64_t open_flags,
                     ayana_gate_fn gate, const struct ayana_vfd_syscalls *nrs) {
   if (!kc || kc->fd < 0 || !norm_vpath || !gate || !nrs) return -E_INVAL;
   size_t plen = ayana_strnlen(norm_vpath, 255u);
@@ -122,6 +122,7 @@ long ayana_vfd_open(struct ayana_keeper_conn *kc, uint32_t pid_real, uint32_t pi
   req.pid_real = pid_real;
   req.pid_virt = pid_virt;
   req.arg0 = open_flags;
+  req.arg1 = ns_pid;
 
   int32_t fd = -1;
   struct ayana_keeper_msg_syscalls mnrs = { nrs->nr_sendmsg, nrs->nr_recvmsg };

@@ -8,11 +8,11 @@
 #define MNT_MAX_ROWS 4096u /* of all namespaces together */
 
 static const struct ayana_sh_mount g_defaults[] = {
-  { 0u, AYANA_MNT_DIR, AYANA_MNT_FS(AYANA_FS_ROOT), 1u, "/", "@" },
-#define ANDROID(path, flags) { 0u, AYANA_MNT_PASSTHROUGH, flags, 0u, path, path },
+  { 0u, AYANA_MNT_DIR, AYANA_MNT_FS(AYANA_FS_ROOT), 1u, 0u, 0u, "/", "@" },
+#define ANDROID(path, flags) { 0u, AYANA_MNT_PASSTHROUGH, flags, 0u, 0u, 0u, path, path },
   AYANA_ANDROID_MOUNTS(ANDROID)
 #undef ANDROID
-#define OWN(path, dir, flags) { 0u, AYANA_MNT_DIR, flags, 0u, path, "@" dir },
+#define OWN(path, dir, flags) { 0u, AYANA_MNT_DIR, flags, 0u, 0u, 0u, path, "@" dir },
   AYANA_OWN_MOUNTS(OWN)
 #undef OWN
 };
@@ -97,7 +97,7 @@ static void settle(struct mnt_set *s, uint32_t ns) {
     for (uint32_t j = i + 1u; j < s->n; j++) {
       if (s->rows[j].ns_mnt == ns && below(r->vprefix, s->rows[j].vprefix)) { r->flags |= AYANA_MNT_F_HIDDEN; break; }
     }
-    if (all < DEFAULTS_N && r->kind == g_defaults[all].kind && r->flags == g_defaults[all].flags &&
+    if (all < DEFAULTS_N && r->kind == g_defaults[all].kind && r->flags == g_defaults[all].flags && r->ns_pid <= 1u &&
         strcmp(r->vprefix, g_defaults[all].vprefix) == 0 && strcmp(r->real_path, g_defaults[all].real_path) == 0) {
       same++;
     }
@@ -133,13 +133,14 @@ static int begin(struct mnt_set *s, uint32_t ns) {
   return mnt_count(s, ns) != 0u ? 0 : put_defaults(s, ns);
 }
 
-int mnt_add(struct mnt_set *s, uint32_t ns, uint32_t kind, uint32_t flags, const char *vp,
+int mnt_add(struct mnt_set *s, uint32_t ns, uint32_t kind, uint32_t flags, uint32_t ns_pid, const char *vp,
             const char *real, const char *src) {
   struct ayana_sh_mount r;
   memset(&r, 0, sizeof(r));
   r.ns_mnt = ns;
   r.kind = kind;
   r.flags = flags;
+  r.ns_pid = ns_pid;
   if (vp[0] != '/') return -EINVAL;
   if (set_path(r.vprefix, sizeof(r.vprefix), vp, "") < 0 || set_path(r.real_path, sizeof(r.real_path), real, "") < 0) {
     return -ENAMETOOLONG;
