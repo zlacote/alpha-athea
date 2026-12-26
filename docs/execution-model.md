@@ -304,13 +304,34 @@ is written there.
 propagation flags are honoured between namespaces. Rows can change at run
 time and are shared through the shared state file.
 
+Built: `mount` of a tmpfs, `bind` (with `rbind`, read-only and other flags),
+`remount`, `move`, `umount2` with its flags, `pivot_root`, namespaces made by
+`unshare` and `clone` and entered with `setns`, `/proc/<pid>/ns/*`, `mounts`
+and `mountinfo`. A mount namespace has rows of its own only once something has
+been changed in it. The files of a tmpfs lie in `/.ayana/tmpfs/<id>` and go
+when nobody has it mounted any more and no process or snapshot needs it. Not
+yet: propagation between namespaces and the new mount API.
+
 ### 3.2 User namespace (identity)
 - Map `app uid <-> 0` (same meaning as Linux `uid_map` "0 <app uid> 1").
-  Nested user namespaces get their own maps.
+  Nested user namespaces get their own maps. Built: every number the runtime
+  keeps (credentials, owners of files, the process table) is one of the
+  container's first namespace; a namespace translates where programs ask and
+  answer, and a number it does not know is shown as 65534. A capability counts
+  for what belongs to the namespace it is held in and to those made in it.
+  `uid_map`, `gid_map` and `setgroups` follow Linux's rules; a map has at most
+  16 ranges (Linux: 340).
 - Per-process credentials (real, effective, saved, fs; groups;
   capabilities: permitted, effective, inheritable, bounding, ambient),
   inherited across fork and exec, changed by the setuid family, setgroups,
   capset and prctl.
+- Rights are judged by the runtime, since to the kernel every file is the
+  app's: of the file, of each directory on the way to it, of the directory a
+  name is made in or removed from (sticky ones too), and of hard links. A
+  program with `CAP_DAC_OVERRIDE` skips all of it, so root pays nothing. Links,
+  pipes and sockets have no place for an owner and count as root's.
+- The sender of a message and the other end of a unix socket (`SO_PEERCRED`,
+  `SO_PEERGROUPS`, `SCM_CREDENTIALS`) are shown with their virtual numbers.
 - The "dumpable" flag is virtual. ssh-agent, gpg-agent, sudo, dbus and
   browsers declare themselves non-dumpable at start; passed to the real
   kernel, that would stop the keeper from tracing, freezing and reading
@@ -1946,6 +1967,8 @@ debugger.
   of active external mounts), mounts re-established, then container
   processes, parents before children, with virtual descriptors re-opened
   through their owners by virtual path.
+- **Namespaces and mounts** are saved with the snapshot: the keeper gives a
+  process that comes back the ones it was in, under new numbers.
 - **Connections to the outside are not restored**: sockets to the network,
   and also a process's connection to the display, audio or the GPU device.
   GPU memory and driver state live in the phone's kernel and cannot be
@@ -2329,8 +2352,9 @@ has (dispatch entries, the keeper, the shared state).
 they are built in the order given here.
 - **Step 10:** snapshots and restore (9). Built, big programs with threads and
   sockets included; what is left is listed in section 9.
-- **Step 12a:** isolation: the namespace operations listed below, mounts of
-  their own, the network helper for nested networks. cgroup v2 is built (3.4).
+- **Step 12a:** isolation. Built: mount, user, host-name and IPC namespaces,
+  mounts of their own, cgroup v2 (3.4). To come: process namespaces and the
+  network helper for nested networks, see below.
 - **Step 12b:** disk images, overlay and FUSE owners; then systemd as init.
 - **Step 11:** virtual ptrace (4.7). Built, except for following new threads.
 - **Step 9:** 32-bit (arm) build.
@@ -2366,16 +2390,13 @@ The order: 3, 4, 7; milestones 5 and 6 when their design is agreed.
 
 ### Open namespace limitations (tracked to roadmap)
 
-By explicit user decision, the following namespace operations remain open
-limitations until their corresponding roadmap steps are implemented (no runtime
-code changes are made before those steps):
-
-1. `unshare(2)` with `CLONE_NEWNS`, `CLONE_NEWNET`, or `CLONE_NEWIPC` returns
-   `0` without creating isolated mount, network, or IPC namespaces (only
-   `CLONE_NEWUSER`, `CLONE_NEWUTS`, `CLONE_NEWTIME`, and `CLONE_NEWPID` update
-   virtual namespace IDs). Closed by **Step 12a**.
-2. `CLONE_NEW*` namespace flags passed to `clone(2)` are forwarded to the host
-   kernel without creating virtual Ayana namespaces. Closed by
+1. `CLONE_NEWNET` makes a namespace with a number of its own, whose programs
+   still use the phone's network. By explicit user decision this is not
+   refused in the meantime. Closed by the rest of **Step 12a**.
+2. `unshare(CLONE_NEWPID)` succeeds without effect (same decision);
+   `CLONE_NEWPID` in `clone` returns `EINVAL`. Closed by the rest of
    **Step 12a**.
-3. `setns(2)` (aarch64 syscall `268`) is not handled by the engine and falls
-   through to the host kernel. Closed by **Step 12a**.
+3. `CLONE_NEWIPC` gives a number of its own; System V objects and message
+   queues are not kept apart by it.
+4. A vfork child that enters another mount namespace sees its parent's mounts
+   until it starts a program.
