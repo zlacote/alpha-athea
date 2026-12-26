@@ -457,7 +457,7 @@ private fun DraftPanel(
                         }
                     }
                     SendCircleButton(
-                        enabled = bareKeys || draft.isNotBlank(),
+                        enabled = true,
                         onClick = onSend,
                         onBounds = onSendBounds,
                     )
@@ -653,9 +653,10 @@ private const val MIN_FIT_SP = 11f
 private const val FIT_STEP_SP = 0.5f
 
 /**
- * The send button: a circle with an arrow, without fill until there is something to send, then
- * the accent eases in (background and arrow cross-fade slowly, so it is gentle, not a pop). The
- * drawn circle sits inside its touch target. The composer and the Keys page share it.
+ * The send button: a circle with an arrow, without fill while it has nothing to do, then the
+ * accent eases in (background and arrow cross-fade slowly, so it is gentle, not a pop). In the
+ * composer it always has: with nothing typed it sends Enter alone. The drawn circle sits inside
+ * its touch target. The composer and the Keys page share it.
  */
 @Composable
 internal fun SendCircleButton(

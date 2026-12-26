@@ -296,6 +296,7 @@ class Workspace(
         }
         if (was.screen != null) {
             pipe.router?.route(was.screen.toByteArray())
+            pipe.router?.screen?.copied = null // that was then
             programStartedLocked(id, pipe)
         }
         dirtySessions.add(id)
@@ -509,16 +510,24 @@ class Workspace(
         val wasFullScreen = router?.screen?.altActive == true
         // A full-screen program's output is shown as its screen, so it is not journaled as transcript text.
         val chat = if (router == null || bytes.isEmpty()) bytes else router.route(bytes)
+        router?.screen?.let { screen ->
+            screen.copied?.let { eventQueue.trySend(WorkspaceEvent.Copied(it)) }
+            screen.copied = null
+        }
         val isFullScreen = router?.screen?.altActive == true
         if (wasFullScreen != isFullScreen) {
             AyanaLog.log("screen", "full screen ${if (isFullScreen) "on" else "off"}")
-            if (isFullScreen) programStartedLocked(id, pipe)
+            if (isFullScreen) programStartedLocked(id, pipe) else programEndedLocked(pipe)
         }
         if (chat.isNotEmpty()) {
             pipe.journal.append(JournalEvent.OutputArrived(chat))
             var ended = false
             var latestDir: String? = null
             for (event in pipe.parser.feed(chat)) {
+                if (event is StreamEvent.CommandEnd && pipe.promptsDue > 0) {
+                    pipe.promptsDue--
+                    continue
+                }
                 event.applyTo(pipe.builder)
                 if (event is StreamEvent.CommandEnd) {
                     ended = true
@@ -546,6 +555,7 @@ class Workspace(
             pipe.builder.applyCommandEnd(null)
             pipe.commandOpen = null
             pipe.commandShown = false
+            pipe.promptsDue = 0
             restartShellLocked(id, exitCode)
         }
         if (bytes.isNotEmpty() || shellExited) schedule?.used()
@@ -573,6 +583,12 @@ class Workspace(
                 refreshSession(id)
             }
         }
+    }
+
+    private fun programEndedLocked(pipe: SessionPipe) {
+        pipe.workingLook?.cancel()
+        pipe.workingLook = null
+        pipe.programWorking = false
     }
 
     /** How to search in the program that has the session: by what runs there, else by the last command. */
@@ -773,13 +789,7 @@ class Workspace(
         synchronized(lock) {
             if (pipes[id]?.router?.screen?.altActive == true) return sendToFullScreen(id)
             val draft = metas[id]?.draft.orEmpty().trimCommand()
-            if (draft.isBlank()) {
-                // What runs may wait for a bare Enter; the shell itself has no use for one.
-                if (pipes[id]?.commandShown != true) return false
-                schedule?.used()
-                backends[id]?.write(byteArrayOf('\r'.code.toByte()))
-                return true
-            }
+            if (draft.isBlank()) return sendBareEnter(id)
             // The draft is cleared before the command goes in, so the screen gets both in one
             // update: the words leave the composer in the very frame the message appears.
             metas[id]?.let { metas[id] = it.copy(draft = "") }
@@ -791,6 +801,17 @@ class Workspace(
         // Kept on disk away from the caller's thread: a file write in the moment of sending
         // showed as a stall in the message's flight.
         scope.launch(dispatcher) { persistTransientState() }
+        return true
+    }
+
+    /** Enter alone goes to whoever reads the terminal now, a program or the shell, and leaves no message. */
+    private fun sendBareEnter(id: Long): Boolean {
+        ensureEngineLocked(id)
+        val backend = backends[id] ?: return false
+        val pipe = pipes[id] ?: return false
+        if (pipe.commandOpen == null) pipe.promptsDue++ else schedule?.used()
+        backend.write(byteArrayOf('\r'.code.toByte()))
+        if (metas[id]?.draft?.isNotEmpty() == true) mutateMeta(id) { it.copy(draft = "") }
         return true
     }
 

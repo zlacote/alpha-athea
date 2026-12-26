@@ -185,6 +185,11 @@ internal fun MainScreenBody(viewModel: MainViewModel, state: UiState, composerBa
         var lastExitToast = 0L
         viewModel.events.collect { event ->
             val message = when (event) {
+                is WorkspaceEvent.Copied -> {
+                    runCatching { context.copyToClipboard(event.text) }
+                    return@collect
+                }
+
                 WorkspaceEvent.ShellStartFailed ->
                     context.getString(R.string.shell_start_failed)
 

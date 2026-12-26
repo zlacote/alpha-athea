@@ -88,6 +88,9 @@ sealed interface WorkspaceEvent {
 
     /** A session's shell ended; [restarted] when a fresh one took its place. */
     data class ShellExited(val exitCode: Int, val restarted: Boolean = false) : WorkspaceEvent
+
+    /** A full-screen program copied [text], as editors do. */
+    data class Copied(val text: String) : WorkspaceEvent
 }
 
 /** Makes the shell of one chat. */

@@ -834,11 +834,15 @@ class WorkspaceTest {
     }
 
     @Test
-    fun `a bare Enter goes to what runs, and only to that`() = runTest {
+    fun `a bare Enter goes to the shell and to what runs, and shows no message`() = runTest {
         val ws = workspace()
-        assertFalse(ws.sendDraft())
+        assertTrue(ws.sendDraft())
+        assertEquals(listOf("\r"), started.single().written)
+        assertTrue(ws.state.value.sessions.single().blocks.isEmpty())
         ws.updateDraft("read x")
         ws.sendDraft()
+        // The shell's answer to the Enter is not the end of the command after it.
+        started.single().printOutput("\u001B]133;D;0\u0007")
         started.single().written.clear()
         advanceTimeBy(1_000)
         assertTrue(ws.state.value.sessions.single().takesBareKeys)
@@ -890,7 +894,7 @@ class WorkspaceTest {
                 }
             },
         )
-        val schedule = SnapshotSchedule({ saves += testScheduler.currentTime; SessionSnapshots.Result.Same }, backgroundScope, StandardTestDispatcher(testScheduler), { false }, 0L)
+        val schedule = SnapshotSchedule({ saves += testScheduler.currentTime; SessionSnapshots.Result.Same }, backgroundScope, StandardTestDispatcher(testScheduler), { false }, 0L) { testScheduler.currentTime }
         runCurrent()
         val at = testScheduler.currentTime
         schedule.left()
@@ -898,5 +902,21 @@ class WorkspaceTest {
         advanceTimeBy(1)
         assertEquals(listOf(at), saves)
         assertNotNull(ws)
+    }
+
+    @Test
+    fun `one long command after another is saved, not put off by the next`() = runTest {
+        val saves = mutableListOf<Long>()
+        val schedule = SnapshotSchedule({ saves += testScheduler.currentTime; SessionSnapshots.Result.Same }, backgroundScope, StandardTestDispatcher(testScheduler), { false }, 0L) { testScheduler.currentTime }
+        runCurrent()
+        val at = testScheduler.currentTime
+        repeat(6) {
+            schedule.ended(60_000L)
+            advanceTimeBy(500)
+        }
+        // Two seconds after the first; what ended after that is saved once more, together.
+        assertEquals(listOf(at + 2_000L), saves)
+        advanceTimeBy(10_000)
+        assertEquals(2, saves.size)
     }
 }

@@ -36,21 +36,36 @@ internal class ContainerTimeZone(
             Files.deleteIfExists(next)
             return
         }
-        name.writeText("$zone\n")
-        setFile.writeText("$zone\n")
+        writeWhole(name, "$zone\n")
+        writeWhole(setFile, "$zone\n")
+    }
+
+    /** Whoever reads the file sees the old text or the new one, never a part. */
+    private fun writeWhole(file: File, text: String) {
+        val next = File(file.path + ".next")
+        next.writeText(text)
+        if (!next.renameTo(file)) next.delete()
     }
 
     private fun isZone(link: Path, zone: String): Boolean = when {
-        Files.isSymbolicLink(link) -> Files.readSymbolicLink(link).toString() == "/$ZONEINFO/$zone"
+        Files.isSymbolicLink(link) -> zoneOf(Files.readSymbolicLink(link)) == zone
         Files.isRegularFile(link) -> fromAndroid(zone)?.contentEquals(Files.readAllBytes(link)) == true
         else -> true
     }
 
-    /** Header: 12 bytes of version, then where the index, the data and the end of the index are. */
+    /** The zone a link in etc names, written from the root or from there (`../usr/share/...`). */
+    private fun zoneOf(target: Path): String? {
+        val whole = Paths.get("/etc").resolve(target).normalize().toString()
+        return whole.removePrefix("/$ZONEINFO/").takeIf { it != whole }
+    }
+
+    /** Header: "tzdata" and the version, 12 bytes, then where the index, the data and the end of the index are. */
     private fun fromAndroid(zone: String): ByteArray? {
         for (path in bundles) {
             val found = runCatching {
                 RandomAccessFile(path, "r").use { f ->
+                    val mark = ByteArray(MARK.length).also(f::readFully)
+                    if (String(mark, Charsets.US_ASCII) != MARK) return@use null
                     f.seek(12)
                     val index = f.readInt()
                     val data = f.readInt()
@@ -62,6 +77,7 @@ internal class ContainerTimeZone(
                         val start = f.readInt()
                         val length = f.readInt()
                         if (String(entry, Charsets.US_ASCII).trimEnd('\u0000') == zone) {
+                            if (start < 0 || length <= 0 || data.toLong() + start + length > f.length()) return@use null
                             f.seek(data.toLong() + start)
                             return@use ByteArray(length).also(f::readFully)
                         }
@@ -79,6 +95,7 @@ internal class ContainerTimeZone(
         private const val ZONEINFO = "usr/share/zoneinfo"
         private const val IMAGE_ZONE = "Etc/UTC"
         private const val NAME_BYTES = 40
+        private const val MARK = "tzdata"
         private val ZONE_NAME = Regex("[A-Za-z0-9+_-]+(/[A-Za-z0-9+_-]+){0,2}")
 
         val ANDROID_BUNDLES: List<String> =

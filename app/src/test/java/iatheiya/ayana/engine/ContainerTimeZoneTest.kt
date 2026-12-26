@@ -92,4 +92,24 @@ class ContainerTimeZoneTest {
         assertEquals("/usr/share/zoneinfo/Etc/UTC", target())
         assertEquals(listOf("localtime", "timezone"), File(root, "etc").list()!!.sorted())
     }
+
+    @Test
+    fun `a link written from its own folder is known too`() {
+        image()
+        subject().follow("Europe/Moscow")
+        Files.delete(link)
+        Files.createSymbolicLink(link, Paths.get("../usr/share/zoneinfo/Europe/Moscow"))
+        subject().follow("Asia/Tokyo")
+        assertEquals("/usr/share/zoneinfo/Asia/Tokyo", target())
+    }
+
+    @Test
+    fun `a broken bundle changes nothing`() {
+        image()
+        val other = dir.newFile("other").apply { writeText("not a bundle at all, only some words of text") }.path
+        val whole = File(bundle("Europe/Kiev" to "TZif-ua")).readBytes()
+        val cut = dir.newFile("cut").apply { writeBytes(whole.copyOf(whole.size - 3)) }.path
+        subject(other, cut, dir.newFile("empty").path).follow("Europe/Kiev")
+        assertEquals("/usr/share/zoneinfo/Etc/UTC", target())
+    }
 }

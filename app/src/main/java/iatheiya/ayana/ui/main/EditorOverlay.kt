@@ -163,7 +163,7 @@ fun EditorOverlay(
                 )
             }
             SendCircleButton(
-                enabled = draft.isNotBlank(),
+                enabled = true,
                 onClick = onSend,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)

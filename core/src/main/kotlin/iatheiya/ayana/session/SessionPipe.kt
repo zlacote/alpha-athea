@@ -59,6 +59,12 @@ internal class SessionPipe(
     /** Whether there is one, once it has lasted long enough to show: most commands end before anyone could see. */
     var commandShown: Boolean = false
 
+    /**
+     * How many bare Enters the waiting shell got and has not answered yet. It answers each with a
+     * prompt, which must not be taken for the end of a command sent right after.
+     */
+    var promptsDue: Int = 0
+
     companion object {
         /**
          * A saved chat, not read yet: only its commands are gone over, the output skipped unread,

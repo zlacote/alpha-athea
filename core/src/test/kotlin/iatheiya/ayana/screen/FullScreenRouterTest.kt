@@ -86,4 +86,22 @@ class FullScreenRouterTest {
             if (size < 6) assertTrue(drawn)
         }
     }
+
+    @Test
+    fun `a program on the screen copies, however long the text is, and is not told what is on the clipboard`() {
+        fun code(text: String) = java.util.Base64.getEncoder().encodeToString(text.toByteArray())
+        val router = router()
+        router.route("\u001B]52;c;${code("from the chat")}\u0007".toByteArray())
+        assertEquals(null, router.screen.copied)
+
+        val long = "line \u00e9\n".repeat(5000)
+        router.route("\u001B[?1049h\u001B]52;c;${code(long)}\u001B\\shown".toByteArray())
+        assertEquals(long, router.screen.copied)
+        assertEquals("shown", router.screen.snapshot().rows[0])
+
+        router.screen.copied = null
+        router.route("\u001B]52;c;?\u0007\u001B]52;c;not base64!\u0007".toByteArray())
+        assertEquals(null, router.screen.copied)
+        assertEquals(null, router.screen.takeReplies())
+    }
 }

@@ -24,6 +24,7 @@ class SnapshotSchedule(
     private val working: () -> Boolean,
     /** How long to leave the last snapshot alone: until what comes back from it is back. */
     startAfterMs: Long,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     /** Something was sent to a shell or came from it since the last snapshot. */
     @Volatile private var used = false
@@ -35,14 +36,19 @@ class SnapshotSchedule(
         scope.launch(dispatcher) {
             delay(startAfterMs)
             while (isActive) {
-                var wait = withTimeoutOrNull(WORK_PERIOD_MS) { asked.receive() }
-                if (wait == null && !working()) continue
-                // Asked again meanwhile, it is as soon as the more pressing one wants: the app may
-                // leave the screen in the pause after a command.
-                while (wait != null) {
-                    val sooner = withTimeoutOrNull(wait) { asked.receive() } ?: break
-                    wait = minOf(wait, sooner)
+                val first = withTimeoutOrNull(WORK_PERIOD_MS) { asked.receive() }
+                if (first == null && !working()) continue
+                // Asked again meanwhile, it is at the earliest of the moments wanted: the app may
+                // leave the screen in the pause after a command, and one command after another
+                // must not put it off.
+                var left = first ?: 0L
+                while (left > 0L) {
+                    val from = now()
+                    val sooner = withTimeoutOrNull(left) { asked.receive() } ?: break
+                    left = minOf(left - (now() - from), sooner)
                 }
+                // One snapshot answers everything asked until now.
+                while (asked.tryReceive().isSuccess) Unit
                 save()
             }
         }

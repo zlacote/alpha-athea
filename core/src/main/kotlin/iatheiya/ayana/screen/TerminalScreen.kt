@@ -2,6 +2,7 @@ package iatheiya.ayana.screen
 
 import iatheiya.ayana.parse.SgrState
 import java.io.ByteArrayOutputStream
+import java.util.Base64
 
 /**
  * The screen a program draws over the whole terminal, such as vim, top or less. The shell output
@@ -86,6 +87,9 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
      * this screen passes the mark on to the chat it was meant for.
      */
     internal var endMark: String? = null
+
+    /** What the program has put on the clipboard; whoever feeds this screen takes it from here. */
+    internal var copied: String? = null
 
     /** Called from the output worker; the UI reads the screen through [snapshot] on another thread. */
     @Synchronized
@@ -447,8 +451,9 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
                 endString("\u0007")
             }
             CAN, SUB -> parsing = Parsing.TEXT
-            // The rest of a longer one (a picture, the clipboard) is read past and forgotten.
-            else -> if (body.length < MAX_STRING) body.appendCodePoint(code)
+            // The rest of a longer one (a picture) is read past and forgotten; what is copied is
+            // allowed to be long.
+            else -> if (body.length < MAX_STRING || (body.length < MAX_COPIED && body.startsWith(COPY))) body.appendCodePoint(code)
         }
     }
 
@@ -649,6 +654,7 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
     }
 
     private fun operatingCommand(text: String, end: String) {
+        if (text.startsWith(COPY)) return copy(text)
         val parts = text.split(';')
         when (parts[0]) {
             // Pairs of a palette number and its colour, or a question mark in its place.
@@ -674,6 +680,16 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
                 endMark = "\u001B]$text\u0007"
             }
         }
+    }
+
+    /**
+     * `52;<which>;<base64>`: the program copies. A question mark in place of the text asks for the
+     * clipboard, which a program does not get this way: it may hold what is not meant for it.
+     */
+    private fun copy(text: String) {
+        val data = text.substringAfter(';').substringAfter(';', "")
+        if (!altActive || data.isEmpty() || data == "?" || text.length >= MAX_COPIED) return
+        copied = runCatching { String(Base64.getDecoder().decode(data), Charsets.UTF_8) }.getOrNull()
     }
 
     private fun colorName(rgb: Int): String {
@@ -1015,6 +1031,10 @@ class TerminalScreen(rows: Int, cols: Int, private val clock: () -> Long = { Sys
         const val MAX_ARG = 99_999
         const val MAX_PARAMETERS = 256
         const val MAX_STRING = 1024
+
+        /** The command that copies, and how long it may be: Android takes no more at once. */
+        const val COPY = "52;"
+        const val MAX_COPIED = 512 * 1024
         const val MAX_REPLIES = 4096
         const val MAX_MARKS = 16
 
