@@ -765,9 +765,15 @@ token never appears in them (4.5).
   knows) at once, otherwise with `gettid` (~0.2 us).
 - **A thread that exits gives its stacks back without standing on them.**
   It blocks all signals (so no signal frame can be written to its
-  alternate stack any more), marks both stacks free, switches back to
-  the program's own stack, which stays valid until the kernel has
-  finished the exit, and makes the exit syscall from there.
+  alternate stack any more), marks both stacks free and makes the exit
+  syscall, the last two in registers alone. Nothing may be written to the
+  program's own stack either: a detached thread of musl has unmapped it
+  just before, and another thread may already have that memory.
+- **A thread's stacks carry its number, and nobody else's.** A patched site
+  finds the stacks by the number `gettid` gives. Until a new thread has
+  written its own number there is none: with its creator's, the creator's
+  next call could take the stacks of the new thread, and both would write
+  over each other.
 - The runtime's own code is built with branch-target protection but
   without return-address signing: it switches the signing keys off at
   exec in containers with snapshots (9), and a function that signed its
@@ -1627,8 +1633,19 @@ What a distribution needs beyond the image, as data:
   buffers the screen shows, without a copy.
 - Audio: a PulseAudio/PipeWire-compatible server in a helper, output and
   input through AAudio.
-- Desktop integration: clipboard, opening URLs and files (`xdg-open` ->
-  Android intent), notifications (`notify-send` -> Android notification).
+- Phone functions: what Android gives to an app only, the app does for the
+  container's programs. One word of the command `ayana` carries them all
+  (`ayana phone copy`, `paste`, `notify`, `toast`, `open`, `share`, `pick`,
+  `vibrate`, `light`, `battery`); it goes to the app through the same
+  loopback bridge as `ayana android`, and a new function is one more word on
+  the app's side. Programs find them under the names they know from other
+  Linuxes: `xclip`, `xdg-open` and `notify-send` are links to `ayana` in
+  `/usr/local/bin`, and step aside for the real ones when the program has a
+  display. A full-screen program may also copy with the terminal's own
+  sequence (OSC 52); it cannot read the clipboard that way. A file goes to
+  another app by a content address, for that file and that app only. Android
+  shows other apps and the clipboard only to an app that is on the screen;
+  from the background a notification offers the other app.
 - The bridge's sockets live in app-private storage; no other app can reach
   them.
 - Image download: the bridge fetches layers from the OCI registry (Android's
@@ -2293,6 +2310,40 @@ has (dispatch entries, the keeper, the shared state).
 12. cgroup v2 (built, 3.4), the network helper for nested namespaces, overlay, image
     and FUSE owners; systemd as init.
 13. Display, GPU forwarding and Mesa, audio, desktop integration.
+
+### What the plan had not accounted for
+
+The steps above build a Linux. These are things a user of it needs that none
+of them named; they are not faults of what is built (a fault is fixed when it
+is found, not listed). Each stands on its own and waits for no other step.
+
+1. **The phone's own functions.** Built: clipboard, notifications, short
+   messages on the screen, opening and sharing, choosing files, vibration,
+   the light, the battery (6). To come, each asking for its permission at the
+   first use and not before: camera, microphone and sound recording,
+   location, sensors, speech in both directions, Wi-Fi and network details,
+   volume and media keys, contacts and messages if ever wanted.
+2. **Android starting things in the container.** A home-screen shortcut or
+   widget that runs a command, a command at a set time, "share to Ayana" and
+   "open with Ayana" from other apps, and answers typed into a notification.
+3. **Speed of starting programs and of path calls.** Measured on the phone:
+   `fork` with `exec` 9.8 ms against 8.2 ms natively, and calls that name a
+   path take 2 to 2.5 times as long. Shell scripts and builds consist of
+   both. Candidates: remembering resolved folders between calls, and a
+   prepared process image for `exec`.
+4. **Snapshots of big programs.** A program with several threads or an open
+   connection is saved but not started again from there. Threads first
+   (their registers are already known when the program is held), then
+   connections between programs of the container itself; a connection to the
+   network cannot outlive the app, and the program has to be told so the way
+   Linux tells it.
+5. **Documentation inside.** `man ayana`, and a first page for one who has
+   never seen a terminal. The help and the app in Russian besides English.
+6. **What comes with the image.** Debian's smallest image has no editor, no
+   `man`, no `less`, no `curl`. Either a few of them are put in, or the shell
+   offers to install what was typed and is not there.
+7. **Moving to another phone.** One file with the whole container, its chats
+   and settings, made and read by the app.
 
 ### Open namespace limitations (tracked to roadmap)
 

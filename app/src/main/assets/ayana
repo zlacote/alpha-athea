@@ -19,6 +19,7 @@ Ayana runs this Linux on your phone. This command looks after it.
 
   ayana status             What is running, and how much room Ayana's own files take
   ayana snapshot ...       Saved states of your programs, to go on from after Android closes the app
+  ayana phone ...          The phone's clipboard, notifications, other apps, light and more
   ayana android ...        Run a command of Android itself, outside this Linux
   ayana cache ...          Notes Ayana keeps on programs so that they start faster
   ayana version            The version of Ayana, and of the Linux in it
@@ -36,7 +37,13 @@ ayana status
 ayana status --raw
     The same for scripts, one name=value a line. In procs, vfds, ports and unix the value is the number
     in use now, a slash, and the most there can be (vfds are files Ayana makes up, as those in /proc;
-    unix are named local sockets). Sizes are in bytes.
+    unix are named local sockets). Sizes are in bytes. The others:
+      hostname, uptime_sec      The name of this Linux, and for how long it has been running
+      keeper_pid                The process of Ayana that looks after it, as Android numbers it
+      shstate_bytes             The memory all programs of this Linux share to know of each other
+      cache_files, cache_bytes  The start-up notes (ayana cache)
+      snapshots, snapshot_bytes, snapshot_latest_gen    How many there are, their size, the newest's number
+      recovered_boundary        How many programs were found held (ayana debug stop) and let go on
 TEXT
         ;;
     snapshot)
@@ -52,6 +59,12 @@ snapshot at a time, the newest. Restarting the phone or updating Ayana makes it 
   ayana snapshot delete       Delete it
   ayana snapshot off          Stop saving; programs then end with the app
   ayana snapshot on           Save again; counts for tabs opened from now on
+
+A program that "is not resumed" is saved all the same, but Ayana cannot start it from there yet: it
+ends with the app and has to be started again. The reason says what stands in the way:
+  has several threads         It does several things at once inside, as opencode and most big programs do
+  holds a socket              It is connected to another program or to the network
+What it wrote to files is there in any case.
 TEXT
         ;;
     android)
@@ -63,7 +76,32 @@ has to say `ayana android`.
   ayana android info               This phone: model, Android version, what is allowed to Ayana
   ayana android list               The commands Android has here, as far as it lets Ayana see them
   ayana android getprop ro.product.model
-  ayana android am start -a android.intent.action.VIEW -d https://example.org
+  ayana android dumpsys battery
+
+For what a script needs most, `ayana phone` is easier. See: ayana help phone
+TEXT
+        ;;
+    phone)
+        cat <<'TEXT'
+What this phone can do for your programs and scripts.
+
+  ayana phone copy [text]          Put a text on the phone's clipboard; without one, what comes in
+  ayana phone paste                What is on the clipboard. Android shows it only while Ayana is in use
+  ayana phone notify <title> [text]   Show a notification
+  ayana phone toast <text>         Show a line at the bottom of the screen for a moment
+  ayana phone open <file or link>  Open it in the app that is for it
+  ayana phone share <file or text> Send it with another app
+  ayana phone pick [folder]        Choose files on the phone; they are copied here, or to the folder
+  ayana phone vibrate [ms]         Vibrate, for 300 ms if you do not say how long
+  ayana phone light on|off         The light of the camera
+  ayana phone battery              Its level, whether it is charging, how warm it is
+
+Examples:
+  ls | ayana phone copy
+  make && ayana phone notify "The build is done"
+  ayana phone open https://example.org
+
+Programs find the same under the names they know from other Linuxes: xclip, xdg-open, notify-send.
 TEXT
         ;;
     cache)
@@ -188,11 +226,13 @@ newest() {
 }
 
 show_snapshot() {
-    local last gen plan line by='by Ayana itself'
+    local last gen plan line age by='by Ayana itself'
     newest || { printf 'There is no snapshot yet.\n'; return 0; }
     gen=$(field gen "$last")
     [ "$(field by "$last")" = command ] && by='by ayana snapshot save'
-    printf 'Taken %s %s, %s\n' "$(ago "$(field age_sec "$last")")" "$by" "$(size "$(field file_bytes "$last")")"
+    age=$(field age_sec "$last")
+    printf 'Taken %s (%(%Y-%m-%d %H:%M:%S)T) %s, %s\n' "$(ago "$age")" "$((EPOCHSECONDS - age))" "$by" \
+        "$(size "$(field file_bytes "$last")")"
     plan=$(ask snapshot plan "$gen") || exit $?
     if [[ $plan == *restorable=no* ]]; then
         plan=${plan%%$'\n'*}
@@ -241,19 +281,23 @@ debug() {
     esac
 }
 
-# Runs a command in Android, through the app. The address is read from the file each time: a tab that
-# went on from a snapshot has an older app's in its environment.
-android() {
-    [ $# -gt 0 ] || { usage android; return 0; }
-    [ "$1" = list ] && [ $# -eq 1 ] && set -- --list
+# Has the app do something: a command of Android, or a word of its own that begins with `--`. The
+# address is read from the file each time: a tab that went on from a snapshot has an older app's in
+# its environment. With $with_input set, what comes in is one more word, however long it is.
+with_input=''
+bridge() {
     local port='' token='' arg tag payload rc=''
     { IFS= read -r port && IFS= read -r token; } 2>/dev/null <"$BRIDGE" || fail 'Android cannot be reached: the app has not set up the way there' 126
     { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null || fail 'Android cannot be reached: the app does not answer' 126
-    printf 'AYANA-BRIDGE 1 %s\nCMD %d\n' "$token" "$#" >&3
+    printf 'AYANA-BRIDGE 1 %s\nCMD %d\n' "$token" $(($# + ${with_input:-0})) >&3
     for arg in "$@"; do
         printf '%s' "$arg" | base64 -w0 >&3
         printf '\n' >&3
     done
+    if [ -n "$with_input" ]; then
+        base64 -w0 >&3
+        printf '\n' >&3
+    fi
     while IFS=' ' read -r tag payload <&3; do
         case "$tag" in
         O) printf '%s' "$payload" | base64 -d ;;
@@ -266,6 +310,126 @@ android() {
     return "$rc"
 }
 
+android() {
+    [ $# -gt 0 ] || { usage android; return 0; }
+    [ "$1" = list ] && [ $# -eq 1 ] && set -- --list
+    bridge "$@"
+}
+
+# The app finds a file by its place, with every link on the way followed.
+place() {
+    realpath -e -- "$1" 2>/dev/null || fail "there is no '$1'"
+}
+
+phone() {
+    local what=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$what" in
+    '') usage phone ;;
+    copy)
+        if [ $# -gt 0 ]; then bridge --phone copy "$*"; else with_input=1 bridge --phone copy; fi
+        ;;
+    paste | battery) bridge --phone "$what" ;;
+    notify)
+        [ $# -gt 0 ] || fail 'what should it say? See: ayana help phone' 2
+        bridge --phone notify "$1" "${*:2}"
+        ;;
+    toast)
+        [ $# -gt 0 ] || fail 'what should it say? See: ayana help phone' 2
+        bridge --phone toast "$*"
+        ;;
+    open)
+        [ $# -eq 1 ] || fail 'say one file or link. See: ayana help phone' 2
+        set -- "${1#file://}"
+        if [ ! -e "$1" ] && [[ $1 =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]]; then
+            bridge --phone open-link "$1"
+        else
+            set -- "$(place "$1")" && [ -n "$1" ] || return 1
+            bridge --phone open-file "$1"
+        fi
+        ;;
+    share)
+        [ $# -gt 0 ] || fail 'say a file or a text. See: ayana help phone' 2
+        if [ $# -eq 1 ] && [ -f "$1" ]; then bridge --phone share-file "$(place "$1")"; else bridge --phone share-text "$*"; fi
+        ;;
+    pick)
+        set -- "$(place "${1:-.}")" && [ -n "$1" ] || return 1
+        bridge --phone pick "$1"
+        ;;
+    vibrate) bridge --phone vibrate ${1:+"$1"} ;;
+    light) bridge --phone light "${1:-}" ;;
+    *) fail "unknown: phone $what. See: ayana help phone" 2 ;;
+    esac
+}
+
+# Programs look for these by name. This same file answers to them (they are links to it).
+as_other() {
+    local name=$1 out='' type='' last='' words=() real
+    shift
+    # With a screen of its own, a program means that one's clipboard and windows.
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        for real in /usr/bin/"$name" /bin/"$name"; do
+            [ -x "$real" ] && exec "$real" "$@"
+        done
+    fi
+    case "$name" in
+    xdg-open)
+        case "${1:-}" in
+        --version) printf 'xdg-open of Ayana\n'; return 0 ;;
+        '' | --help | --manual) printf 'xdg-open <file or link>\n'; return 0 ;;
+        esac
+        phone open "$1"
+        ;;
+    notify-send)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+            --) shift; words+=("$@"); break ;;
+            -u | -t | -a | -i | -c | -h | -r | -A | -n) shift ;;
+            --urgency | --expire-time | --app-name | --icon | --category | --hint | --replace-id | --action) shift ;;
+            -*) ;;
+            *) words+=("$1") ;;
+            esac
+            [ $# -gt 0 ] && shift
+        done
+        phone notify ${words[@]+"${words[@]}"}
+        ;;
+    xclip)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+            -o | -out) out=1 ;;
+            -r | -rmlastnl) last=1 ;;
+            -t | -ta*) type=${2:-}; shift ;;
+            -se* | -d | -di* | -l | -loops) shift ;;
+            -*) ;;
+            *) words+=("$1") ;;
+            esac
+            [ $# -gt 0 ] && shift
+        done
+        case "$type" in
+        TARGETS) [ -z "$out" ] || { printf 'TARGETS\nUTF8_STRING\ntext/plain\n'; return 0; } ;;
+        '' | *STRING | TEXT | text/plain*) ;;
+        *) printf 'Error: target %s not available\n' "$type" >&2; return 1 ;;
+        esac
+        if [ -n "$out" ]; then
+            phone paste
+        elif [ -n "$last" ]; then
+            phone copy "$(cat ${words[@]+"${words[@]}"})"
+        elif [ ${#words[@]} -gt 0 ]; then
+            cat -- "${words[@]}" | phone copy
+        else
+            phone copy
+        fi
+        ;;
+    esac
+}
+
+case "${0##*/}" in
+xdg-open | notify-send | xclip)
+    as_other "${0##*/}" "$@"
+    exit
+    ;;
+esac
+
 word=${1:-}
 [ $# -gt 0 ] && shift
 case "${1:-}" in
@@ -276,6 +440,6 @@ case "$word" in
 help) usage "${1:-}" ;;
 status) if [ "${1:-}" = --raw ]; then ask status; else status; fi ;;
 version) version ;;
-snapshot | cache | debug | android) "$word" "$@" ;;
+snapshot | cache | debug | android | phone) "$word" "$@" ;;
 *) fail "there is no '$word'. See: ayana help" 2 ;;
 esac

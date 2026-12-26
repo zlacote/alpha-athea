@@ -252,6 +252,7 @@ internal class AyanaShellEngine(
         "DEBIAN_FRONTEND=noninteractive",
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TMPDIR=/tmp",
+        "BROWSER=xdg-open",
         "ENV=$CONTAINER_BASHRC",
     )
 

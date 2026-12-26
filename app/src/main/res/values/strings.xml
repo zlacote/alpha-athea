@@ -84,6 +84,8 @@
     <string name="signal_channel">Finished commands</string>
     <string name="keepalive_channel">Running commands</string>
     <string name="keepalive_title">A command is running</string>
+    <string name="phone_channel">From your programs</string>
+    <string name="phone_tap">Tap to go on</string>
     <string name="signal_title">Command finished</string>
     <string name="signal_text">%1$s: done after %2$d s</string>
     <string name="settings_section_appearance">Appearance</string>

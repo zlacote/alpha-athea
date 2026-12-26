@@ -12,6 +12,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.util.TimeZone
 
 /**
@@ -101,6 +103,11 @@ internal class RootfsInstaller(private val context: Context) {
         val apt = "DPkg::Pre-Invoke { \"/usr/local/libexec/ayana-space-check\"; };\n" +
             "APT::Update::Pre-Invoke { \"/usr/local/libexec/ayana-apt-lists\"; };\n"
         writeBytesIfChanged(File(rootfsDir, "etc/apt/apt.conf.d/99ayana"), apt.toByteArray(), MODE_0644)
+        // The names programs look for; a file of the user's own by that name stays.
+        for (name in OTHER_NAMES) {
+            val link = File(rootfsDir, "usr/local/bin/$name").toPath()
+            runCatching { Files.createSymbolicLink(link, Paths.get("ayana")) }
+        }
         // What earlier versions added under other names. A file of the user's own by that name stays.
         for ((path, mark) in FORMER_FILES) {
             val file = File(rootfsDir, path)
@@ -398,6 +405,9 @@ internal class RootfsInstaller(private val context: Context) {
             Triple("ayana-space-check", "usr/local/libexec/ayana-space-check", MODE_0755),
             Triple("ayana-apt-lists", "usr/local/libexec/ayana-apt-lists", MODE_0755),
         )
+
+        /** What the command `ayana` answers to besides its own name: how Linux programs reach a clipboard and so on. */
+        val OTHER_NAMES = listOf("xclip", "xdg-open", "notify-send")
 
         /** Place, and words only Ayana's own file has. */
         val FORMER_FILES = listOf(

@@ -28,8 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Allows container clients (`ayana android`) to invoke Android system
  * commands via kernel `ProcessBuilder` (bypassing userspace O_RDONLY ELF load
- * restrictions such as execute-only /system/bin/getprop) and query Android
- * platform facts (`ayana android info`) directly from the app process.
+ * restrictions such as execute-only /system/bin/getprop), query Android
+ * platform facts (`ayana android info`) and have the app itself do something
+ * (`ayana phone`) directly from the app process.
  *
  * Security & resource bounds:
  * - Bounded line reading before and after authentication (prevents OOM floods).
@@ -43,7 +44,12 @@ internal class AndroidHostBridge(
     private val maxPreAuth: Int = DEFAULT_MAX_PRE_AUTH,
     private val preAuthTotalTimeoutMs: Long = PRE_AUTH_TOTAL_TIMEOUT_MS,
     private val maxIoHelpers: Int = -1,
+    /** What the app itself does for a program (`ayana phone`), from the words of the command. */
+    private val phone: (List<String>) -> Answer = { Answer(1, "ayana: not here\n") },
 ) {
+
+    /** What was said, and whether it was done; what is said of a failure goes to the error output. */
+    class Answer(val exitCode: Int, val text: String)
 
     data class Endpoint(
         val host: String,
@@ -252,6 +258,14 @@ internal class AndroidHostBridge(
                     return
                 }
 
+                if (cmd == "--phone") {
+                    val answer = phone(argv.drop(1))
+                    val said = answer.text.toByteArray(StandardCharsets.UTF_8)
+                    sendBytes(if (answer.exitCode == 0) 'O' else 'E', said, said.size)
+                    sendFrame('X', answer.exitCode.toString())
+                    return
+                }
+
                 if (cmd == "--list" && argv.size == 1) {
                     val names = collectCommandList()
                     val sb = StringBuilder()
@@ -370,7 +384,7 @@ internal class AndroidHostBridge(
      */
     private fun collectCommandList(): List<String> {
         val found = sortedSetOf("info")
-        for (name in KNOWN_COMMANDS + toyboxCommands()) {
+        for (name in KNOWN_COMMANDS + toyboxCommands) {
             if (searchDirs.any { File(it, name).run { exists() && !isDirectory } }) found.add(name)
         }
         for (dirPath in searchDirs) {
@@ -385,12 +399,17 @@ internal class AndroidHostBridge(
         return found.toList()
     }
 
-    private fun toyboxCommands(): List<String> = runCatching {
-        val toybox = searchDirs.map { File(it, "toybox") }.first { it.exists() }
-        val proc = ProcessBuilder(toybox.path).redirectErrorStream(true).start()
-        proc.outputStream.close()
-        proc.inputStream.bufferedReader().use { it.readText() }.split(Regex("\\s+")).filter { it.isNotEmpty() && '/' !in it }
-    }.getOrDefault(emptyList())
+    /** The toolbox is a part of the system, so it says the same as long as the app runs. */
+    private val toyboxCommands: List<String> by lazy {
+        val toybox = searchDirs.map { File(it, "toybox") }.firstOrNull { it.exists() } ?: return@lazy emptyList()
+        runCatching {
+            val proc = ProcessBuilder(toybox.path).redirectErrorStream(true).start()
+            proc.outputStream.close()
+            // Its list fits the pipe, so it can be waited for before it is read.
+            if (!proc.waitFor(TOYBOX_WAIT_S, TimeUnit.SECONDS)) proc.destroyForcibly()
+            proc.inputStream.bufferedReader().use { it.readText() }.split(Regex("\\s+")).filter { it.isNotEmpty() && '/' !in it }
+        }.getOrDefault(emptyList())
+    }
 
     private data class ResolveResult(
         val path: String? = null,
@@ -437,9 +456,10 @@ internal class AndroidHostBridge(
         private const val DEFAULT_MAX_PRE_AUTH = 8
         private const val MAX_HELLO_LINE_BYTES = 128
         private const val MAX_CMD_LINE_BYTES = 32
-        private const val MAX_ARG_B64_BYTES = 65536
+        private const val MAX_ARG_B64_BYTES = 2 shl 20
         private const val MAX_ARGS = 256
         private const val STREAM_CHUNK_BYTES = 32768
+        private const val TOYBOX_WAIT_S = 5L
 
         private val KNOWN_COMMANDS = (
             "am app_process appops awk bc bmgr bugreport bzip2 cmd content curl dalvikvm device_config dex2oat " +

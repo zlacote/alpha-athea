@@ -49,6 +49,18 @@
             </intent-filter>
         </activity>
 
+        <!-- Hands a file of the container to another app: one file, one app, when a program asks
+             (ayana phone open, ayana phone share). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/shared_files" />
+        </provider>
+
         <service
             android:name=".CommandKeepAliveService"
             android:exported="false"

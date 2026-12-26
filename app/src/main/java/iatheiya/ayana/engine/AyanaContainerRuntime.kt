@@ -1,5 +1,6 @@
 package iatheiya.ayana.engine
 
+import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.os.Process
@@ -40,8 +41,10 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
     val installer = RootfsInstaller(context)
     val imageManager = ContainerImageManager(File(context.filesDir, "images"))
     private val dnsProxy = AndroidDnsProxy(context)
+    private val phone = PhoneFunctions(context.applicationContext as Application, installer.rootfsDir)
     private val hostBridge = AndroidHostBridge(
         platformInfoProvider = { DeviceSetupChecker.collectBridgeInfo(context) },
+        phone = phone::run,
     )
     private val monitors = AyanaBridgeMonitors(context, context.filesDir)
     private val runtimeDir = File(context.filesDir, "runtime")
@@ -156,7 +159,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
      * Tells the keeper to do something and waits for its answer; null without a keeper, and when it
      * does not answer in time. Such an answer may still come, and is passed over by the next order.
      */
-    private fun order(line: String): String? = synchronized(orders) {
+    private fun order(line: String, waitSeconds: Long = ANSWER_SECONDS): String? = synchronized(orders) {
         val keeper = keeperProcess ?: return null
         if (keeper !== answering) {
             answering = keeper
@@ -167,7 +170,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
             keeper.outputStream.write("$line\n".toByteArray())
             keeper.outputStream.flush()
             answersDue++
-            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(ANSWER_SECONDS)
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(waitSeconds)
             var answer: String? = null
             while (answersDue > 0) {
                 answer = keeper.readLine(until) ?: return@runCatching null
@@ -189,6 +192,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
                 continue
             }
             val c = from.read()
+            if (c < 0) return null
             if (c == '\n'.code) return partOfLine.toString().also { partOfLine.setLength(0) }
             partOfLine.append(c.toChar())
         }
@@ -200,6 +204,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
     fun shutdown() {
         monitors.stop()
         hostBridge.stop()
+        phone.close()
         dnsProxy.stop()
         val kp = keeperProcess
         keeperProcess = null
@@ -317,7 +322,7 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
             }
             if (isKeeperStateReady()) {
                 // A keeper started anew knows nobody.
-                for ((tab, pid) in synchronized(tabs) { tabs.toMap() }) order("tab $pid $tab") ?: break
+                for ((tab, pid) in synchronized(tabs) { tabs.toMap() }) order("tab $pid $tab", NEW_KEEPER_SECONDS) ?: break
                 AyanaLog.log("runtime", "keeper ready on $keeperSock (dns ${dns.bindIp}:53 -> udp=${dns.udpPort}/tcp=${dns.tcpPort})")
                 return
             }
@@ -362,6 +367,8 @@ internal class AyanaContainerRuntime(private val context: Context) : SessionSnap
         const val DEFAULT_HOSTNAME = "ayana"
         /** Saving programs with much memory takes a while; longer than this, something is wrong. */
         const val ANSWER_SECONDS = 60L
+        /** A keeper that has just started has nothing to save yet, and a chat waits for it to open. */
+        const val NEW_KEEPER_SECONDS = 3L
         const val ANSWER_LOOK_MS = 4L
         const val MIN_STATE_BYTES = 98304L
         const val SHSTATE_MAGIC = 0x41595353 // "AYSS"
