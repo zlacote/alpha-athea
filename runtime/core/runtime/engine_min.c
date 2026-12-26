@@ -2488,6 +2488,12 @@ long read_exe_link(struct ayana_thread *t, struct ayana_min_ctx *ctx, const char
     return (long)n;
   }
   if (rpid == 0u) return 0;
+  /* Linux shows it to whoever may trace the process: its own user, or CAP_SYS_PTRACE. */
+  struct ayana_sh_proc row;
+  const struct ayana_creds *me = cur_creds(t, ctx);
+  if (!ayana_creds_has_cap(me, AYANA_CAP_SYS_PTRACE) &&
+      ayana_shstate_find_proc_by_vpid(&ctx->shstate, v, &row) > 0 && row.ns_pid == cur_pid(t, ctx)->ns_id &&
+      (row.uid != me->fsuid || row.euid != me->fsuid)) return -E_ACCES;
   uint64_t at = 0ULL;
   struct ayana_user_iovec to = { (uint64_t)(uintptr_t)&at, sizeof(at) };
   struct ayana_user_iovec from = { AYANA_PUBLIC_STATE_ADDR_64 + offsetof(struct ayana_proc_public, exe), sizeof(at) };
@@ -2513,6 +2519,7 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if ((long)ucap <= 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return -E_INVAL; }
 
   long vlen = read_exe_link(t, ctx, sc->tmp, sc->real, sizeof(sc->real));
+  if (vlen < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return vlen; }
   if (vlen > 0) {
     if ((uint64_t)vlen > ucap) vlen = (long)ucap;
     long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], sc->real, (uint64_t)vlen);
@@ -3465,6 +3472,72 @@ long handle_stat_path(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return -E_NOSYS;
 }
 
+/* Does the call leave a symbolic link in the last component alone? Everything else must be
+ * resolved here: a link's target is a path of the container, which the kernel does not know. */
+static int path_nofollow(long nr, const long args[6]) {
+  switch (nr) {
+    case NR_MKNODAT: case NR_MKDIRAT: case NR_UNLINKAT: case NR_SYMLINKAT:
+    case NR_RENAMEAT: case NR_RENAMEAT2:
+    case NR_LSETXATTR: case NR_LGETXATTR: case NR_LLISTXATTR: case NR_LREMOVEXATTR:
+      return 1;
+    case NR_LINKAT:
+      return (args[4] & AT_SYMLINK_FOLLOW) == 0;
+    case NR_NEWFSTATAT: case NR_UTIMENSAT: case NR_FCHMODAT2:
+      return (args[3] & AT_SYMLINK_NOFOLLOW) != 0;
+    case NR_STATX:
+      return (args[2] & AT_SYMLINK_NOFOLLOW) != 0;
+    case NR_FCHOWNAT:
+      return (args[4] & AT_SYMLINK_NOFOLLOW) != 0;
+    case NR_FCHMODAT:
+      return (args[3] & AT_SYMLINK_NOFOLLOW) != 0;
+    case NR_INOTIFY_ADD_WATCH:
+      return (args[2] & 0x02000000L /* IN_DONT_FOLLOW */) != 0;
+    default:
+      return 0;
+  }
+}
+
+/* Calls on what a file holds or says of itself, not on its name. */
+static int acts_on_inode(long nr) {
+  return nr == NR_LSETXATTR || nr == NR_LGETXATTR || nr == NR_LLISTXATTR || nr == NR_LREMOVEXATTR ||
+         nr == NR_UTIMENSAT || nr == NR_FCHOWNAT || nr == NR_FCHMODAT || nr == NR_FCHMODAT2 ||
+         nr == NR_INOTIFY_ADD_WATCH;
+}
+
+/* The attribute that holds a file's owner and rights is Ayana's own: a program that names it finds
+ * none, and one that lists or copies the attributes of a file does not come across it. */
+static __attribute__((noinline))
+long own_xattr_named(struct ayana_thread *t, long nr, const long args[6]) {
+  char name[sizeof(AYANA_XATTR_META_NAME) + 1u];
+  if (nr == NR_LISTXATTR || nr == NR_LLISTXATTR || nr == NR_FLISTXATTR) return 0;
+  if (t->ops->copy_str_from_user(name, (const char *)(uintptr_t)args[1], sizeof(name)) < 0) return 0;
+  if (ayana_strcmp(name, AYANA_XATTR_META_NAME) != 0) return 0;
+  return (nr <= NR_FSETXATTR) ? -E_PERM : -E_NODATA;
+}
+
+static __attribute__((noinline))
+long own_xattr_unlisted(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6], long len) {
+  struct ayana_arena *ar = thread_arena(t, ctx);
+  if (len <= 0 || args[2] == 0 || !ar) return len; /* asked only how much room it needs */
+  char *list = (char *)ayana_arena_alloc(ar, (size_t)len);
+  if (!list) return -E_NOMEM;
+  long out = len;
+  if (t->ops->copy_from_user(list, (const void *)(uintptr_t)args[1], (uint64_t)len) == 0) {
+    for (size_t at = 0u; at < (size_t)len;) {
+      size_t n = ayana_strnlen(list + at, (size_t)len - at) + 1u;
+      if (n == sizeof(AYANA_XATTR_META_NAME) && ayana_strncmp(list + at, AYANA_XATTR_META_NAME, n) == 0) {
+        size_t rest = (size_t)len - at - n;
+        out = (rest > 0u && t->ops->copy_to_user((char *)(uintptr_t)args[1] + at, list + at + n, rest) < 0)
+                  ? -E_FAULT : len - (long)n;
+        break;
+      }
+      at += n;
+    }
+  }
+  ayana_arena_free(ar, list, (size_t)len);
+  return out;
+}
+
 /* Table-driven path syscall translator (principle 7: driven by ayana_syscalls_aarch64). */
 static __attribute__((noinline))
 long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
@@ -3802,20 +3875,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         return -E_ROFS;
       }
 
-      int nf = 1;
-      if (nr == NR_NEWFSTATAT || nr == NR_STATX || nr == NR_FACCESSAT ||
-          nr == NR_FACCESSAT2 || nr == NR_FCHMODAT || nr == NR_FCHMODAT2 ||
-          nr == NR_FCHOWNAT || nr == NR_UTIMENSAT || nr == NR_CHDIR ||
-          nr == NR_TRUNCATE) {
-        nf = 0;
-        if ((nr == NR_NEWFSTATAT && (args[3] & AT_SYMLINK_NOFOLLOW) != 0) ||
-            (nr == NR_STATX && (args[2] & AT_SYMLINK_NOFOLLOW) != 0) ||
-            (nr == NR_FCHOWNAT && (args[4] & AT_SYMLINK_NOFOLLOW) != 0) ||
-            (nr == NR_UTIMENSAT && (args[3] & AT_SYMLINK_NOFOLLOW) != 0) ||
-            ((nr == NR_FCHMODAT || nr == NR_FCHMODAT2) && (args[3] & AT_SYMLINK_NOFOLLOW) != 0)) {
-          nf = 1;
-        }
-      }
+      int nf = path_nofollow(nr, args);
       if (i == 0 && (nr == NR_NEWFSTATAT || nr == NR_STATX ||
                      nr == NR_FACCESSAT || nr == NR_FACCESSAT2) &&
           m[0].kind == AYANA_MNT_DIR && m[0].is_root && m[0].dir_fd >= 0 &&
@@ -3832,6 +3892,10 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
         ayana_arena_free(ar, sc, sizeof(*sc));
         return rrc;
+      }
+      /* The link that stands for a hard link is the file itself for whatever does not follow links. */
+      if (nf && acts_on_inode(nr)) {
+        (void)hl_probe_store_link(t, ctx, AT_FDCWD_VAL, cur->real, NULL, 0u, cur->real, sizeof(cur->real));
       }
       if (is_hidden_ayana_real(ctx, cur->real, 1)) {
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
@@ -6973,15 +7037,23 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     if (sh) return sr;
   }
 
+  int is_xattr = (ctx && nr >= NR_SETXATTR && nr <= NR_FREMOVEXATTR) ? 1 : 0;
+  if (is_xattr) {
+    long own = own_xattr_named(t, nr, args);
+    if (own < 0) return own;
+  }
+
   /* Table-driven path translation for all remaining path syscalls. */
   if (ctx && d && (d->path_arg[0] >= 0 || d->path_arg[1] >= 0)) {
-    return handle_path_syscall(t, ctx, nr, d, args);
+    long pr = handle_path_syscall(t, ctx, nr, d, args);
+    return (nr == NR_LISTXATTR || nr == NR_LLISTXATTR) ? own_xattr_unlisted(t, ctx, args, pr) : pr;
   }
 
   /* Never forward an unemulated platform-killed syscall to the Android kernel. */
   if (is_platform_blocked(t, nr)) return -E_NOSYS;
 
   long r = ayana_sig_program_gate(t, nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+  if (is_xattr && nr == NR_FLISTXATTR) return own_xattr_unlisted(t, ctx, args, r);
 
   if (ctx && d && r >= 0) {
     if (d->fd_out_kind == AYANA_FDOUT_RET) {

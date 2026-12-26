@@ -249,9 +249,10 @@ static int read_limits(uint32_t pid, struct ayana_cold_proc *r) {
   char *save = NULL;
   (void)strtok_r(b, "\n", &save);
   for (char *l = strtok_r(NULL, "\n", &save); l && n < AYANA_COLD_NLIMITS; l = strtok_r(NULL, "\n", &save), n++) {
-    /* The name, which has spaces in it, fills the first 25 columns. */
-    char cur[32], max[32];
-    if (strlen(l) < 26u || sscanf(l + 26, "%31s %31s", cur, max) != 2) return -EIO;
+    /* The name has spaces in it and is filled up with them; two or more end it. */
+    char cur[32], max[32], *v = strstr(l, "  ");
+    if (!v && strlen(l) > 25u && l[25] == ' ') v = l + 25; /* a name as long as its column */
+    if (!v || sscanf(v, "%31s %31s", cur, max) != 2) return -EIO;
     r->rlim_cur[n] = (strcmp(cur, "unlimited") == 0) ? ~0ULL : strtoull(cur, NULL, 10);
     r->rlim_max[n] = (strcmp(max, "unlimited") == 0) ? ~0ULL : strtoull(max, NULL, 10);
   }

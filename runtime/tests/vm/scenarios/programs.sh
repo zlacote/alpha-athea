@@ -1,6 +1,8 @@
 # Whole programs: identities and signals from python, signals against blocking calls, strace.
+echo "== files"; python3 files.py
 echo "== identity"; python3 identity.py
 echo "== signals"; timeout 60 ./signal_race; echo "rc=$?"
+echo "== threads that create threads"; timeout 60 ./thread_born; echo "rc=$?"
 T=$(mktemp -d)
 echo "== strace"
 timeout 20 strace -o $T/1 /bin/true; echo "rc=$?"

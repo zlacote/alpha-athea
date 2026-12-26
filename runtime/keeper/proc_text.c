@@ -2,6 +2,7 @@
 #include "proc_text.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,15 @@ static ssize_t slurp(uint32_t pid, const char *file, char *out, size_t cap) {
 static int read_public(uint32_t rpid, struct ayana_proc_public *pub) {
   struct iovec to = { pub, sizeof(*pub) };
   struct iovec from = { (void *)(uintptr_t)AYANA_PUBLIC_STATE_ADDR_64, sizeof(*pub) };
-  if (rpid && process_vm_readv((pid_t)rpid, &to, 1, &from, 1, 0) == (ssize_t)sizeof(*pub) && pub->seq) return 1;
+  /* An odd number is a change under way, another one at the end a change meanwhile. */
+  for (int i = 0; rpid && i < 100; i++) {
+    uint64_t end = 0ULL;
+    struct iovec to_end = { &end, sizeof(end) }, from_end = { from.iov_base, sizeof(end) };
+    if (process_vm_readv((pid_t)rpid, &to, 1, &from, 1, 0) != (ssize_t)sizeof(*pub) || pub->seq == 0ULL) break;
+    if ((pub->seq & 1ULL) == 0ULL && process_vm_readv((pid_t)rpid, &to_end, 1, &from_end, 1, 0) == (ssize_t)sizeof(end) &&
+        end == pub->seq) return 1;
+    sched_yield();
+  }
   memset(pub, 0, sizeof(*pub));
   return 0;
 }
@@ -163,7 +172,7 @@ static void write_maps(struct cg_buf *b, const struct proc_text_who *w) {
   size_t rlen = strlen(w->root);
   while (fgets(line, sizeof(line), fp)) {
     unsigned long long lo = 0, hi = 0;
-    if (sscanf(line, "%llx-%llx", &lo, &hi) == 2 && lo < 0x7f40000000ULL && hi > 0x7f00000000ULL) continue;
+    if (sscanf(line, "%llx-%llx", &lo, &hi) == 2 && lo < AYANA_WINDOW_END_64 && hi > AYANA_WINDOW_BASE_64) continue;
     char *hit = (rlen > 1u) ? strstr(line, w->root) : NULL;
     if (hit && (hit[rlen] == '/' || hit[rlen] == '\n')) memmove(hit, hit + rlen, strlen(hit + rlen) + 1u);
     cg_printf(b, "%s", line);

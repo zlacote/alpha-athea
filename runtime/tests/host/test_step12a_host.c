@@ -680,7 +680,8 @@ static void suite_freeze(void) {
   /* Fast toggling must end in the last state. */
   int ok = 1;
   for (int i = 0; i < 200; i++) ok &= wr(CG "/f/cgroup.freeze", (i & 1) ? "0" : "1") == 0;
-  check("freeze: 200 changes, then running", ok && (usleep(100000), counters_move(3, 50) == 3) && tracer_of(c) == 0 && has(CG "/f/cgroup.events", "frozen 0\n"));
+  check("freeze: 200 changes, then running", ok && has_within(CG "/f/cgroup.events", "frozen 0\n", 1000) &&
+        (usleep(100000), counters_move(3, 50) == 3) && tracer_of(c) == 0);
   (void)wr(CG "/f/cgroup.freeze", "1");
   check("freeze: and frozen again", has_within(CG "/f/cgroup.events", "frozen 1\n", 1000) && counters_move(3, 50) == 0);
   check("freeze: a snapshot does not thaw", wr("/proc/ayana/ctl", "snapshot save") == 0 && (usleep(30000), counters_move(3, 50) == 0) &&

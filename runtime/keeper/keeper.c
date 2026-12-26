@@ -40,7 +40,6 @@
 #include "keeper.h"
 #include "cgroup_srv.h"
 #include "proc_text.h"
-#include "proc_text.h"
 #include "hold.h"
 #include "cold_save.h"
 
@@ -5126,27 +5125,49 @@ static uint32_t virt_of_real(void *ud, uint32_t rpid) {
   return 0u;
 }
 
+/* The number in /proc/<number>/..., 0 for any other path. */
+static uint32_t proc_path_pid(const char *path) {
+  return (strncmp(path, "/proc/", 6) == 0 && path[6] >= '0' && path[6] <= '9') ? (uint32_t)strtoul(path + 6, NULL, 10) : 0u;
+}
+
+/* The process with that number. Its parent may have seen its end before the news of it came here:
+ * the kernel is asked too. */
+static const struct keeper_proc_slot *proc_slot_of(const struct keeper_ctx *k, uint32_t vpid) {
+  for (uint32_t i = 0u; i < k->procs_cap; i++) {
+    const struct keeper_proc_slot *ps = &k->procs[i];
+    if (ps->in_use && ps->pid_virt == vpid && (ps->flags & (AYANA_SHPROC_F_ALIVE | AYANA_SHPROC_F_ZOMBIE)) != 0u &&
+        ((pid_t)ps->pid_real <= 0 || kill((pid_t)ps->pid_real, 0) == 0 || errno != ESRCH)) return ps;
+  }
+  return NULL;
+}
+
+/* Is that number a thread of the process that asks? Linux shows it under its own number too. */
+static int is_thread_of(uint32_t rpid, uint32_t tid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%u/task/%u", rpid, tid);
+  return (rpid != 0u && access(path, F_OK) == 0) ? 1 : 0;
+}
+
 /* The files of /proc about one process; 0 when the path is none of them. */
 static int proc_text_of(struct keeper_ctx *k, struct keeper_vfd_slot *vs, uint32_t vpid, double up) {
   const char *file = strrchr(vs->path, '/') + 1;
   struct timespec boot;
   clock_gettime(CLOCK_BOOTTIME, &boot);
   double since_boot = (double)boot.tv_sec + (double)boot.tv_nsec / 1e9 - up;
-  struct proc_text_who w = { vs->owner_rpid, vpid, 0u, vpid, vpid, 0u, '\0', NULL, NULL,
+  const struct keeper_proc_slot *ps = proc_slot_of(k, vpid);
+  uint32_t rpid = ps ? ps->pid_real : (vpid == vs->owner_vpid || is_thread_of(vs->owner_rpid, vpid)) ? vs->owner_rpid : 0u;
+  if (!ps && rpid != 0u) ps = proc_slot_of(k, vs->owner_vpid);
+  struct proc_text_who w = { rpid, vpid, 0u, vpid, vpid, 0u, '\0', NULL, NULL,
                              (int64_t)(since_boot * (double)sysconf(_SC_CLK_TCK)), k->root_real, virt_of_real, k };
   uint32_t uids[4] = { 0u, 0u, 0u, 0u }, gids[4] = { 0u, 0u, 0u, 0u };
   w.uids = uids;
   w.gids = gids;
-  for (uint32_t i = 0u; i < k->procs_cap; i++) {
-    const struct keeper_proc_slot *ps = &k->procs[i];
-    if (!ps->in_use || ps->pid_virt != vpid) continue;
-    w.rpid = ps->pid_real;
+  if (ps) {
     w.ppid = ps->ppid_virt;
     if (ps->pgid_virt) w.pgid = ps->pgid_virt;
     if (ps->sid_virt) w.sid = ps->sid_virt;
     uids[0] = ps->uid; uids[1] = ps->euid; uids[2] = ps->suid; uids[3] = ps->fsuid;
     gids[0] = ps->gid; gids[1] = ps->egid; gids[2] = ps->sgid; gids[3] = ps->fsgid;
-    break;
   }
   const struct vptrace_entry *vp = vptrace_find_by_tracee(k, vpid);
   if (vp) w.tracer = vp->tracer_vpid;
@@ -5154,7 +5175,7 @@ static int proc_text_of(struct keeper_ctx *k, struct keeper_vfd_slot *vs, uint32
   else w.state = cgs_visible_state(k->cg, w.rpid, w.rpid ? proc_read_state_char((pid_t)w.rpid) : '\0');
   if (w.rpid == vs->owner_rpid) w.state = 'R'; /* whoever reads this runs; it waits only for this answer */
   cg_buf_free(&vs->cg_text);
-  if (proc_text(&vs->cg_text, &w, file) != 0) return 0;
+  if (rpid != 0u && proc_text(&vs->cg_text, &w, file) != 0) return 0;
   vs->content_len = (uint32_t)vs->cg_text.len;
   return 1;
 }
@@ -5172,12 +5193,8 @@ static void generate_vfd_content(struct keeper_ctx *k, struct keeper_vfd_slot *v
   }
   if (alive == 0u) alive = 1u;
 
-  uint32_t want_vpid = vs->owner_vpid;
-  if (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9') {
-    want_vpid = (uint32_t)strtoul(vs->path + 6, NULL, 10);
-  }
-  int of_process = strncmp(vs->path, "/proc/self/", 11) == 0 || (strncmp(vs->path, "/proc/", 6) == 0 && vs->path[6] >= '0' && vs->path[6] <= '9');
-  if (of_process && proc_text_of(k, vs, want_vpid, up)) return;
+  uint32_t named = proc_path_pid(vs->path), want_vpid = named ? named : vs->owner_vpid;
+  if ((named != 0u || strncmp(vs->path, "/proc/self/", 11) == 0) && proc_text_of(k, vs, want_vpid, up)) return;
 
   int n = 0;
   if (strcmp(vs->path, "/proc/ayana/ctl") == 0) {
@@ -5812,6 +5829,12 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
                              strcmp(pay, "/proc/ayana/ctl") == 0);
       if ((acc == O_WRONLY || acc == O_RDWR) && !is_writable_vfd) {
         rep.status = -EACCES;
+        send_reply_io(cfd, &rep, NULL, 0u, -1);
+        break;
+      }
+      uint32_t named = proc_path_pid(pay);
+      if (named != 0u && named != req.pid_virt && !proc_slot_of(k, named) && !is_thread_of(req.pid_real, named)) {
+        rep.status = -ENOENT;
         send_reply_io(cfd, &rep, NULL, 0u, -1);
         break;
       }

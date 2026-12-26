@@ -54,9 +54,19 @@ if r == 0:
     os.setuid(33)
     s = status()
     print('user', s['Uid'], s['Gid'], s['Groups'].split(), s['CapPrm'], s['CapEff'], s['CapBnd'])
+    try:
+        os.readlink(f'/proc/{os.getppid()}/exe')
+        print('program of another user: shown')
+    except OSError as e:
+        print('program of another user', e.errno)
     sys.stdout.flush()
     os._exit(0)
 os.waitpid(r, 0)
+for name in ('status', 'stat', 'cmdline', 'maps', 'limits'):
+    try:
+        print('nobody', name, len(read(f'/proc/{r}/{name}')))
+    except OSError as e:
+        print('nobody', name, e.errno)
 
 before = int(stat()[12]) + int(stat()[13])
 end = time.process_time() + 0.6

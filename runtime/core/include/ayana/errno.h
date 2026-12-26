@@ -33,6 +33,7 @@
 #define E_NAMETOOLONG  36
 #define E_NOSYS        38
 #define E_LOOP         40
+#define E_NODATA       61
 #define E_MSGSIZE      90
 #define E_NOPROTOOPT   92
 #define E_OPNOTSUPP    95
