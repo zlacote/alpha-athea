@@ -8,12 +8,12 @@ N sh -c 'python3 -S /root/netcalls.py up; for i in reach quiet serve taken abstr
 echo "== up and down"
 N sh -c 'for i in up down up; do python3 -S /root/netcalls.py $i; done; python3 -S /root/netcalls.py serve; python3 -S /root/netcalls.py down; python3 -S /root/netcalls.py links'
 echo "== each for itself"
-n held 7070 outside 25
-N sh -c 'python3 -S /root/netcalls.py up; python3 -S /root/netcalls.py ask 7070; python3 -S /root/netcalls.py held 7070 inside 25; python3 -S /root/netcalls.py ask 7070; exec sleep 25' & P=$!
-sleep 3; n ask 7070
+n held 7070 outside
+N sh -c 'python3 -S /root/netcalls.py up; python3 -S /root/netcalls.py ask 7070; python3 -S /root/netcalls.py held 7070 inside; python3 -S /root/netcalls.py ask 7070; echo in > /tmp/in; exec sleep 60' & P=$!
+until [ -e /tmp/in ]; do sleep 0.2; done; n ask 7070
 nsenter -t $P -n python3 -S /root/netcalls.py ask 7070
 N sh -c 'python3 -S /root/netcalls.py up; python3 -S /root/netcalls.py ask 7070'
-wait
+kill $P $(cat /tmp/held.outside) $(cat /tmp/held.inside); wait; rm /tmp/in /tmp/held.*
 echo "== a socket stays where it was made"
 python3 -S - <<'X'
 import os, socket as s

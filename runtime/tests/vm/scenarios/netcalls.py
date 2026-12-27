@@ -102,7 +102,7 @@ def held():
     l = s.socket(); l.setsockopt(s.SOL_SOCKET, s.SO_REUSEADDR, 1); l.bind(('127.0.0.1', int(sys.argv[2]))); l.listen()
     n = s.socket(s.AF_UNIX); n.bind('\0held' + sys.argv[2]); n.listen()
     if os.fork(): os._exit(0)
-    signal.alarm(int(sys.argv[4]))
+    signal.alarm(60); open('/tmp/held.' + sys.argv[3], 'w').write(str(os.getpid()))
     while True:
         c, _ = l.accept(); c.sendall(sys.argv[3].encode()); c.close()
 

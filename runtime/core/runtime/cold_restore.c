@@ -45,7 +45,8 @@
 #define SIGWINCH_V 28
 
 #define PH_GO       1u
-#define WAIT_MAX_MS 30000
+#define WAIT_MAX_MS 30000 /* without any memory coming in meanwhile */
+#define DYING_MAX_MS 5000 /* a big process that was killed takes its time */
 
 struct ayana_cold_share {
   uint32_t phase;
@@ -55,7 +56,7 @@ struct ayana_cold_share {
   uint32_t joined;
   uint32_t ready;
   int32_t  err;           /* what failed first, in whichever process */
-  uint32_t pad;
+  uint32_t loaded;        /* pages, by all; it goes on */
   struct { uint32_t pid; uint32_t stand_in; } p[];
 };
 
@@ -254,6 +255,12 @@ static uint32_t files_unchanged(struct ayana_cold_env *e, const struct ayana_col
   return AYANA_COLD_OK;
 }
 
+static uint64_t now_ms(struct ayana_cold_env *e) {
+  int64_t ts[2] = { 0, 0 };
+  G(e, NR_CLOCK_GETTIME, 1, P(ts), 0, 0, 0, 0);
+  return (uint64_t)ts[0] * 1000ULL + (uint64_t)ts[1] / 1000000ULL;
+}
+
 /* Is the very process of the snapshot still there (number and start time)? */
 static int still_alive(struct ayana_cold_env *e, const struct ayana_cold_proc *p) {
   char *b = (char *)e->page;
@@ -264,6 +271,7 @@ static int still_alive(struct ayana_cold_env *e, const struct ayana_cold_proc *p
   while (i > 0 && b[i - 1] != ')') i--;
   uint32_t field = 2u;
   uint64_t v = 0ULL;
+  if (i + 1 < n && (b[i + 1] == 'Z' || b[i + 1] == 'X')) return 0; /* only its parent has not looked yet */
   for (; i < n; i++) {
     if (b[i] == ' ') {
       if (field == 22u) break;
@@ -426,10 +434,16 @@ uint32_t ayana_cold_open(struct ayana_cold_env *e) {
   if (ayana_cold_plan_init(&e->plan, arr, cap, e->meta, e->meta_len, e->root_vpid) != 0) {
     return AYANA_COLD_REF_CORRUPT;
   }
+  const uint64_t end = now_ms(e) + DYING_MAX_MS;
   for (uint32_t i = 0u; i < e->plan.count; i++) {
     const struct ayana_cold_proc *p = arr[i].p;
     if (arr[i].reason != AYANA_COLD_OK) continue;
-    if (still_alive(e, p)) ayana_cold_plan_deny(&e->plan, i, AYANA_COLD_X_ALIVE);
+    int alive;
+    while ((alive = still_alive(e, p)) != 0 && now_ms(e) < end) {
+      int64_t ts[2] = { 0, 20000000 };
+      G(e, NR_NANOSLEEP, P(ts), 0, 0, 0, 0, 0);
+    }
+    if (alive) ayana_cold_plan_deny(&e->plan, i, AYANA_COLD_X_ALIVE);
     else if ((p->flags & AYANA_COLD_PF_ZOMBIE) != 0u) continue;
     else if (changed_disk(e, p->vpid)) ayana_cold_plan_deny(&e->plan, i, AYANA_COLD_X_DISK);
     else if (files_unchanged(e, &arr[i]) != AYANA_COLD_OK) ayana_cold_plan_deny(&e->plan, i, AYANA_COLD_X_FILE);
@@ -517,12 +531,6 @@ static void give_up(struct ayana_cold_env *e, long err) {
   __atomic_store_n(&e->share->failed, 1u, __ATOMIC_RELEASE);
 }
 
-static uint64_t now_ms(struct ayana_cold_env *e) {
-  int64_t ts[2] = { 0, 0 };
-  G(e, NR_CLOCK_GETTIME, 1, P(ts), 0, 0, 0, 0);
-  return (uint64_t)ts[0] * 1000ULL + (uint64_t)ts[1] / 1000000ULL;
-}
-
 /* Has a child ended that is to be resumed? Those that are not have ended or
  * are about to, and stay visible for their parent. */
 static __attribute__((noinline)) int lost_child(struct ayana_cold_env *e) {
@@ -541,6 +549,7 @@ static __attribute__((noinline)) int lost_child(struct ayana_cold_env *e) {
 /* Until *w reaches want. A child that dies meanwhile is a failure: any child,
  * or with all == 0 one that is to be resumed. */
 static long await(struct ayana_cold_env *e, uint32_t *w, uint32_t want, int all) {
+  uint32_t loaded = 0u;
   uint64_t end = now_ms(e) + WAIT_MAX_MS;
   for (;;) {
     uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
@@ -555,6 +564,9 @@ static long await(struct ayana_cold_env *e, uint32_t *w, uint32_t want, int all)
       /* It may have ended because the count was reached in the meantime. */
       if (r == 0 && si[4] != 0u) return (__atomic_load_n(w, __ATOMIC_ACQUIRE) >= want) ? 0 : -E_CHILD;
     }
+    uint32_t l = __atomic_load_n(&e->share->loaded, __ATOMIC_RELAXED);
+    if (l != loaded) end = now_ms(e) + WAIT_MAX_MS;
+    loaded = l;
     if (now_ms(e) > end) return -E_TIMEDOUT;
     int64_t ts[2] = { 0, 20000000 };
     G(e, NR_FUTEX, P(w), 0 /* WAIT */, v, P(ts), 0, 0);
@@ -1223,6 +1235,7 @@ static long fill_vma(struct ayana_cold_env *e, const struct ayana_cold_vma *v, c
     }
     long r = load_page(e, &pg);
     if (r < 0) return r;
+    __atomic_add_fetch(&e->share->loaded, 1u, __ATOMIC_RELAXED);
     (*at)++;
   }
   if (opened) {

@@ -53,12 +53,12 @@ S PS1='> '; mkdir -p /run/t /root/b; mount -t tmpfs none /run/t; chmod 777 /run/
 S python3 -S /root/inner.py &
 S unshare -pf --mount-proc python3 -S /root/first.py &
 S unshare -n python3 -S /root/lone.py &
-W 9000
-S cat /run/t/inner; echo; cat /run/t/first; echo; cat /run/t/lone; echo; echo all set
+W 1500
+S until grep -q . /run/t/inner 2> /dev/null && grep -q . /run/t/first 2> /dev/null && grep -q . /run/t/lone 2> /dev/null; do sleep 0.2; done; cat /run/t/inner; echo; cat /run/t/first; echo; cat /run/t/lone; echo; echo all set
 W 60000
 X
 term $W/s1 $W/o1 -- /bin/bash --norc -i &
-for i in $(seq 60); do grep -q '^all set' $W/o1 && break; sleep 0.5; done; sleep 1
+for i in $(seq 120); do grep -q '^all set' $W/o1 && break; sleep 0.5; done; sleep 1
 has "the inner process" $W/o1 "^(0, 'inner', '/mnt', 'within.n', \['0', '1000', '1'\], True)"
 has "a network of its own" $W/o1 "^(('127.0.0.1', 80), ('127.0.0.1', 80), ('127.0.0.1', 80), 111, 101, b'.x00lone', \[(1, 'lo')\])"
 has "the first process of a namespace" $W/o1 "^(1, 0, True, '1', False, 2, (0, 0))"
@@ -73,7 +73,7 @@ cat > $W/s2 <<'X'
 W 5000
 S echo "pwd=$PWD host=$(uname -n)"; read -u 7 L; read -u 8 H; read -u 9 M; echo "fd=$L $H $M new=$(cat /run/t/shell)"; [ -e /root/b/passwd ] && echo bound; grep -c ' /run/t tmpfs' /proc/mounts
 W 1500
-S touch /run/t/go; sleep 5; cat /run/t/again; echo; cat /run/t/first2; echo; cat /run/t/lone2; echo; jobs
+S touch /run/t/go; wait; cat /run/t/again; echo; cat /run/t/first2; echo; cat /run/t/lone2; echo
 W 5500
 S cd /; exec 7<&-; umount /run/t; ls -A /run/t | wc -l; umount /root/b; ls /root/b | wc -l; echo over
 W 1000
